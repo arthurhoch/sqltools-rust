@@ -69,6 +69,7 @@ pub(super) fn load_fonts(context: &Context) {
     ) {
         install(&mut fonts, "SQLTools Verdana", grid, data);
     }
+    super::editor::install_tab_fonts(&mut fonts);
     context.set_fonts(fonts);
 }
 

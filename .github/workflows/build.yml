@@ -78,6 +78,7 @@ jobs:
               cp "$binary" "$app/Contents/MacOS/"
               cp packaging/macos/Info.plist "$app/Contents/"
               /usr/libexec/PlistBuddy -c "Set CFBundleShortVersionString ${version%%-*}" "$app/Contents/Info.plist"
+              /usr/libexec/PlistBuddy -c "Set CFBundleVersion $GITHUB_RUN_NUMBER" "$app/Contents/Info.plist"
               cp assets/SQLTools.icns README.md CHANGELOG.md LICENSE "$app/Contents/Resources/"
               codesign --force --sign - "$app"
               codesign --verify --strict "$app"

@@ -28,7 +28,7 @@ Use **File → Workspace** to open or save classic `.oe-workspace` files. **Snap
 
 ## Build and test
 
-Install Rust with rustup. The repository pins its toolchain. Linux build packages are listed in the [build workflow](.github/workflows/build.yml).
+Install Rust with rustup. The repository pins its toolchain. Linux build packages are listed in the [build workflow](https://github.com/arthurhoch/sqltools-rust/blob/main/.github/workflows/build.yml).
 
 ```sh
 cargo run --locked --release -- path/to/worksheet.sql
@@ -43,6 +43,6 @@ CI runs the integration test against a disposable Oracle Free service. For a loc
 cargo test --locked --test oracle_live -- --ignored
 ```
 
-See the [compatibility report](docs/compatibility.md) for the differences from SQLTools 2.0 and [release instructions](docs/releases.md) for publishing packages. The five [project skills](.agents/skills) come from DB MCP.
+See the [compatibility report](https://github.com/arthurhoch/sqltools-rust/blob/main/docs/compatibility.md) for the differences from SQLTools 2.0 and [release instructions](https://github.com/arthurhoch/sqltools-rust/blob/main/docs/releases.md) for publishing packages. The five [project skills](https://github.com/arthurhoch/sqltools-rust/tree/main/.agents/skills) come from DB MCP.
 
 SQLTools Rust is licensed under [GPLv3](LICENSE). The [original SQLTools](https://www.sqltools.net/sqltools.html) was written by Aleksey Kochetov and contributors.

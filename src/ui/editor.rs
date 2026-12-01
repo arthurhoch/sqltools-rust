@@ -2,11 +2,14 @@ mod column_ui;
 mod columns;
 mod text_ops;
 
-use std::{ops::Range, sync::Arc};
+use std::{
+    ops::Range,
+    sync::{Arc, OnceLock},
+};
 
 use eframe::egui::{
-    self, Align2, Color32, Context, FontId, Id, Rect, Response, RichText, Sense, Stroke, Ui,
-    ViewportCommand, pos2,
+    self, Align2, Color32, Context, FontDefinitions, FontFamily, FontId, Id, Rect, Response,
+    RichText, Sense, Stroke, Ui, ViewportCommand, pos2,
     text::{ByteIndex, CCursor, CCursorRange, LayoutJob, LayoutSection, TextFormat},
     vec2,
 };
@@ -16,7 +19,10 @@ use crate::script::{self, TokenKind};
 use super::{Action, App, accent, bar_frame};
 use column_ui::ColumnDialog;
 use columns::{Align, NumberOptions, Position, Selection};
-use text_ops::{line_ending, line_parts, line_range, transform, word_range};
+use text_ops::{
+    TAB_SIZE, line_ending, line_parts, line_range, next_tab_stop, transform, transform_at_column,
+    word_range,
+};
 
 #[derive(Clone, Copy)]
 pub(super) enum EditorCommand {
@@ -316,14 +322,7 @@ impl Editor {
                     self.selection = start.index.into()..end.index.into();
                     self.caret = range.primary.index.into();
                     let caret = script::char_to_byte(&sheet.text, self.caret);
-                    let prefix = &sheet.text[..caret];
-                    self.line_column = (
-                        prefix.bytes().filter(|&byte| byte == b'\n').count() + 1,
-                        prefix
-                            .rsplit('\n')
-                            .next()
-                            .map_or(1, |last| last.chars().count() + 1),
-                    );
+                    self.line_column = status_position(&sheet.text[..caret]);
                 }
                 if let Some(payload) = output
                     .response
@@ -351,10 +350,11 @@ impl Editor {
     pub(super) fn select_bytes(&mut self, text: &str, range: Range<usize>) {
         self.columns = None;
         let start = text[..range.start].chars().count();
-        let end = start + text[range].chars().count();
+        let end = start + text[range.clone()].chars().count();
         self.cursor = Some(start..end);
         self.selection = start..end;
         self.caret = end;
+        self.line_column = status_position(&text[..range.end]);
     }
 
     pub(super) fn column_selection_text(&self, text: &str) -> Option<String> {
@@ -396,9 +396,9 @@ impl Editor {
 
     fn handle_tab(&mut self, context: &Context, text: &mut String) -> bool {
         let command = context.input_mut(|input| {
-            if input.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab) {
+            if consume_exact_key(input, egui::Modifiers::SHIFT, egui::Key::Tab) {
                 Some(EditorCommand::Unindent)
-            } else if input.consume_key(egui::Modifiers::NONE, egui::Key::Tab) {
+            } else if consume_exact_key(input, egui::Modifiers::NONE, egui::Key::Tab) {
                 Some(EditorCommand::Indent)
             } else {
                 None
@@ -431,6 +431,81 @@ impl Editor {
         self.select_bytes(text, selected);
         true
     }
+
+    fn transform_selection(&mut self, text: &mut String, command: EditorCommand) -> bool {
+        use EditorCommand as Command;
+
+        let range = if let Some(columns) = &mut self.columns {
+            match command {
+                Command::SortLines
+                | Command::RemoveBlankLines
+                | Command::RemoveExcessBlankLines
+                | Command::Indent
+                | Command::Unindent => columns.line_bytes(text),
+                Command::JoinLines => {
+                    let Some(selected) = columns.copy(text) else {
+                        return false;
+                    };
+                    let joined = transform(&selected, command);
+                    let mut rows = vec![""; columns.rows().count()];
+                    rows[0] = &joined;
+                    let changed = columns.replace(text, &rows, true);
+                    self.sync_column_cursor(text);
+                    return changed;
+                }
+                _ => {
+                    let changed = columns.transform_rows(text, |row, column| {
+                        transform_at_column(row, command, column)
+                    });
+                    self.sync_column_cursor(text);
+                    return changed;
+                }
+            }
+        } else {
+            let selection = stream_selection(text, &self.selection);
+            match command {
+                Command::JoinLines if selection.is_empty() => return false,
+                Command::JoinLines => selection,
+                Command::Capitalize | Command::InvertCase if selection.is_empty() => {
+                    word_range(text, script::char_to_byte(text, self.caret))
+                }
+                Command::Capitalize | Command::InvertCase => selection,
+                Command::Indent | Command::Unindent => line_range(text, selection),
+                _ if selection.is_empty() => 0..text.len(),
+                _ => line_range(text, selection),
+            }
+        };
+        let value = transform(&text[range.clone()], command);
+        if text[range.clone()] == value {
+            return false;
+        }
+        let start = range.start;
+        text.replace_range(range, &value);
+        self.select_bytes(text, start..start + value.len());
+        true
+    }
+}
+
+fn status_position(prefix: &str) -> (usize, usize) {
+    let line = prefix.bytes().filter(|&byte| byte == b'\n').count() + 1;
+    let column = prefix
+        .rsplit('\n')
+        .next()
+        .map_or(1, |last| last.chars().count() + 1);
+    (line, column)
+}
+
+pub(super) fn consume_exact_key(
+    input: &mut egui::InputState,
+    modifiers: egui::Modifiers,
+    key: egui::Key,
+) -> bool {
+    let count = input.events.len();
+    input.events.retain(|event| {
+        !matches!(event, egui::Event::Key { key: pressed_key, pressed: true, modifiers: pressed, .. }
+            if *pressed_key == key && pressed.matches_exact(modifiers))
+    });
+    input.events.len() != count
 }
 
 fn editor_context(response: Response, ui: &Ui) {
@@ -458,6 +533,30 @@ fn line_offset(text: &str, line: usize) -> usize {
         .filter(|&(_, c)| c == '\n')
         .nth(line - 2)
         .map_or(text.chars().count(), |(index, _)| index + 1)
+}
+
+fn tab_fonts() -> &'static [FontFamily; TAB_SIZE] {
+    static FAMILIES: OnceLock<[FontFamily; TAB_SIZE]> = OnceLock::new();
+    FAMILIES.get_or_init(|| {
+        std::array::from_fn(|index| FontFamily::Name(format!("SQLTools Tab {}", index + 1).into()))
+    })
+}
+
+pub(super) fn install_tab_fonts(fonts: &mut FontDefinitions) {
+    // Epaint fixes the tab width per font, so each possible tab advance has its own family.
+    let monospace = fonts.families[&FontFamily::Monospace].clone();
+    for (index, family) in tab_fonts().iter().enumerate() {
+        let width = index + 1;
+        let mut names = Vec::with_capacity(monospace.len());
+        for name in &monospace {
+            let mut data = fonts.font_data[name].as_ref().clone();
+            data.tweak.tab_size = width as f32;
+            let alias = format!("{name} tab {width}");
+            fonts.font_data.insert(alias.clone(), Arc::new(data));
+            names.push(alias);
+        }
+        fonts.families.insert(family.clone(), names);
+    }
 }
 
 fn highlight(text: &str, size: f32, dark: bool) -> LayoutJob {
@@ -511,7 +610,50 @@ fn highlight(text: &str, size: f32, dark: bool) -> LayoutJob {
             });
         }
     }
+    if text.as_bytes().contains(&b'\t') {
+        layout_tabs(&mut job);
+    }
     job
+}
+
+fn layout_tabs(job: &mut LayoutJob) {
+    let mut column = 0;
+    for section in std::mem::take(&mut job.sections) {
+        let range = section.byte_range.start.0..section.byte_range.end.0;
+        let mut start = range.start;
+        for (offset, character) in job.text[range.clone()].char_indices() {
+            match character {
+                '\n' => column = 0,
+                '\r' => {}
+                '\t' => {
+                    let at = range.start + offset;
+                    if start < at {
+                        job.sections.push(LayoutSection {
+                            byte_range: ByteIndex(start)..ByteIndex(at),
+                            ..section.clone()
+                        });
+                    }
+                    let next_column = next_tab_stop(column);
+                    let mut format = section.format.clone();
+                    format.font_id.family = tab_fonts()[next_column - column - 1].clone();
+                    job.sections.push(LayoutSection {
+                        byte_range: ByteIndex(at)..ByteIndex(at + 1),
+                        format,
+                        leading_space: 0.0,
+                    });
+                    column = next_column;
+                    start = at + 1;
+                }
+                _ => column += 1,
+            }
+        }
+        if start < range.end {
+            job.sections.push(LayoutSection {
+                byte_range: ByteIndex(start)..ByteIndex(range.end),
+                ..section
+            });
+        }
+    }
 }
 
 impl App {
@@ -843,27 +985,7 @@ impl App {
                     changed = true;
                 }
             }
-            _ => {
-                let range = match command {
-                    Command::JoinLines if selection.is_empty() => return,
-                    Command::JoinLines => selection,
-                    Command::Capitalize | Command::InvertCase if selection.is_empty() => {
-                        word_range(text, at)
-                    }
-                    Command::Capitalize | Command::InvertCase => selection,
-                    Command::Indent | Command::Unindent => line_range(text, selection),
-                    _ if selection.is_empty() => 0..text.len(),
-                    _ => line_range(text, selection),
-                };
-                let value = transform(&text[range.clone()], command);
-                if text[range.clone()] != value {
-                    let end = range.start + value.len();
-                    let start = range.start;
-                    text.replace_range(range, &value);
-                    editor.select_bytes(text, start..end);
-                    changed = true;
-                }
-            }
+            _ => changed = editor.transform_selection(text, command),
         }
         if !document.editor.column_dialog_open() {
             context
@@ -1022,29 +1144,57 @@ impl App {
             }
             Action::ClearBookmarks => document.sheet.bookmarks.clear(),
             Action::Format => {
-                let range = if selection.is_empty() {
-                    0..text.len()
+                if let Some(columns) = &mut document.editor.columns {
+                    if let Some(source) = columns.copy(text) {
+                        let formatted = format_sql(&source);
+                        if formatted != source {
+                            let mut rows = formatted.lines().collect::<Vec<_>>();
+                            let available = columns.rows().count();
+                            if rows.len() > available {
+                                self.notice(
+                                    "Formatting needs more rows. Select the SQL in stream mode.",
+                                );
+                                return;
+                            }
+                            rows.resize(available, "");
+                            if columns.replace(&mut document.sheet.text, &rows, true) {
+                                document.editor.sync_column_cursor(&document.sheet.text);
+                                document.sheet.modified = true;
+                            }
+                        }
+                    }
                 } else {
-                    selection
-                };
-                let formatted = format_sql(&text[range.clone()]);
-                if formatted != text[range.clone()] {
-                    replace_range(document, range, &formatted);
+                    let range = if selection.is_empty() {
+                        0..text.len()
+                    } else {
+                        selection
+                    };
+                    let formatted = format_sql(&text[range.clone()]);
+                    if formatted != text[range.clone()] {
+                        replace_range(document, range, &formatted);
+                    }
                 }
             }
             Action::Upper | Action::Lower => {
-                let range = if selection.is_empty() {
-                    word_range(text, at)
-                } else {
-                    selection
+                let change_case = |part: &str| match action {
+                    Action::Upper => part.to_uppercase(),
+                    _ => part.to_lowercase(),
                 };
-                let normalized = if matches!(action, Action::Upper) {
-                    text[range.clone()].to_uppercase()
+                if let Some(columns) = document.editor.columns {
+                    if columns.transform_rows(&mut document.sheet.text, |row, _| change_case(row)) {
+                        document.editor.sync_column_cursor(&document.sheet.text);
+                        document.sheet.modified = true;
+                    }
                 } else {
-                    text[range.clone()].to_lowercase()
-                };
-                if text[range.clone()] != normalized {
-                    replace_range(document, range, &normalized);
+                    let range = if selection.is_empty() {
+                        word_range(text, at)
+                    } else {
+                        selection
+                    };
+                    let normalized = change_case(&text[range.clone()]);
+                    if text[range.clone()] != normalized {
+                        replace_range(document, range, &normalized);
+                    }
                 }
             }
             Action::Duplicate => {
@@ -1062,6 +1212,10 @@ impl App {
                 replace_range(document, range, &snippet);
             }
             Action::Comment => {
+                let line = document
+                    .editor
+                    .columns
+                    .map_or(line, |columns| columns.line_bytes(text));
                 let source = &text[line.clone()];
                 let uncomment = source
                     .split_inclusive('\n')
@@ -1264,6 +1418,79 @@ fn format_sql(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unshifted_shortcut_leaves_shifted_key_for_its_own_action() {
+        use egui::{Key, Modifiers};
+        let mut input = egui::InputState::default();
+        input.events.push(egui::Event::Key {
+            key: Key::F3,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::SHIFT,
+        });
+        assert!(!consume_exact_key(&mut input, Modifiers::NONE, Key::F3));
+        assert!(consume_exact_key(&mut input, Modifiers::SHIFT, Key::F3));
+        assert!(input.events.is_empty());
+    }
+
+    #[test]
+    fn trimming_applies_to_the_rectangle_and_keeps_unselected_lines() {
+        let mut editor = Editor {
+            columns: Some(Selection {
+                anchor: Position { line: 1, column: 1 },
+                caret: Position { line: 2, column: 9 },
+            }),
+            ..Editor::default()
+        };
+        let mut text = "  untouched\r\nx  select  y\r\nx  from    z\r\n  untouched".into();
+        assert!(editor.transform_selection(&mut text, EditorCommand::TrimLeading));
+        assert_eq!(
+            text,
+            "  untouched\r\nxselect  y\r\nxfrom    z\r\n  untouched"
+        );
+        assert!(editor.columns.is_some());
+    }
+
+    #[test]
+    fn rendering_and_rectangular_edits_agree_on_tab_stops() {
+        let context = Context::default();
+        let mut fonts = FontDefinitions::default();
+        install_tab_fonts(&mut fonts);
+        context.set_fonts(fonts);
+
+        let text = "a\tZ\n\tZ\nab\tZ";
+        let mut output = context.run_ui(egui::RawInput::default(), |ui| {
+            ui.fonts_mut(|fonts| {
+                let galley = fonts.layout_job(highlight(text, 14.0, false));
+                let cell = fonts.glyph_width(&FontId::monospace(14.0), ' ');
+                assert_eq!(galley.text(), text);
+                for (character, column) in [(2, 2.0), (5, 2.0), (10, 4.0)] {
+                    let caret = galley.pos_from_cursor(CCursor::new(character));
+                    assert!((caret.left() - column * cell).abs() <= 1.0);
+                }
+            });
+        });
+        output.textures_delta.clear();
+        let mut text = text.to_owned();
+        let columns = Selection {
+            anchor: Position { line: 0, column: 2 },
+            caret: Position { line: 1, column: 3 },
+        };
+        assert_eq!(columns.copy(&text).as_deref(), Some("Z\nZ"));
+        assert!(columns.transform_rows(&mut text, |value, _| value.to_lowercase()));
+        assert_eq!(text, "a\tz\n\tz\nab\tZ");
+    }
+
+    #[test]
+    fn selecting_a_position_updates_the_status_before_rendering() {
+        let mut editor = Editor::default();
+        let byte = "é\r\nβ".len();
+        editor.select_bytes("é\r\nβc", byte..byte);
+        assert_eq!(editor.line_column, (2, 2));
+        assert_eq!(editor.caret, 4);
+    }
 
     #[test]
     fn split_keeps_distinct_cursors_and_one_worksheet_undo_history() {

@@ -772,7 +772,7 @@ impl App {
             return;
         }
         #[cfg(target_os = "macos")]
-        if context.input_mut(|input| input.consume_key(Modifiers::MAC_CMD, Key::W)) {
+        if context.input_mut(|input| editor::consume_exact_key(input, Modifiers::MAC_CMD, Key::W)) {
             self.action(Action::Close, context);
             return;
         }
@@ -885,7 +885,7 @@ impl App {
             ),
         ];
         for (modifiers, key, action) in shortcuts {
-            if context.input_mut(|input| input.consume_key(modifiers, key)) {
+            if context.input_mut(|input| editor::consume_exact_key(input, modifiers, key)) {
                 self.action(action, context);
             }
         }

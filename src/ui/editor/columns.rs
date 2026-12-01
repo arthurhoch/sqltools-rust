@@ -4,6 +4,7 @@ use eframe::egui::Key;
 
 use super::text_ops::{
     expand_tabs, is_space, line_ending, line_parts, next_tab_stop, visual_column,
+    visual_column_from,
 };
 use crate::script;
 
@@ -55,6 +56,51 @@ impl Selection {
 
     pub fn columns(self) -> Range<usize> {
         self.anchor.column.min(self.caret.column)..self.anchor.column.max(self.caret.column)
+    }
+
+    pub fn line_bytes(self, text: &str) -> Range<usize> {
+        let rows = self.rows();
+        let mut lines = source_lines(text);
+        let first = lines
+            .by_ref()
+            .take(*rows.start())
+            .map(str::len)
+            .sum::<usize>();
+        let length = lines.take(rows.count()).map(str::len).sum::<usize>();
+        first..first + length
+    }
+
+    pub fn transform_rows(
+        self,
+        text: &mut String,
+        transform: impl Fn(&str, usize) -> String,
+    ) -> bool {
+        let columns = self.columns();
+        if columns.is_empty() {
+            return false;
+        }
+        let range = self.line_bytes(text);
+        let mut replacement = String::with_capacity(range.len());
+        for row in text[range.clone()].split_inclusive('\n') {
+            let (line, ending) = line_parts(row);
+            let selected = section_with_tabs(line, columns.clone());
+            if selected.is_empty() {
+                replacement.push_str(line);
+            } else {
+                let value = transform(&selected, columns.start);
+                if selected == value {
+                    replacement.push_str(line);
+                } else {
+                    write_replacement(line, columns.clone(), &value, &mut replacement);
+                }
+            }
+            replacement.push_str(ending);
+        }
+        if text[range.clone()] == replacement {
+            return false;
+        }
+        text.replace_range(range, &replacement);
+        true
     }
 
     pub fn move_caret(&mut self, text: &str, key: Key, extend: bool) {
@@ -157,7 +203,7 @@ impl Selection {
                 } else {
                     replacement.push_str(ending);
                 }
-                width = width.max(visual_column(value));
+                width = width.max(visual_column_from(value, columns.start) - columns.start);
             }
             start..end
         };
@@ -341,6 +387,23 @@ fn section(line: &str, columns: Range<usize>) -> String {
     let start = script::char_to_byte(&expanded, columns.start);
     let end = script::char_to_byte(&expanded, columns.end);
     expanded[start..end].to_owned()
+}
+
+fn section_with_tabs(line: &str, columns: Range<usize>) -> String {
+    let left = boundary(line, columns.start);
+    if left.before == line.len() {
+        return String::new();
+    }
+    let right = boundary(line, columns.end);
+    if left.after > right.before {
+        return " ".repeat(columns.len());
+    }
+    let mut selected = " ".repeat(left.right_spaces);
+    selected.push_str(&line[left.after..right.before]);
+    if right.before != right.after {
+        selected.extend(std::iter::repeat_n(' ', right.left_spaces));
+    }
+    selected
 }
 
 fn source_lines(text: &str) -> impl Iterator<Item = &str> {

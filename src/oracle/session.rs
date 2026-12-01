@@ -29,6 +29,8 @@ const PLAN_NODES: u32 = 4_096;
 pub(super) struct Session {
     connection: Option<Connection>,
     info: SessionInfo,
+    login_user: String,
+    instance_name: String,
     defines: BTreeMap<String, String>,
     substitution: Option<bool>,
     binds: BTreeMap<String, Bind>,
@@ -268,7 +270,11 @@ impl Session {
                 error
             }
         })?;
+        let instance_name = connection.instance_name()?.to_owned();
         self.disconnect();
+        self.login_user = profile.username.trim().to_owned();
+        self.instance_name = instance_name;
+        self.reset_connection_defines();
         let name = if profile.name.trim().is_empty() {
             format!(
                 "{}@{}",
@@ -297,6 +303,15 @@ impl Session {
         self.cursors.clear();
         self.connection.take();
         self.info = SessionInfo::default();
+        self.login_user.clear();
+        self.instance_name.clear();
+        self.reset_connection_defines();
+    }
+
+    fn reset_connection_defines(&mut self) {
+        self.defines.insert("_USER".into(), self.login_user.clone());
+        self.defines
+            .insert("_CONNECT_IDENTIFIER".into(), self.instance_name.clone());
     }
 
     fn transaction(&mut self, action: Transaction, emit: &impl Fn(Event)) -> Result<()> {
@@ -341,6 +356,7 @@ impl Session {
         emit: &impl Fn(Event),
         ask: &impl Fn(&str, usize) -> Result<String>,
     ) {
+        self.reset_connection_defines();
         let mut statements = script::statements(run.source).peekable();
         if statements.peek().is_none() {
             emit(Event::Output("No statement to execute.".into()));

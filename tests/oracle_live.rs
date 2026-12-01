@@ -63,7 +63,7 @@ fn substitution_resumes_same_script_and_cancellation_releases_the_worker()
     assert!(status(&state)?.substitution);
     assert!(!worker.provide_substitution(String::new()));
 
-    let source = "PROMPT &value / &value\nPROMPT &&alias.. &alias\nPROMPT Stop at &next\nPROMPT must not run";
+    let source = "PROMPT &value / &value\nPROMPT &&alias.. &alias\nUNDEFINE _USER\nPROMPT Stop at &_USER\nPROMPT must not run";
     assert!(worker.submit(worksheet(source, 20, 5), 2));
     let mut answers = ["first", "", "remembered"].into_iter();
     let mut requested = Vec::new();
@@ -84,7 +84,7 @@ fn substitution_resumes_same_script_and_cancellation_releases_the_worker()
             }
             Event::Output(text) => output.push(text),
             Event::Error { line, message } => {
-                assert_eq!(line, Some(22));
+                assert_eq!(line, Some(23));
                 cancelled = message.contains("Cancellation requested");
             }
             Event::Finished => break,
@@ -98,7 +98,7 @@ fn substitution_resumes_same_script_and_cancellation_releases_the_worker()
             ("VALUE".into(), 20),
             ("VALUE".into(), 20),
             ("ALIAS".into(), 21),
-            ("NEXT".into(), 22)
+            ("_USER".into(), 23)
         ]
     );
     assert_eq!(output, ["first / ", "remembered. remembered"]);
@@ -107,6 +107,25 @@ fn substitution_resumes_same_script_and_cancellation_releases_the_worker()
     assert!(
         next.iter()
             .any(|event| matches!(event, Event::Output(text) if text == "remembered"))
+    );
+    let predefined = run(
+        &worker,
+        "PROMPT [&_USER|&_CONNECT_IDENTIFIER]\nDEFINE _USER = override\nPROMPT [&_USER]\nDISCONNECT\nPROMPT [&_USER|&_CONNECT_IDENTIFIER]",
+        5,
+    )?;
+    let messages: Vec<_> = predefined
+        .iter()
+        .filter_map(|event| match event {
+            Event::Output(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(messages, ["[|]", "[override]", "[|]"]);
+    run(&worker, "DEFINE _USER = override", 5)?;
+    let next = run(&worker, "PROMPT [&_USER]", 5)?;
+    assert!(
+        next.iter()
+            .any(|event| matches!(event, Event::Output(text) if text == "[]"))
     );
     let next = run(
         &worker,
@@ -142,6 +161,15 @@ fn worksheet_session() -> Result<(), Box<dyn Error>> {
         },
     )?;
     assert_eq!(status(&session)?.schema, "SQLTOOLS_TEST");
+    let context = run(
+        &worker,
+        "SET DEFINE ON\nSELECT '&_USER', '&_CONNECT_IDENTIFIER', SYS_CONTEXT('USERENV', 'INSTANCE_NAME') FROM dual;\nSET DEFINE OFF",
+        5,
+    )?;
+    let identity = &grid(&context)?.rows[0];
+    assert_eq!(identity[0].text(), "SQLTOOLS_TEST");
+    assert!(!identity[1].text().is_empty());
+    assert_eq!(identity[1].text(), identity[2].text());
 
     let number = "12345678901234567890123456789012345678";
     assert!(worker.set_bind(
@@ -172,13 +200,15 @@ fn worksheet_session() -> Result<(), Box<dyn Error>> {
     assert_eq!(rest.rows[0][0].text(), "3");
     assert!(rest.more.is_none());
 
-    let enabled = invoke(&worker, Task::DbmsOutput(true))?;
+    let enabled = invoke(&worker, Task::DbmsOutput(true))
+        .map_err(|error| format!("Enable DBMS_OUTPUT: {error}"))?;
     assert!(status(&enabled)?.dbms_output);
     let output = run(
         &worker,
         "VAR value NUMBER\nBEGIN\n :value := 42;\n DBMS_OUTPUT.PUT_LINE('worksheet output');\nEND;\n/\nPRINT value",
         5,
-    )?;
+    )
+    .map_err(|error| format!("Read worksheet DBMS_OUTPUT: {error}"))?;
     assert!(
         output
             .iter()
@@ -194,20 +224,24 @@ fn worksheet_session() -> Result<(), Box<dyn Error>> {
          DBMS_OUTPUT.PUT_LINE(payload);\n\
          END;\n/",
         5,
-    )?;
+    )
+    .map_err(|error| format!("Read long and batched DBMS_OUTPUT: {error}"))?;
     assert!(
         output
             .iter()
             .any(|event| matches!(event, Event::Output(text)
-        if text.lines().any(|line| line == "line-257")))
+        if text.lines().any(|line| line == "line-257"))),
+        "DBMS_OUTPUT was missing the final numbered line"
     );
     assert!(
         output
             .iter()
             .any(|event| matches!(event, Event::Output(text)
-        if text.lines().any(|line| line.len() == 20_000 && line.bytes().all(|byte| byte == b'x'))))
+        if text.lines().any(|line| line.len() == 20_000 && line.bytes().all(|byte| byte == b'x')))),
+        "DBMS_OUTPUT was missing the complete long line"
     );
-    invoke(&worker, Task::DbmsOutput(false))?;
+    invoke(&worker, Task::DbmsOutput(false))
+        .map_err(|error| format!("Disable DBMS_OUTPUT: {error}"))?;
 
     let lob = run(
         &worker,
@@ -263,7 +297,8 @@ fn worksheet_session() -> Result<(), Box<dyn Error>> {
         ddl.iter()
             .any(|event| matches!(event, Event::Ddl { text, .. } if text.contains(&name)))
     );
-    let plan = invoke(&worker, Task::Explain(format!("SELECT LABEL FROM {name}")))?;
+    let plan = invoke(&worker, Task::Explain(format!("SELECT LABEL FROM {name}")))
+        .map_err(|error| format!("Explain execution plan: {error}"))?;
     assert!(
         plan.iter()
             .any(|event| matches!(event, Event::Plan(plan) if !plan.rows.is_empty()))

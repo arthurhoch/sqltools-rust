@@ -48,7 +48,11 @@ pub(super) fn next_tab_stop(column: usize) -> usize {
 }
 
 pub(super) fn visual_column(text: &str) -> usize {
-    text.chars().fold(0, |column, character| {
+    visual_column_from(text, 0)
+}
+
+pub(super) fn visual_column_from(text: &str, start: usize) -> usize {
+    text.chars().fold(start, |column, character| {
         if character == '\t' {
             next_tab_stop(column)
         } else {
@@ -58,8 +62,12 @@ pub(super) fn visual_column(text: &str) -> usize {
 }
 
 pub(super) fn expand_tabs(text: &str) -> String {
+    expand_tabs_from(text, 0)
+}
+
+fn expand_tabs_from(text: &str, start: usize) -> String {
     let mut expanded = String::with_capacity(text.len());
-    let mut column = 0;
+    let mut column = start;
     for character in text.chars() {
         if character == '\t' {
             let end = next_tab_stop(column);
@@ -73,17 +81,18 @@ pub(super) fn expand_tabs(text: &str) -> String {
     expanded
 }
 
-fn tabify(line: &str, leading: bool) -> String {
+fn tabify(line: &str, leading: bool, start: usize) -> String {
     let mut output = String::with_capacity(line.len());
-    let mut column = 0;
+    let mut column = start;
     let mut rest = line;
     while !rest.is_empty() {
         let width = rest.bytes().take_while(|byte| *byte == b' ').count();
         if width > 0 {
             let end = column + width;
-            while next_tab_stop(column) <= end && next_tab_stop(column) - column > 1 {
-                output.push('\t');
-                column = next_tab_stop(column);
+            while next_tab_stop(column) <= end {
+                let stop = next_tab_stop(column);
+                output.push(if stop - column > 1 { '\t' } else { ' ' });
+                column = stop;
             }
             output.extend(std::iter::repeat_n(' ', end - column));
             column = end;
@@ -124,6 +133,10 @@ pub(super) fn word_range(text: &str, byte: usize) -> Range<usize> {
 }
 
 pub(super) fn transform(text: &str, command: EditorCommand) -> String {
+    transform_at_column(text, command, 0)
+}
+
+pub(super) fn transform_at_column(text: &str, command: EditorCommand, column: usize) -> String {
     if text.is_empty() && matches!(command, EditorCommand::Indent) {
         return " ".repeat(TAB_SIZE);
     }
@@ -164,9 +177,9 @@ pub(super) fn transform(text: &str, command: EditorCommand) -> String {
             EditorCommand::TrimLeading => output.push_str(line.trim_start_matches(is_space)),
             EditorCommand::TrimTrailing => output.push_str(line.trim_end_matches(is_space)),
             EditorCommand::TrimExcess => trim_excess(line, &mut output),
-            EditorCommand::Untabify => output.push_str(&expand_tabs(line)),
-            EditorCommand::TabifyAll => output.push_str(&tabify(line, false)),
-            EditorCommand::TabifyLeading => output.push_str(&tabify(line, true)),
+            EditorCommand::Untabify => output.push_str(&expand_tabs_from(line, column)),
+            EditorCommand::TabifyAll => output.push_str(&tabify(line, false, column)),
+            EditorCommand::TabifyLeading => output.push_str(&tabify(line, true, column)),
             _ => output.push_str(line),
         }
         output.push_str(ending);

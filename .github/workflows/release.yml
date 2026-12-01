@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing tag to build and publish
+        description: Existing tag, also selected as the workflow ref
         required: true
         type: string
 
@@ -36,13 +36,15 @@ jobs:
           TRIGGER_SHA: ${{ github.sha }}
         run: |
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ ]]
+          if [[ "$GITHUB_REF" != "refs/tags/$TAG" ]]; then
+            echo "::error::Run the release workflow from the selected version tag."
+            exit 1
+          fi
           version="$(cargo metadata --no-deps --locked --format-version=1 | jq -er '.packages[0].version')"
           test "$TAG" = "v$version"
           commit="$(git rev-parse HEAD)"
           test "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$commit"
-          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
-            test "$(git rev-parse "$TRIGGER_SHA^{commit}")" = "$commit"
-          fi
+          test "$(git rev-parse "$TRIGGER_SHA^{commit}")" = "$commit"
           printf 'tag=%s\ncommit=%s\n' "$TAG" "$commit" >> "$GITHUB_OUTPUT"
 
   build:
@@ -94,6 +96,9 @@ jobs:
             sqltools-windows-x64.zip
             sqltools-windows-arm64.zip
           )
+          shopt -s nullglob
+          packages=(*.tar.gz *.zip)
+          test "${#packages[@]}" = "${#assets[@]}"
           for asset in "${assets[@]}"; do test -s "$asset"; done
           sha256sum -- "${assets[@]}" > SHA256SUMS
           sha256sum --check SHA256SUMS
@@ -124,6 +129,10 @@ jobs:
             note_args=(--notes-file "$notes")
           fi
           if result="$(gh release view "$TAG" --json isDraft --jq .isDraft)"; then
+            if [[ "$result" == false ]]; then
+              echo "Release $TAG is already published."
+              exit 0
+            fi
             test "$result" = true
           else
             gh release create "$TAG" --draft --verify-tag --title "SQLTools $TAG" "${prerelease[@]}" "${note_args[@]}"
