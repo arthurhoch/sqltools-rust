@@ -4,6 +4,7 @@ use sqltools_rust::oracle::{
     Bind, BindType, Cell, Credentials, Event, Grid, ObjectRef, Profile, SessionInfo, Task,
     Transaction, Worker,
 };
+use sqltools_rust::script::{TokenKind, tokens};
 use zeroize::Zeroizing;
 
 fn invoke(worker: &Worker, task: Task) -> Result<Vec<Event>, Box<dyn Error>> {
@@ -55,6 +56,21 @@ fn status(events: &[Event]) -> Result<&SessionInfo, Box<dyn Error>> {
             _ => None,
         })
         .ok_or_else(|| "No session status was emitted".into())
+}
+
+fn ddl_tokens(worker: &Worker, object: ObjectRef) -> Result<Vec<String>, Box<dyn Error>> {
+    let events = invoke(worker, Task::Ddl(vec![object]))?;
+    let ddl = events
+        .iter()
+        .find_map(|event| match event {
+            Event::Ddl { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .ok_or("Object DDL was absent")?;
+    Ok(tokens(ddl)
+        .filter(|token| !matches!(token.kind, TokenKind::Whitespace | TokenKind::Comment))
+        .map(|token| ddl[token.bytes].trim_matches('"').to_ascii_uppercase())
+        .collect())
 }
 
 #[test]
@@ -380,14 +396,13 @@ fn nested_table_ddl(worker: &Worker) -> Result<(), Box<dyn Error>> {
         let table = object(&companies, "TABLE");
         let details = invoke(worker, Task::Describe(table.clone()))
             .map_err(|error| format!("Describe nested table fixture: {error}"))?;
-        let ddl = invoke(
-            worker,
-            Task::Ddl(vec![object(&address, "TYPE"), table.clone()]),
-        )
-        .map_err(|error| format!("Extract nested table DDL: {error}"))?;
+        let address_ddl = ddl_tokens(worker, object(&address, "TYPE"))
+            .map_err(|error| format!("Extract address type specification: {error}"))?;
+        let table_ddl = ddl_tokens(worker, table.clone())
+            .map_err(|error| format!("Extract nested table DDL: {error}"))?;
         let refused = invoke(worker, Task::TransformTable(table))
             .is_err_and(|error| error.to_string().contains("nested table columns"));
-        Ok((details, ddl, refused))
+        Ok((details, address_ddl, table_ddl, refused))
     })();
     let mut cleanup_result = Ok(());
     for drop in cleanup.into_iter().rev() {
@@ -396,7 +411,7 @@ fn nested_table_ddl(worker: &Worker) -> Result<(), Box<dyn Error>> {
             .map_err(|error| format!("Remove nested table fixture: {error}"));
         cleanup_result = cleanup_result.and(result);
     }
-    let (details, ddl, refused) = result?;
+    let (details, address_ddl, table_ddl, refused) = result?;
     cleanup_result?;
     assert!(details.iter().any(|event| matches!(
         event,
@@ -406,11 +421,39 @@ fn nested_table_ddl(worker: &Worker) -> Result<(), Box<dyn Error>> {
             })
         })
     )));
-    assert!(ddl.iter().any(|event| matches!(
-        event,
-        Event::Ddl { text, .. } if text.contains("NESTED TABLE") && text.contains("STORE AS")
-            && text.contains(&storage) && text.contains(&companies) && text.contains(&address)
-    )));
+    assert!(
+        address_ddl.contains(&address),
+        "Address type name was absent"
+    );
+    assert!(
+        address_ddl
+            .windows(2)
+            .any(|clause| clause == ["AS", "OBJECT"]),
+        "Address type specification was absent"
+    );
+    assert!(
+        table_ddl.contains(&companies),
+        "Parent table name was absent"
+    );
+    assert!(
+        table_ddl.contains(&collection),
+        "Collection type name was absent"
+    );
+    let nested_clause = table_ddl
+        .windows(3)
+        .position(|clause| clause == ["NESTED", "TABLE", "OFFICES"])
+        .ok_or("NESTED TABLE clause for OFFICES was absent")?;
+    let nested_clause = &table_ddl[nested_clause + 3..];
+    let store_clause = nested_clause
+        .windows(2)
+        .position(|clause| clause == ["STORE", "AS"])
+        .ok_or("STORE AS clause for OFFICES was absent")?;
+    let store_target = &nested_clause[store_clause + 2..];
+    assert!(
+        store_target.first() == Some(&storage)
+            || matches!(store_target, [_, dot, name, ..] if dot == "." && name == &storage),
+        "STORE AS targeted a different storage table"
+    );
     assert!(
         refused,
         "Rebuild draft accepted a table with nested storage"
