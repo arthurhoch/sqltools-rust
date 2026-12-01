@@ -265,17 +265,23 @@ pub(super) fn ddl(
         other => other.replace(' ', "_"),
     };
     let query = "SELECT DBMS_METADATA.GET_DDL(:1, :2, :3) FROM dual";
-    let mut row = connection
+    // The metadata CLOB requires a fresh cursor that stays open while it is read.
+    let mut rows = connection
         .statement(query)?
         .fetch_lobs()
+        .exclude_from_cache()
         .build()?
-        .query_row(&[&kind, &object.name, &object.owner])?;
+        .query(&[&kind, &object.name, &object.owner])?;
+    let mut row = rows
+        .next()
+        .ok_or(Error::Driver("Oracle did not return object DDL."))??;
     let mut ddl = String::new();
     const DDL_LIMIT: usize = 8 * 1024 * 1024;
     row.take::<oracledb::Lob>(0)?
         .take((DDL_LIMIT + 1) as u64)
         .read_to_string(&mut ddl)
         .map_err(oracledb::Error::from)?;
+    drop(rows);
     if ddl.len() > DDL_LIMIT {
         return Err(Error::Input(
             "Object DDL exceeds the 8 MiB worksheet limit.".into(),
