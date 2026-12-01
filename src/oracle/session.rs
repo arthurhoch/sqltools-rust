@@ -5,6 +5,7 @@ use std::{
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD};
+use bigdecimal::BigDecimal;
 use oracledb::{Connection, Cursor, OracleNumber, ToDbValue};
 use zeroize::Zeroizing;
 
@@ -74,6 +75,20 @@ impl Session {
                 if dbms_output {
                     self.set_dbms_output(true)?;
                 }
+            }
+            Task::TestConnection {
+                credentials,
+                timeout,
+            } => {
+                let mut test = Self {
+                    timeout: Duration::from_secs(timeout.clamp(1, 600)),
+                    ..Self::default()
+                };
+                test.open(credentials, &|_| {})?;
+                emit(Event::Output(format!(
+                    "Connection test succeeded for {}.",
+                    test.info.schema
+                )));
             }
             Task::Disconnect => {
                 self.disconnect();
@@ -819,7 +834,7 @@ fn bindings(
             let value: Box<dyn ToDbValue> = match (bind.kind, bind.text.as_deref()) {
                 (BindType::Text, Some(text)) => Box::new(text.to_owned()),
                 (BindType::Number, Some(number)) => {
-                    Box::new(number.parse::<OracleNumber>().map_err(|_| parse_error())?)
+                    Box::new(exact_number(number).ok_or_else(parse_error)?)
                 }
                 (BindType::Binary, Some(binary)) => {
                     Box::new(STANDARD.decode(binary).map_err(|_| parse_error())?)
@@ -829,9 +844,31 @@ fn bindings(
                 (BindType::Binary, None) => Box::new(oracledb::DB_TYPE_RAW),
                 (BindType::Cursor, _) => Box::new(oracledb::DB_TYPE_CURSOR),
             };
-            Ok((name.clone(), value))
+            Ok((format!("\"{name}\""), value))
         })
         .collect()
+}
+
+fn exact_number(number: &str) -> Option<OracleNumber> {
+    let number = number.trim();
+    if number.len() > 512 {
+        return None;
+    }
+    // Bound the exponent before normalizing or expanding decimal notation.
+    if let Some((_, exponent)) = number.split_once(['e', 'E'])
+        && exponent.parse::<i32>().ok()?.unsigned_abs() > 512
+    {
+        return None;
+    }
+    let decimal: BigDecimal = number.parse().ok()?;
+    let decimal = decimal.normalized();
+    let (coefficient, scale) = decimal.as_bigint_and_exponent();
+    let digits = coefficient.to_string().trim_start_matches('-').len();
+    let exponent = digits as i64 - scale - 1;
+    if digits > 38 || !(-130..126).contains(&exponent) {
+        return None;
+    }
+    decimal.to_plain_string().parse().ok()
 }
 
 fn session_stats(connection: &Connection) -> Result<BTreeMap<String, i64>> {

@@ -108,6 +108,10 @@ pub enum Task {
         timeout: u64,
         dbms_output: bool,
     },
+    TestConnection {
+        credentials: Credentials,
+        timeout: u64,
+    },
     Disconnect,
     Ping,
     Transaction(Transaction),
@@ -214,6 +218,20 @@ impl From<oracledb::Error> for Error {
             | WalletPasswordMissingOrInvalid(..) => {
                 Self::Driver("Check the Oracle TLS certificates and wallet configuration.")
             }
+            InvalidColumnIndex(..) | InvalidColumnName(..) => {
+                Self::Driver("The Oracle driver did not return the expected result column.")
+            }
+            UnsupportedConversion(..) | UnsupportedDbType(..) => {
+                Self::Driver("The result contains a type the Oracle thin driver cannot convert.")
+            }
+            InvalidBindName(..)
+            | MissingBindValue(..)
+            | WrongNumPositionalBinds(..)
+            | DifferentTypes(..) => Self::Driver("The Oracle driver rejected the bind parameters."),
+            NoDataFound => Self::Driver("The Oracle driver returned no data."),
+            OutOfData | UnexpectedResult | UnknownTtcMessageType(..) => {
+                Self::Driver("The Oracle driver could not read the server response.")
+            }
             _ => Self::Driver("The Oracle driver could not complete the requested operation."),
         }
     }
@@ -230,6 +248,7 @@ pub struct Worker {
     requests: SyncSender<Request>,
     pub events: Receiver<(u64, Event)>,
     cancel: Arc<AtomicBool>,
+    active: Arc<AtomicBool>,
 }
 
 impl Worker {
@@ -238,6 +257,8 @@ impl Worker {
         let (send, events) = mpsc::sync_channel(16);
         let cancel = Arc::new(AtomicBool::new(false));
         let token = Arc::clone(&cancel);
+        let active = Arc::new(AtomicBool::new(false));
+        let in_flight = Arc::clone(&active);
 
         thread::Builder::new()
             .name("sqltools-oracle".into())
@@ -254,6 +275,7 @@ impl Worker {
                             };
                             session.run(task, &token, &emit);
                             emit(Event::Status(session.info()));
+                            in_flight.store(false, Ordering::Release);
                             emit(Event::Finished);
                         }
                     }
@@ -263,12 +285,24 @@ impl Worker {
             requests,
             events,
             cancel,
+            active,
         })
     }
 
     pub fn submit(&self, task: Task, id: u64) -> bool {
+        if self
+            .active
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
         self.cancel.store(false, Ordering::Relaxed);
-        self.requests.try_send(Request::Task(task, id)).is_ok()
+        if self.requests.try_send(Request::Task(task, id)).is_ok() {
+            return true;
+        }
+        self.active.store(false, Ordering::Release);
+        false
     }
 
     pub fn set_bind(&self, name: String, bind: Bind) -> bool {

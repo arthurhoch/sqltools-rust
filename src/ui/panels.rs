@@ -1,6 +1,6 @@
 use std::{collections::BTreeSet, ops::RangeInclusive, path::PathBuf};
 
-use eframe::egui::{self, Align, Color32, FontId, RichText, Sense, Ui, vec2};
+use eframe::egui::{self, Align, Color32, RichText, Sense, Ui, vec2};
 use egui_extras::{Column as TableColumn, TableBuilder};
 
 use crate::{
@@ -8,7 +8,7 @@ use crate::{
     workspace,
 };
 
-use super::{App, accent, bar_frame};
+use super::{App, Toolbar, bar_frame, theme::grid_font};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum SideTab {
@@ -91,6 +91,17 @@ impl ResultTab {
             Self::History => "History",
             Self::Binds => "Bind Variables",
             Self::Find => "Find in Files",
+        }
+    }
+
+    fn icon(self) -> Option<usize> {
+        match self {
+            Self::Query => Some(0),
+            Self::Plan => Some(2),
+            Self::Output => Some(3),
+            Self::History => Some(4),
+            Self::Binds => Some(5),
+            Self::Find => None,
         }
     }
 }
@@ -200,9 +211,14 @@ impl App {
                     }
                 });
             });
-        bar_frame(ui, 8, 6).show(ui, |ui| {
+        let title = if ui.visuals().dark_mode {
+            ui.visuals().panel_fill
+        } else {
+            Color32::from_rgb(156, 180, 204)
+        };
+        bar_frame(ui, 6, 3).fill(title).show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new(tab.title()).strong().color(accent(ui)));
+                ui.label(RichText::new(tab.title()).strong());
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     if ui
                         .small_button("×")
@@ -243,7 +259,7 @@ impl App {
                     schemas = true;
                 }
                 if ui
-                    .add_enabled(ready, egui::Button::new("↻"))
+                    .add_enabled(ready, egui::Button::new("Refresh"))
                     .on_hover_text("Refresh objects")
                     .clicked()
                 {
@@ -575,11 +591,23 @@ impl App {
     }
 
     pub(super) fn result_panel(&mut self, ui: &mut Ui) {
+        ui.set_min_height(ui.available_height());
         let document_id = self.document().id;
         bar_frame(ui, 5, 4).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 for tab in ResultTab::ALL {
-                    ui.selectable_value(&mut self.document_mut().results.tab, tab, tab.title());
+                    let button = if let Some(image) = tab
+                        .icon()
+                        .and_then(|index| self.icons.image(Toolbar::Results, index))
+                    {
+                        egui::Button::image_and_text(image, tab.title())
+                            .selected(self.document().results.tab == tab)
+                    } else {
+                        egui::Button::selectable(self.document().results.tab == tab, tab.title())
+                    };
+                    if ui.add(button).clicked() {
+                        self.document_mut().results.tab = tab;
+                    }
                 }
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     if ui.small_button("×").on_hover_text("Hide results").clicked() {
@@ -1001,7 +1029,7 @@ fn show_grid(
                                     rect.left_center() + vec2(3.0, 0.0),
                                     egui::Align2::LEFT_CENTER,
                                     label,
-                                    FontId::monospace(12.0),
+                                    grid_font(),
                                     color,
                                 );
                                 if hit.clicked() {

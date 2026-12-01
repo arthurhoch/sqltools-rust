@@ -42,6 +42,13 @@ impl App {
     }
 
     pub(super) fn open_file(&mut self, path: PathBuf, line: Option<usize>) {
+        if crate::legacy::workspace_extension(&path) {
+            match Workspace::load(&path) {
+                Ok(workspace) => self.append_snapshot(workspace),
+                Err(error) => self.notice(format!("Could not open workspace: {error}")),
+            }
+            return;
+        }
         let path = path.canonicalize().unwrap_or(path);
         if let Some(existing) = self
             .documents
@@ -194,7 +201,14 @@ impl App {
     fn snapshot(&self) -> Workspace {
         Workspace::new(
             self.active,
-            self.documents.iter().map(|doc| doc.sheet.clone()).collect(),
+            self.documents
+                .iter()
+                .map(|doc| {
+                    let mut sheet = doc.sheet.clone();
+                    sheet.caret_line = Some(doc.editor.line_column.0);
+                    sheet
+                })
+                .collect(),
         )
     }
 
@@ -215,7 +229,13 @@ impl App {
     }
 
     pub(super) fn choose_workspace(&mut self) {
-        if let Some(path) = workspace_dialog().pick_file() {
+        if let Some(path) = workspace_dialog()
+            .add_filter(
+                "SQLTools 2.0 workspace or snapshot",
+                &["oe-workspace", "oe-snapshot"],
+            )
+            .pick_file()
+        {
             self.open_workspace(path);
         }
     }
@@ -224,7 +244,10 @@ impl App {
         match Workspace::load(&path) {
             Ok(workspace) => {
                 self.restore(workspace);
-                self.workspace_path = Some(path.clone());
+                self.workspace_path = path
+                    .extension()
+                    .is_some_and(|extension| extension == WORKSPACE_SUFFIX)
+                    .then_some(path.clone());
                 remember(&mut self.preferences.recent_workspaces, path);
                 self.persist_preferences();
                 self.notice("Workspace opened.");

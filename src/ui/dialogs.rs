@@ -77,8 +77,10 @@ impl App {
         }
         enum Click {
             Connect,
+            Test,
             Save,
             Remove,
+            Import,
         }
         let mut open = true;
         let mut clicked = None;
@@ -86,137 +88,219 @@ impl App {
         if dialog.port.is_empty() {
             dialog.port = dialog.profile.port.to_string();
         }
-        egui::Window::new("Connect to Oracle")
+        egui::Window::new("Connect")
             .open(&mut open)
             .resizable(false)
-            .default_width(430.0)
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .show(context, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("Saved profiles");
-                    egui::ComboBox::from_id_salt("profiles")
-                        .width(240.0)
-                        .selected_text(if dialog.profile.name.is_empty() {
-                            "New connection"
-                        } else {
-                            dialog.profile.name.as_str()
-                        })
-                        .show_ui(ui, |ui| {
-                            if ui
-                                .selectable_label(dialog.profile.name.is_empty(), "New connection")
-                                .clicked()
-                            {
+                ui.horizontal_top(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(370.0);
+                        egui::Frame::new()
+                            .fill(ui.visuals().extreme_bg_color)
+                            .stroke(ui.visuals().window_stroke)
+                            .show(ui, |ui| {
+                                use egui_extras::{Column, TableBuilder};
+                                TableBuilder::new(ui)
+                                    .id_salt("connection-profiles")
+                                    .striped(true)
+                                    .column(Column::initial(110.0).resizable(true))
+                                    .column(Column::initial(90.0).resizable(true))
+                                    .column(Column::remainder())
+                                    .min_scrolled_height(260.0)
+                                    .max_scroll_height(260.0)
+                                    .header(18.0, |mut header| {
+                                        for column in ["Tag", "User", "Database"] {
+                                            header.col(|ui| {
+                                                ui.label(column);
+                                            });
+                                        }
+                                    })
+                                    .body(|body| {
+                                        body.rows(
+                                            18.0,
+                                            self.preferences.profiles.len(),
+                                            |mut row| {
+                                                let profile =
+                                                    &self.preferences.profiles[row.index()];
+                                                let mut selected = false;
+                                                for field in [
+                                                    &profile.name,
+                                                    &profile.username,
+                                                    &profile.database,
+                                                ] {
+                                                    row.col(|ui| {
+                                                        selected |= ui
+                                                            .selectable_label(
+                                                                dialog.profile.name == profile.name,
+                                                                field,
+                                                            )
+                                                            .clicked();
+                                                    });
+                                                }
+                                                if selected {
+                                                    dialog.profile = profile.clone();
+                                                    dialog.port = profile.port.to_string();
+                                                    dialog.password = Zeroizing::default();
+                                                }
+                                            },
+                                        );
+                                    });
+                            });
+                        ui.horizontal(|ui| {
+                            if ui.small_button("New Profile").clicked() {
                                 dialog.profile = Profile::default();
                                 dialog.port = "1521".into();
                                 dialog.password = Zeroizing::default();
                             }
-                            for profile in &self.preferences.profiles {
-                                if ui
-                                    .selectable_label(
-                                        dialog.profile.name == profile.name,
-                                        &profile.name,
-                                    )
-                                    .clicked()
-                                {
-                                    dialog.profile = profile.clone();
-                                    dialog.port = profile.port.to_string();
-                                    dialog.password = Zeroizing::default();
-                                }
+                            if ui.small_button("Import Profiles…").clicked() {
+                                clicked = Some(Click::Import);
                             }
                         });
-                });
-                ui.separator();
-                egui::Grid::new("oracle-connect-fields")
-                    .num_columns(2)
-                    .spacing([15.0, 7.0])
-                    .show(ui, |ui| {
-                        field(ui, "Profile name", &mut dialog.profile.name);
-                        field(ui, "Username", &mut dialog.profile.username);
-                        ui.label("Password");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut *dialog.password)
-                                .password(true)
-                                .desired_width(260.0),
-                        );
-                        ui.end_row();
-                        ui.label("Connect using");
-                        ui.horizontal(|ui| {
-                            ui.selectable_value(
-                                &mut dialog.profile.target,
-                                Target::Service,
-                                "Service",
-                            );
-                            ui.selectable_value(&mut dialog.profile.target, Target::Sid, "SID");
-                            ui.selectable_value(&mut dialog.profile.target, Target::Tns, "TNS");
-                        });
-                        ui.end_row();
-                        if dialog.profile.target != Target::Tns {
-                            field(ui, "Host", &mut dialog.profile.host);
-                            field(ui, "Port", &mut dialog.port);
-                        }
-                        let database = match dialog.profile.target {
-                            Target::Service => "Service name",
-                            Target::Sid => "SID",
-                            Target::Tns => "Alias / descriptor",
-                        };
-                        field(ui, database, &mut dialog.profile.database);
-                        ui.label("Role");
-                        ui.horizontal(|ui| {
-                            ui.selectable_value(&mut dialog.profile.role, Role::Normal, "Normal");
-                            ui.selectable_value(&mut dialog.profile.role, Role::Sysdba, "SYSDBA");
-                            ui.selectable_value(&mut dialog.profile.role, Role::Sysoper, "SYSOPER");
-                        });
-                        ui.end_row();
                     });
-                ui.collapsing("Advanced", |ui| {
-                    ui.checkbox(&mut dialog.profile.read_only, "Read-only session");
-                    if dialog.profile.target != Target::Tns {
-                        ui.checkbox(&mut dialog.profile.tcps, "TCPS");
-                    }
-                    egui::Grid::new("oracle-connect-advanced")
-                        .num_columns(2)
-                        .show(ui, |ui| {
-                            field(ui, "TNS_ADMIN", &mut dialog.profile.tns_admin);
-                            field(ui, "Wallet directory", &mut dialog.profile.wallet);
+                    ui.separator();
+                    ui.vertical(|ui| {
+                        egui::Grid::new("oracle-connect-fields")
+                            .num_columns(2)
+                            .spacing([8.0, 6.0])
+                            .show(ui, |ui| {
+                                connect_field(ui, "Tag", &mut dialog.profile.name, true);
+                                connect_field(ui, "User", &mut dialog.profile.username, true);
+                                ui.label("Password");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut *dialog.password)
+                                        .password(true)
+                                        .desired_width(144.0),
+                                );
+                                ui.end_row();
+                                let direct = dialog.profile.target != Target::Tns;
+                                if !direct {
+                                    connect_field(ui, "TNS", &mut dialog.profile.database, true);
+                                }
+                                ui.label("");
+                                let mut bypass = direct;
+                                if ui.checkbox(&mut bypass, "Bypass tnsnames.ora").changed() {
+                                    dialog.profile.target =
+                                        if bypass { Target::Service } else { Target::Tns };
+                                }
+                                ui.end_row();
+                                connect_field(ui, "Host", &mut dialog.profile.host, direct);
+                                connect_field(ui, "TCP Port", &mut dialog.port, direct);
+                                let database = if dialog.profile.target == Target::Sid {
+                                    "SID"
+                                } else {
+                                    "Service name"
+                                };
+                                if direct {
+                                    connect_field(ui, database, &mut dialog.profile.database, true);
+                                }
+                                let mut service = dialog.profile.target == Target::Service;
+                                ui.label("");
+                                if ui
+                                    .add_enabled(
+                                        direct,
+                                        egui::Checkbox::new(
+                                            &mut service,
+                                            "Use Service instead of SID",
+                                        ),
+                                    )
+                                    .changed()
+                                {
+                                    dialog.profile.target = if service {
+                                        Target::Service
+                                    } else {
+                                        Target::Sid
+                                    };
+                                }
+                                ui.end_row();
+                                ui.label("Mode");
+                                egui::ComboBox::from_id_salt("connection-mode")
+                                    .width(140.0)
+                                    .selected_text(role_label(dialog.profile.role))
+                                    .show_ui(ui, |ui| {
+                                        for role in [Role::Normal, Role::Sysdba, Role::Sysoper] {
+                                            ui.selectable_value(
+                                                &mut dialog.profile.role,
+                                                role,
+                                                role_label(role),
+                                            );
+                                        }
+                                    });
+                                ui.end_row();
+                                ui.label("");
+                                ui.checkbox(&mut dialog.profile.read_only, "Read Only");
+                                ui.end_row();
+                            });
+                        let port_valid = dialog.profile.target == Target::Tns
+                            || dialog.port.parse::<u16>().is_ok_and(|port| port > 0);
+                        let valid = port_valid
+                            && !dialog.profile.username.trim().is_empty()
+                            && !dialog.profile.database.trim().is_empty();
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(
+                                    valid && self.job.is_none(),
+                                    egui::Button::new("Connect"),
+                                )
+                                .clicked()
+                            {
+                                clicked = Some(Click::Connect);
+                            }
+                            if ui
+                                .add_enabled(
+                                    valid && !dialog.profile.name.trim().is_empty(),
+                                    egui::Button::new("Save"),
+                                )
+                                .clicked()
+                            {
+                                clicked = Some(Click::Save);
+                            }
+                            if ui.button("Close").clicked() {
+                                dialog.open = false;
+                            }
                         });
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(valid && self.job.is_none(), egui::Button::new("Test"))
+                                .clicked()
+                            {
+                                clicked = Some(Click::Test);
+                            }
+                            if ui
+                                .add_enabled(
+                                    self.preferences
+                                        .profiles
+                                        .iter()
+                                        .any(|profile| profile.name == dialog.profile.name),
+                                    egui::Button::new("Delete"),
+                                )
+                                .clicked()
+                            {
+                                clicked = Some(Click::Remove);
+                            }
+                        });
+                        ui.collapsing("Settings…", |ui| {
+                            if dialog.profile.target != Target::Tns {
+                                ui.checkbox(&mut dialog.profile.tcps, "TCPS");
+                            }
+                            egui::Grid::new("oracle-connect-advanced")
+                                .num_columns(2)
+                                .show(ui, |ui| {
+                                    connect_field(
+                                        ui,
+                                        "TNS_ADMIN",
+                                        &mut dialog.profile.tns_admin,
+                                        true,
+                                    );
+                                    connect_field(ui, "Wallet", &mut dialog.profile.wallet, true);
+                                });
+                        });
+                    });
                 });
                 ui.separator();
-                ui.horizontal(|ui| {
-                    let port_valid = dialog.profile.target == Target::Tns
-                        || dialog.port.parse::<u16>().is_ok_and(|port| port > 0);
-                    let valid = port_valid
-                        && !dialog.profile.username.trim().is_empty()
-                        && !dialog.profile.database.trim().is_empty();
-                    if ui
-                        .add_enabled(valid && self.job.is_none(), egui::Button::new("Connect"))
-                        .clicked()
-                    {
-                        clicked = Some(Click::Connect);
-                    }
-                    if ui
-                        .add_enabled(
-                            valid && !dialog.profile.name.trim().is_empty(),
-                            egui::Button::new("Save Profile"),
-                        )
-                        .clicked()
-                    {
-                        clicked = Some(Click::Save);
-                    }
-                    if ui
-                        .add_enabled(
-                            self.preferences
-                                .profiles
-                                .iter()
-                                .any(|profile| profile.name == dialog.profile.name),
-                            egui::Button::new("Remove Profile"),
-                        )
-                        .clicked()
-                    {
-                        clicked = Some(Click::Remove);
-                    }
-                });
+                ui.label(&self.output_status);
             });
-        if !open {
+        if !open || !dialog.open {
             self.connect.password = Zeroizing::default();
             self.connect.open = false;
         }
@@ -242,6 +326,19 @@ impl App {
                     self.connect_to(credentials);
                 }
             }
+            Click::Test => {
+                let credentials = Credentials {
+                    profile: profile.clone(),
+                    password: Zeroizing::new(self.connect.password.to_string()),
+                };
+                self.submit(
+                    Task::TestConnection {
+                        credentials,
+                        timeout: self.preferences.settings.timeout_seconds,
+                    },
+                    "Testing connection",
+                );
+            }
             Click::Save => {
                 self.preferences
                     .profiles
@@ -260,6 +357,43 @@ impl App {
                 self.persist_preferences();
                 self.notice("Connection profile removed.");
             }
+            Click::Import => self.import_profiles(),
+        }
+    }
+
+    fn import_profiles(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("SQLTools connections", &["xml"])
+            .pick_file()
+        else {
+            return;
+        };
+        match crate::legacy::read_profiles(&path) {
+            Ok(profiles) => {
+                let count = profiles.len();
+                for mut profile in profiles {
+                    let base = profile.name.clone();
+                    let mut duplicate = 1;
+                    while self
+                        .preferences
+                        .profiles
+                        .iter()
+                        .any(|existing| existing.name == profile.name)
+                    {
+                        duplicate += 1;
+                        profile.name = format!("{base} ({duplicate})");
+                    }
+                    self.preferences.profiles.push(profile);
+                }
+                self.preferences
+                    .profiles
+                    .sort_by(|left, right| left.name.cmp(&right.name));
+                self.persist_preferences();
+                self.notice(format!(
+                    "Imported {count} profile(s). Enter the passwords when connecting."
+                ));
+            }
+            Err(error) => self.notice(format!("Could not import profiles: {error}")),
         }
     }
 
@@ -629,4 +763,21 @@ fn pattern(needle: &str, case_sensitive: bool, use_regex: bool) -> Result<Regex,
         .case_insensitive(!case_sensitive)
         .build()
         .map_err(|error| error.to_string())
+}
+
+fn connect_field(ui: &mut Ui, label: &str, value: &mut String, enabled: bool) {
+    ui.label(label);
+    ui.add_enabled(
+        enabled,
+        egui::TextEdit::singleline(value).desired_width(144.0),
+    );
+    ui.end_row();
+}
+
+fn role_label(role: Role) -> &'static str {
+    match role {
+        Role::Normal => "Normal",
+        Role::Sysdba => "SYSDBA",
+        Role::Sysoper => "SYSOPER",
+    }
 }

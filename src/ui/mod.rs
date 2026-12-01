@@ -2,6 +2,7 @@ mod dialogs;
 mod editor;
 mod files;
 mod panels;
+mod theme;
 
 use std::{
     fs,
@@ -23,21 +24,20 @@ use crate::{
 use dialogs::{ConnectDialog, FindDialog};
 use editor::Editor;
 use panels::{Browser, ResultTab, Results, SideTab};
+use theme::{Icons, Toolbar, apply_style};
+
+pub(crate) use theme::window_icon;
 
 pub(super) struct Document {
     id: u64,
     sheet: Worksheet,
-    title: Option<String>,
     editor: Editor,
     results: Results,
 }
 
 impl Document {
     fn name(&self) -> &str {
-        self.sheet.path.as_ref().map_or_else(
-            || self.title.as_deref().unwrap_or("Untitled"),
-            |_| self.sheet.title(),
-        )
+        self.sheet.title()
     }
 }
 
@@ -139,6 +139,7 @@ pub(super) struct App {
     pub(super) cell_view: Option<(String, String)>,
     refresh_after_connect: bool,
     paste_pending: bool,
+    icons: Icons,
 }
 
 impl App {
@@ -149,6 +150,7 @@ impl App {
             .and_then(|path| fs::read(path.join("preferences.json")).ok())
             .and_then(|bytes| serde_json::from_slice::<Preferences>(&bytes).ok())
             .unwrap_or_default();
+        theme::load_fonts(&context.egui_ctx);
         apply_style(&context.egui_ctx, preferences.settings.dark_mode);
         let wake = context.egui_ctx.clone();
         let worker = Worker::start(move || wake.request_repaint());
@@ -186,6 +188,7 @@ impl App {
             cell_view: None,
             refresh_after_connect: false,
             paste_pending: false,
+            icons: Icons::new(&context.egui_ctx),
         };
         if paths.is_empty()
             && app.preferences.settings.autosave
@@ -196,10 +199,7 @@ impl App {
             app.output_status = "Workspace restored".into();
         }
         for path in paths {
-            if path
-                .extension()
-                .is_some_and(|extension| extension == "sqltools-workspace")
-            {
+            if crate::legacy::workspace_extension(&path) {
                 app.open_workspace(path);
             } else {
                 app.open_file(path, None);
@@ -222,14 +222,18 @@ impl App {
         self.add_document(Worksheet::new(text), title);
     }
 
-    pub(super) fn add_document(&mut self, sheet: Worksheet, title: Option<String>) {
+    pub(super) fn add_document(&mut self, mut sheet: Worksheet, title: Option<String>) {
         let id = self.next_id;
         self.next_id += 1;
+        if title.is_some() {
+            sheet.label = title;
+        }
+        let mut editor = Editor::default();
+        editor.goto = sheet.caret_line;
         self.documents.push(Document {
             id,
             sheet,
-            title,
-            editor: Editor::default(),
+            editor,
             results: Results::default(),
         });
         self.active = self.documents.len() - 1;
@@ -310,6 +314,11 @@ impl App {
                     }
                 }
                 Event::Output(message) => {
+                    if self.job.as_ref().is_some_and(|job| {
+                        job.label == "Testing connection" || job.label == "Connecting"
+                    }) {
+                        self.output_status = message.clone();
+                    }
                     if let Some(index) = document {
                         self.documents[index].results.push_output(None, message);
                     }
@@ -676,6 +685,8 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         let context = ui.ctx().clone();
+        ui.painter()
+            .rect_filled(ui.max_rect(), 0.0, ui.visuals().extreme_bg_color);
         if context.input(|input| input.viewport().close_requested()) && !self.allow_exit {
             context.send_viewport_cmd(ViewportCommand::CancelClose);
             self.ask_exit(&context);
@@ -699,9 +710,13 @@ impl eframe::App for App {
             .resizable(false)
             .frame(bar_frame(ui, 4, 1))
             .show(ui, |ui| self.menu(ui));
-        Panel::top("toolbar")
+        Panel::top("file-toolbar")
             .resizable(false)
-            .frame(bar_frame(ui, 6, 3))
+            .frame(bar_frame(ui, 4, 2))
+            .show(ui, |ui| self.file_toolbar(ui));
+        Panel::top("session-toolbar")
+            .resizable(false)
+            .frame(bar_frame(ui, 4, 2))
             .show(ui, |ui| self.toolbar(ui));
         Panel::bottom("status")
             .resizable(false)
@@ -743,58 +758,6 @@ fn accent(ui: &Ui) -> Color32 {
     } else {
         Color32::from_rgb(33, 86, 151)
     }
-}
-
-fn apply_style(context: &Context, dark: bool) {
-    let mut visuals = if dark {
-        egui::Visuals::dark()
-    } else {
-        egui::Visuals::light()
-    };
-    if !dark {
-        use Color32 as C;
-        visuals.panel_fill = C::from_rgb(237, 242, 247);
-        visuals.window_fill = C::from_rgb(250, 252, 254);
-        visuals.extreme_bg_color = C::from_rgb(253, 254, 255);
-        visuals.faint_bg_color = C::from_rgb(243, 247, 252);
-        visuals.override_text_color = Some(C::from_rgb(34, 48, 63));
-        visuals.selection.bg_fill = C::from_rgb(181, 212, 251);
-        visuals.selection.stroke.color = C::from_rgb(27, 76, 137);
-        visuals.widgets.inactive.bg_fill = C::from_rgb(232, 239, 246);
-        visuals.widgets.inactive.bg_stroke.color = C::from_rgb(186, 201, 217);
-        visuals.widgets.hovered.bg_fill = C::from_rgb(219, 233, 250);
-        visuals.widgets.active.bg_fill = C::from_rgb(205, 225, 250);
-        visuals.window_stroke.color = C::from_rgb(170, 189, 209);
-    }
-    for state in [
-        &mut visuals.widgets.inactive,
-        &mut visuals.widgets.hovered,
-        &mut visuals.widgets.active,
-        &mut visuals.widgets.noninteractive,
-    ] {
-        state.corner_radius = egui::CornerRadius::same(3);
-    }
-    let theme = if dark {
-        egui::Theme::Dark
-    } else {
-        egui::Theme::Light
-    };
-    context.set_theme(theme);
-    context.set_visuals_of(theme, visuals);
-    context.style_mut_of(theme, |style| {
-        style.spacing.item_spacing = egui::vec2(6.0, 4.0);
-        style.spacing.interact_size.y = 20.0;
-        style.spacing.button_padding = egui::vec2(7.0, 3.0);
-        style
-            .text_styles
-            .insert(egui::TextStyle::Body, egui::FontId::proportional(13.0));
-        style
-            .text_styles
-            .insert(egui::TextStyle::Button, egui::FontId::proportional(13.0));
-        style
-            .text_styles
-            .insert(egui::TextStyle::Small, egui::FontId::proportional(11.0));
-    });
 }
 
 impl App {
@@ -900,9 +863,11 @@ impl App {
                         ("Lowercase", Action::Lower),
                         ("Complete", Action::Complete),
                     ],
-                )
+                );
+                self.encoding_menu(ui);
+                self.template_menu(ui);
             });
-            ui.menu_button("Format", |ui| {
+            ui.menu_button("Text/Format", |ui| {
                 self.menu_entries(ui, &context, &[("Format SQL", Action::Format)])
             });
             ui.menu_button("Grid", |ui| self.grid_menu(ui));
@@ -1016,64 +981,116 @@ impl App {
         }
     }
 
-    fn toolbar(&mut self, ui: &mut Ui) {
+    fn file_toolbar(&mut self, ui: &mut Ui) {
         let context = ui.ctx().clone();
         egui::ScrollArea::horizontal()
-            .id_salt("toolbar-scroll")
+            .id_salt("file-tools")
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    for (label, hint, action) in [
-                        ("New", "New worksheet", Action::New),
-                        ("Open…", "Open SQL or PL/SQL file", Action::Open),
-                        ("Save", "Save worksheet", Action::Save),
-                        ("|", "", Action::New),
-                        ("Connect…", "Open an Oracle connection", Action::Connect),
-                        (
-                            "Commit",
-                            "Commit current Oracle transaction",
-                            Action::Commit,
-                        ),
-                        (
-                            "Rollback",
-                            "Roll back current Oracle transaction",
-                            Action::Rollback,
-                        ),
-                        ("|", "", Action::New),
-                        (
-                            "▶ Execute",
-                            "Execute selection or statement at caret (F9)",
-                            Action::Run,
-                        ),
-                        (
-                            "Run Script",
-                            "Run selection or worksheet (F5)",
-                            Action::Script,
-                        ),
-                        ("Explain", "Explain plan (F10)", Action::Explain),
-                        (
-                            "Cancel",
-                            "Stop after the current Oracle call",
-                            Action::Cancel,
-                        ),
-                        ("|", "", Action::New),
-                        ("Format", "Format SQL", Action::Format),
+                    ui.spacing_mut().item_spacing.x = 1.0;
+                    for (index, hint, action) in [
+                        (0, "New", Action::New),
+                        (1, "Open…", Action::Open),
+                        (2, "Save", Action::Save),
+                        (3, "Save All", Action::SaveAll),
+                        (4, "Open Workspace…", Action::OpenWorkspace),
+                        (5, "Save Workspace", Action::SaveWorkspace),
+                        (6, "Open Snapshot", Action::QuickOpen),
+                        (7, "Quick Save Snapshot", Action::QuickSave),
+                        (8, "File Panel", Action::ShowSide(SideTab::Files)),
+                        (14, "Find", Action::Find),
+                        (15, "Replace", Action::Find),
+                        (18, "Find in Files", Action::FindFiles),
+                        (19, "Comment / Uncomment", Action::Comment),
+                        (21, "Lowercase", Action::Lower),
+                        (22, "Uppercase", Action::Upper),
+                        (24, "Expand Template or Complete", Action::Complete),
+                        (25, "Toggle Bookmark", Action::ToggleBookmark),
+                        (26, "Next Bookmark", Action::NextBookmark),
                     ] {
-                        if label == "|" {
+                        if matches!(index, 4 | 6 | 8 | 14 | 19 | 25) {
                             ui.separator();
-                        } else {
-                            let label = if matches!(action, Action::Run) {
-                                RichText::new(label).color(accent(ui)).strong()
-                            } else {
-                                RichText::new(label)
-                            };
-                            if ui
-                                .add_enabled(self.enabled(action), egui::Button::new(label))
-                                .on_hover_text(hint)
-                                .clicked()
-                            {
-                                self.action(action, &context);
-                            }
+                        }
+                        if self
+                            .icons
+                            .button(ui, Toolbar::File, index, hint, self.enabled(action))
+                        {
+                            self.action(action, &context);
+                        }
+                    }
+                });
+            });
+    }
+
+    fn toolbar(&mut self, ui: &mut Ui) {
+        let context = ui.ctx().clone();
+        egui::ScrollArea::horizontal()
+            .id_salt("session-tools")
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 1.0;
+                    for (index, hint, action) in [
+                        (0, "Connect…", Action::Connect),
+                        (1, "Disconnect", Action::Disconnect),
+                        (2, "Test Connection", Action::Ping),
+                    ] {
+                        if self.icons.button(
+                            ui,
+                            Toolbar::Connection,
+                            index,
+                            hint,
+                            self.enabled(action),
+                        ) {
+                            self.action(action, &context);
+                        }
+                    }
+                    ui.separator();
+                    let description = self
+                        .session
+                        .connection
+                        .as_deref()
+                        .unwrap_or("Not connected");
+                    let response =
+                        ui.add(egui::Button::new(description).min_size(egui::vec2(230.0, 21.0)));
+                    if response
+                        .on_hover_text("Select an Oracle connection")
+                        .clicked()
+                    {
+                        self.action(Action::Connect, &context);
+                    }
+                    ui.separator();
+                    if self.icons.button(
+                        ui,
+                        Toolbar::Connection,
+                        4,
+                        "Read Only",
+                        self.enabled(Action::ReadOnly),
+                    ) {
+                        self.action(Action::ReadOnly, &context);
+                    }
+                    ui.separator();
+                    for (index, hint, action) in [
+                        (0, "Cancel", Action::Cancel),
+                        (1, "Commit", Action::Commit),
+                        (2, "Rollback", Action::Rollback),
+                        (3, "Execute Current (F9)", Action::Run),
+                        (5, "Execute Script (F5)", Action::Script),
+                        (9, "Object List (Alt+3)", Action::ShowSide(SideTab::Objects)),
+                        (10, "Explain Plan (F10)", Action::Explain),
+                        (11, "Object Viewer", Action::ShowSide(SideTab::Viewer)),
+                        (12, "DBMS Output", Action::OutputOn),
+                        (13, "Session Statistics", Action::Stats),
+                    ] {
+                        if matches!(index, 3 | 9 | 12) {
+                            ui.separator();
+                        }
+                        if self
+                            .icons
+                            .button(ui, Toolbar::Sql, index, hint, self.enabled(action))
+                        {
+                            self.action(action, &context);
                         }
                     }
                 });
@@ -1088,7 +1105,8 @@ impl App {
             } else {
                 ui.visuals().weak_text_color()
             };
-            ui.label(RichText::new("●").color(color).small());
+            let (light, _) = ui.allocate_exact_size(egui::vec2(8.0, 12.0), egui::Sense::hover());
+            ui.painter().circle_filled(light.center(), 3.0, color);
             ui.label(
                 self.session
                     .connection

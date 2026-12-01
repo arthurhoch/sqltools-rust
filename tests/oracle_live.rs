@@ -22,6 +22,7 @@ fn invoke(worker: &Worker, task: Task) -> Result<Vec<Event>, Box<dyn Error>> {
 }
 
 fn run(worker: &Worker, sql: &str, rows: usize) -> Result<Vec<Event>, Box<dyn Error>> {
+    let operation = sql.split_whitespace().take(2).collect::<Vec<_>>().join(" ");
     invoke(
         worker,
         Task::Run {
@@ -31,6 +32,7 @@ fn run(worker: &Worker, sql: &str, rows: usize) -> Result<Vec<Event>, Box<dyn Er
             statistics: false,
         },
     )
+    .map_err(|error| format!("{operation}: {error}").into())
 }
 
 fn grid(events: &[Event]) -> Result<&Grid, Box<dyn Error>> {
@@ -70,11 +72,10 @@ fn worksheet_session() -> Result<(), Box<dyn Error>> {
         Task::Connect {
             credentials: Credentials { profile, password },
             timeout: 20,
-            dbms_output: true,
+            dbms_output: false,
         },
     )?;
     assert_eq!(status(&session)?.schema, "SQLTOOLS_TEST");
-    assert!(status(&session)?.dbms_output);
 
     let number = "12345678901234567890123456789012345678";
     assert!(worker.set_bind(
@@ -105,6 +106,8 @@ fn worksheet_session() -> Result<(), Box<dyn Error>> {
     assert_eq!(rest.rows[0][0].text(), "3");
     assert!(rest.more.is_none());
 
+    let enabled = invoke(&worker, Task::DbmsOutput(true))?;
+    assert!(status(&enabled)?.dbms_output);
     let output = run(
         &worker,
         "VAR value NUMBER\nBEGIN\n :value := 42;\n DBMS_OUTPUT.PUT_LINE('worksheet output');\nEND;\n/\nPRINT value",
@@ -116,6 +119,7 @@ fn worksheet_session() -> Result<(), Box<dyn Error>> {
             .any(|event| matches!(event, Event::Output(text) if text.contains("worksheet output")))
     );
     assert!(output.iter().any(|event| matches!(event, Event::Bindings(binds) if binds.iter().any(|(name, value)| name == "VALUE" && value.text.as_deref() == Some("42")))));
+    invoke(&worker, Task::DbmsOutput(false))?;
 
     let lob = run(
         &worker,

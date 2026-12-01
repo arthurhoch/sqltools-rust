@@ -15,12 +15,17 @@ pub enum Encoding {
     Utf8Bom,
     Utf16Le,
     Utf16Be,
+    Windows1252,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Worksheet {
     pub text: String,
     pub path: Option<PathBuf>,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub caret_line: Option<usize>,
     #[serde(default)]
     pub encoding: Encoding,
     #[serde(default)]
@@ -35,6 +40,8 @@ impl Worksheet {
             modified: !text.is_empty(),
             text,
             path: None,
+            label: None,
+            caret_line: None,
             encoding: Encoding::Utf8,
             bookmarks: Vec::new(),
         }
@@ -45,6 +52,8 @@ impl Worksheet {
         Ok(Self {
             text,
             path: Some(path),
+            label: None,
+            caret_line: None,
             encoding,
             modified: false,
             bookmarks: Vec::new(),
@@ -56,6 +65,7 @@ impl Worksheet {
             .as_deref()
             .and_then(Path::file_name)
             .and_then(|name| name.to_str())
+            .or(self.label.as_deref())
             .unwrap_or("Untitled")
     }
 
@@ -64,6 +74,16 @@ impl Worksheet {
         let encoded = match self.encoding {
             Encoding::Utf8 => std::borrow::Cow::Borrowed(text),
             Encoding::Utf8Bom => std::borrow::Cow::Owned([b"\xef\xbb\xbf", text].concat()),
+            Encoding::Windows1252 => {
+                let (bytes, _, replacements) = encoding_rs::WINDOWS_1252.encode(&self.text);
+                if replacements {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "This text requires a Unicode encoding. Choose UTF-8 or UTF-16 under Text → File Encoding.",
+                    ));
+                }
+                bytes
+            }
             Encoding::Utf16Le | Encoding::Utf16Be => {
                 let little_endian = self.encoding == Encoding::Utf16Le;
                 let mut bytes = if little_endian {
@@ -125,7 +145,7 @@ impl Default for Settings {
         Self {
             row_limit: 1_000,
             timeout_seconds: 30,
-            editor_size: 14.0,
+            editor_size: 12.0,
             use_dbms_output: false,
             session_statistics: false,
             dark_mode: false,
@@ -177,7 +197,12 @@ impl Workspace {
     }
 
     pub fn load(path: &Path) -> io::Result<Self> {
-        Self::from_json(&fs::read_to_string(path)?)
+        let data = fs::read(path)?;
+        if data.starts_with(crate::legacy::WORKSPACE_SIGNATURE) {
+            return crate::legacy::read_workspace(path, &data);
+        }
+        let json = std::str::from_utf8(&data).map_err(io::Error::other)?;
+        Self::from_json(json)
     }
 
     pub fn save(&self, path: &Path) -> io::Result<()> {
@@ -196,7 +221,10 @@ pub fn config_directory() -> Option<PathBuf> {
 }
 
 pub fn read_sql(path: &Path) -> io::Result<(String, Encoding)> {
-    let bytes = fs::read(path)?;
+    decode_sql(fs::read(path)?)
+}
+
+pub(crate) fn decode_sql(bytes: Vec<u8>) -> io::Result<(String, Encoding)> {
     if let Some(bytes) = bytes.strip_prefix(b"\xef\xbb\xbf") {
         return utf8(bytes.to_vec(), Encoding::Utf8Bom);
     }
@@ -206,7 +234,14 @@ pub fn read_sql(path: &Path) -> io::Result<(String, Encoding)> {
     } else if let Some(utf16) = bytes.strip_prefix(b"\xfe\xff") {
         (utf16, Encoding::Utf16Be)
     } else {
-        return utf8(bytes, Encoding::Utf8);
+        return match String::from_utf8(bytes) {
+            Ok(text) => Ok((text, Encoding::Utf8)),
+            Err(error) => {
+                let bytes = error.into_bytes();
+                let (text, _) = encoding_rs::WINDOWS_1252.decode_without_bom_handling(&bytes);
+                Ok((text.into_owned(), Encoding::Windows1252))
+            }
+        };
     };
     if !encoded.len().is_multiple_of(2) {
         return Err(io::Error::new(

@@ -74,6 +74,15 @@ impl Editor {
             let gutter_rect = Rect::from_min_size(start, vec2(gutter - 1.0, h));
             ui.painter()
                 .rect_filled(gutter_rect, 0.0, ui.visuals().faint_bg_color);
+            if !ui.visuals().dark_mode {
+                let y = start.y + 3.0 + self.line_column.0.saturating_sub(1) as f32 * row_height;
+                let line = Rect::from_min_max(
+                    pos2(start.x + gutter, y),
+                    pos2(start.x + justify, y + row_height),
+                );
+                ui.painter()
+                    .rect_filled(line, 0.0, Color32::from_rgb(255, 255, 192));
+            }
             ui.painter().vline(
                 gutter_rect.right(),
                 gutter_rect.y_range(),
@@ -118,6 +127,7 @@ impl Editor {
                         changed = true;
                     }
                 }
+                ui.add_space(7.0);
                 let text_id = editor_id(id);
                 if let Some(range) = self.cursor.take() {
                     let mut state =
@@ -223,15 +233,36 @@ fn highlight(text: &str, size: f32, dark: bool) -> LayoutJob {
     for token in script::tokens(text) {
         let word = &text[token.bytes];
         let colors = match token.kind {
-            TokenKind::Comment => ((80, 112, 90), (139, 173, 150)),
-            TokenKind::Literal => ((150, 40, 48), (233, 152, 137)),
-            TokenKind::Identifier => ((98, 77, 31), (226, 198, 127)),
-            TokenKind::Bind => ((106, 45, 135), (218, 165, 239)),
-            TokenKind::Word if script::is_keyword(word) => ((31, 75, 163), (136, 180, 252)),
-            _ => ((36, 49, 62), (217, 222, 232)),
+            TokenKind::Comment => ((128, 128, 128), (139, 173, 150)),
+            TokenKind::Literal => ((0, 128, 0), (233, 152, 137)),
+            TokenKind::Identifier => ((0, 0, 0), (226, 198, 127)),
+            TokenKind::Bind => ((212, 0, 0), (218, 165, 239)),
+            TokenKind::Word if script::is_keyword(word) => ((0, 0, 128), (136, 180, 252)),
+            TokenKind::Word if word.as_bytes().first().is_some_and(u8::is_ascii_digit) => {
+                ((0, 128, 0), (139, 173, 150))
+            }
+            _ => ((0, 0, 0), (217, 222, 232)),
         };
         let (r, g, b) = if dark { colors.1 } else { colors.0 };
-        let format = TextFormat::simple(FontId::monospace(size), Color32::from_rgb(r, g, b));
+        let color = Color32::from_rgb(r, g, b);
+        let mut format = TextFormat::simple(FontId::monospace(size), color);
+        if matches!(token.kind, TokenKind::Word)
+            && script::is_keyword(word)
+            && !matches!(
+                word.to_ascii_uppercase().as_str(),
+                "BEGIN"
+                    | "DECLARE"
+                    | "END"
+                    | "EXCEPTION"
+                    | "IF"
+                    | "THEN"
+                    | "ELSE"
+                    | "ELSIF"
+                    | "LOOP"
+            )
+        {
+            format.underline = Stroke::new(1.0, color);
+        }
         job.append(word, 0.0, format);
     }
     job
@@ -241,6 +272,7 @@ impl App {
     pub(super) fn editor_panel(&mut self, ui: &mut Ui) {
         let mut close = None;
         bar_frame(ui, 4, 3).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
             egui::ScrollArea::horizontal()
                 .id_salt("worksheet-tabs-scroll")
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
@@ -254,7 +286,20 @@ impl App {
                                 document.name().to_string()
                             };
                             ui.push_id(document.id, |ui| {
-                                let response = ui.selectable_label(active == index, title);
+                                let response = if ui.visuals().dark_mode {
+                                    ui.selectable_label(active == index, title)
+                                } else {
+                                    let fill = if active == index {
+                                        Color32::from_rgb(202, 218, 182)
+                                    } else {
+                                        Color32::from_rgb(220, 226, 237)
+                                    };
+                                    ui.add(
+                                        egui::Button::new(title)
+                                            .fill(fill)
+                                            .stroke(Stroke::new(1.0, Color32::from_gray(159))),
+                                    )
+                                };
                                 if response.clicked() {
                                     active = index;
                                 }
@@ -317,6 +362,7 @@ impl App {
             }
         }
         let size = self.preferences.settings.editor_size.clamp(10.0, 30.0);
+        ruler(ui, size);
         let document = self.document_mut();
         if document
             .editor
@@ -346,6 +392,73 @@ impl App {
                 ("Find / Replace…", Action::Find),
             ],
         );
+    }
+
+    pub(super) fn encoding_menu(&mut self, ui: &mut Ui) {
+        use crate::workspace::Encoding;
+        ui.menu_button("File Encoding", |ui| {
+            for (label, encoding) in [
+                ("UTF-8", Encoding::Utf8),
+                ("UTF-8 with BOM", Encoding::Utf8Bom),
+                ("UTF-16 LE with BOM", Encoding::Utf16Le),
+                ("UTF-16 BE with BOM", Encoding::Utf16Be),
+                ("Windows-1252", Encoding::Windows1252),
+            ] {
+                if ui
+                    .selectable_value(&mut self.document_mut().sheet.encoding, encoding, label)
+                    .changed()
+                {
+                    self.document_mut().sheet.modified = true;
+                    self.dirty_snapshot = true;
+                    ui.close();
+                }
+            }
+        });
+    }
+
+    pub(super) fn template_menu(&mut self, ui: &mut Ui) {
+        ui.menu_button("PL/SQL Templates", |ui| {
+            let document = self.document();
+            let range = completion_range(&document.sheet.text, document.editor.caret);
+            let prefix = document.sheet.text[range].to_ascii_uppercase();
+            let templates = crate::legacy::templates();
+            for template in templates.iter().filter(|template| {
+                prefix.is_empty()
+                    || (prefix.len() >= template.min_prefix
+                        && template.keyword.starts_with(&prefix))
+            }) {
+                if ui.button(&template.name).clicked() {
+                    self.insert_template(template);
+                    ui.close();
+                }
+            }
+            ui.menu_button("All Templates", |ui| {
+                for template in templates {
+                    if ui.button(&template.name).clicked() {
+                        self.insert_template(template);
+                        ui.close();
+                    }
+                }
+            });
+        });
+    }
+
+    fn insert_template(&mut self, template: &crate::legacy::Template) {
+        let document = self.document_mut();
+        let range = completion_range(&document.sheet.text, document.editor.caret);
+        let start = range.start;
+        replace_range(document, range, &template.text);
+        let line = line_offset(&template.text, template.line + 1);
+        let column = template
+            .text
+            .lines()
+            .nth(template.line)
+            .map_or(0, |line| line.chars().count().min(template.column));
+        let offset = start + script::char_to_byte(&template.text, line + column);
+        document
+            .editor
+            .select_bytes(&document.sheet.text, offset..offset);
+        self.dirty_snapshot = true;
     }
 
     pub(super) fn editor_action(&mut self, action: Action, context: &Context) {
@@ -496,6 +609,31 @@ impl App {
             self.notice("No matching completions.");
         } else {
             self.document_mut().editor.completion = choices;
+        }
+    }
+}
+
+fn ruler(ui: &mut Ui, size: f32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 12.0), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, 0.0, ui.visuals().panel_fill);
+    let stroke = Stroke::new(1.0, ui.visuals().window_stroke.color);
+    painter.hline(rect.x_range(), rect.bottom(), stroke);
+    let step = (size * 0.60).max(5.0);
+    let left = rect.left() + 56.0;
+    let max = ((rect.right() - left) / step).max(0.0) as usize;
+    for column in 0..max {
+        let x = left + column as f32 * step;
+        let height = if column.is_multiple_of(10) { 5.0 } else { 2.0 };
+        painter.vline(x, rect.bottom() - height..=rect.bottom(), stroke);
+        if column.is_multiple_of(10) && column > 0 {
+            painter.text(
+                pos2(x, rect.top()),
+                Align2::CENTER_TOP,
+                column,
+                FontId::monospace(8.0),
+                ui.visuals().text_color(),
+            );
         }
     }
 }
