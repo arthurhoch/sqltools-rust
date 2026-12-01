@@ -4,8 +4,11 @@
 
 - Restored Cascade, horizontal and vertical tiling, Open Files, worksheet switching, and workbook tab context menus.
 - Added search, stable sorting, and disjoint record selection to query results. Copy and export follow the displayed order. The Cell Viewer previews text-oriented HTML and XML locally.
+- Added individual cell selection and a drag preview. Delimited and markup exports retain selected column positions.
 - Added a token-aware formatter for common SQL and PL/SQL constructs, including compound triggers and complete statements selected inside a PL/SQL unit. Formatting preferences are available through Text/Format.
+- Added matching-token navigation, automatic closing and surrounding, template tooltips, and opening a worksheet path from the cursor.
 - Added the Properties panel, package members and overloads, table and index partition metadata, type attributes, and LOB storage details to Object Viewer.
+- Added external table metadata and recycle bin space totals by object. Object browsing uses DBA views when available.
 
 ## 0.2.0-beta.1
 

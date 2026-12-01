@@ -1,4 +1,11 @@
-use super::{FormatOptions, Gap, Lexeme, TokenKind, Writer, brick::LinkedInsert};
+use super::{
+    FormatOptions, Gap, Lexeme, TokenKind, Writer,
+    brick::LinkedInsert,
+    delete::{DeleteLayout, Returning},
+    inline_width,
+    projection::ProjectionLayout,
+    update,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -56,26 +63,83 @@ pub(super) fn emit<'a>(
     } else {
         None
     };
+    let update = if command == Kind::Update {
+        update::UpdateLayout::new(tokens)
+    } else {
+        None
+    };
+    let merge_update = if command == Kind::Merge {
+        update::UpdateLayout::in_merge(tokens)
+    } else {
+        None
+    };
+    let merge_returning = if command == Kind::Merge {
+        Returning::for_merge(tokens, options)
+    } else {
+        None
+    };
+    let delete = (command == Kind::Delete).then(|| DeleteLayout::new(tokens));
+    let output_start = writer.output.len();
     let mut queries = vec![Query::new(command, 0)];
     let mut parentheses = 0_usize;
     for (index, &token) in tokens.iter().enumerate() {
-        let mut depth = level + queries.len() - 1;
+        let mut depth = level + queries.last()?.indent;
         let mut gap = if index == 0 { first_gap } else { Gap::KeepLine };
         let mut lowercase_alias = false;
         let previous = index.checked_sub(1).map(|previous| tokens[previous]);
 
         let nested = queries.len() > 1;
         let query = queries.last_mut()?;
+        let inline_query = query.inline;
         if token.text == ")" && query.parentheses == parentheses && nested {
+            depth = level + query.closing_indent;
             queries.pop();
-            depth -= 1;
-            gap = Gap::Line;
+            gap = if inline_query { Gap::Inline } else { Gap::Line };
         } else if query.parentheses == parentheses && !token.comment() {
             let (placement, extra_depth) = query.place(tokens, index, previous, options);
             lowercase_alias = options.lowercase_aliases && query.is_alias(token);
             depth += extra_depth;
             if index != 0 {
                 gap = placement;
+            }
+        }
+        if inline_query {
+            gap = Gap::Inline;
+        }
+        if !nested && let Some(update) = &update {
+            (gap, depth) = update.placement(tokens, index, level, gap, depth, options);
+        }
+        if !nested && let Some(delete) = &delete {
+            (gap, depth) = delete.placement(tokens, index, level, gap, depth);
+        }
+        if !nested && command == Kind::Merge {
+            if let Some(layout) = merge_update
+                .as_ref()
+                .filter(|layout| layout.covers_set(index))
+            {
+                (gap, depth) = layout.placement(tokens, index, level + 1, gap, depth, options);
+            } else if let Some((position, indent)) = merge_returning
+                .as_ref()
+                .and_then(|shape| shape.place(index))
+            {
+                gap = if matches!(position, Gap::Line) {
+                    Gap::OneLine
+                } else {
+                    position
+                };
+                depth = level + indent;
+            } else if token.word("LOG") {
+                gap = Gap::OneLine;
+                depth = level + 1;
+            } else if token.word("REJECT") {
+                gap = Gap::Line;
+                depth = level + 2;
+            } else if token.text == "(" && previous.is_some_and(|previous| previous.word("USING")) {
+                gap = Gap::Pad(0);
+            } else if token.text == ";"
+                || token.text == "(" && previous.is_some_and(|previous| previous.word("INSERT"))
+            {
+                gap = Gap::Inline;
             }
         }
         if let Some((placement, linked_level)) =
@@ -113,14 +177,59 @@ pub(super) fn emit<'a>(
                     .copied()
                     .find(|item| !item.comment());
                 if next.is_some_and(|item| item.any_word(&["SELECT", "WITH"])) {
-                    queries.push(Query::new(Kind::Query, parentheses));
+                    let mut child = Query::new(Kind::Query, parentheses);
+                    let parent_indent = queries.last()?.indent;
+                    let dml_indent = if nested {
+                        None
+                    } else if command == Kind::Merge {
+                        Some(1)
+                    } else {
+                        update
+                            .as_ref()
+                            .and_then(|layout| layout.subquery_level(index))
+                            .or_else(|| {
+                                delete
+                                    .as_ref()
+                                    .and_then(|layout| layout.subquery_level(index))
+                            })
+                    };
+                    child.closing_indent = dml_indent.unwrap_or(parent_indent);
+                    child.indent = child.closing_indent + 1;
+                    child.inline = inline_query
+                        || !nested
+                            && (update.is_some() || delete.is_some())
+                            && short_query(&tokens[index + 1..]);
+                    child.merge_projection = command == Kind::Merge;
+                    queries.push(child);
                 }
             }
             ")" => parentheses = parentheses.checked_sub(1)?,
             _ => {}
         }
     }
-    (parentheses == 0).then_some(())
+    if parentheses != 0 {
+        return None;
+    }
+    if update.is_some() || delete.is_some() {
+        update::align_comments(&mut writer.output, output_start);
+    }
+    Some(())
+}
+
+fn short_query(tokens: &[Lexeme<'_>]) -> bool {
+    let mut depth = 0_usize;
+    for (index, token) in tokens.iter().copied().enumerate() {
+        if token.comment() {
+            return false;
+        }
+        match token.text {
+            "(" => depth += 1,
+            ")" if depth == 0 => return inline_width(&tokens[..index]) <= 60,
+            ")" => depth -= 1,
+            _ => {}
+        }
+    }
+    false
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -144,6 +253,13 @@ struct Query {
     between: bool,
     seen_select: bool,
     alias_expected: bool,
+    indent: usize,
+    closing_indent: usize,
+    inline: bool,
+    wrap_projection_at: Option<usize>,
+    merge_predicate: bool,
+    merge_projection: bool,
+    projection_layout: Option<ProjectionLayout>,
 }
 
 impl Query {
@@ -158,6 +274,13 @@ impl Query {
             between: false,
             seen_select: false,
             alias_expected: false,
+            indent: 0,
+            closing_indent: 0,
+            inline: false,
+            wrap_projection_at: Some(40),
+            merge_predicate: false,
+            merge_projection: false,
+            projection_layout: None,
         }
     }
 
@@ -196,8 +319,17 @@ impl Query {
             self.inline_hint = tokens
                 .get(index + 1)
                 .is_some_and(|token| token.text.starts_with("/*+"));
-            self.multiline_projection =
-                vertical_projection(&tokens[index + 1..], options.items_per_row);
+            self.multiline_projection = vertical_projection(
+                &tokens[index + 1..],
+                if self.merge_projection {
+                    u8::MAX
+                } else {
+                    options.items_per_row
+                },
+                self.wrap_projection_at,
+            );
+            self.projection_layout = (self.merge_projection && self.multiline_projection)
+                .then(|| ProjectionLayout::new(tokens, index + 1, self.indent, options));
             return (Gap::Line, 0);
         }
         if token.word("WITH") && self.clause == Clause::Start {
@@ -224,6 +356,7 @@ impl Query {
         }
         if token.word("WHERE") || token.word("HAVING") || token.any_word(&["CONNECT", "START"]) {
             if self.kind == Kind::Merge && self.clause == Clause::MergeBranch {
+                self.merge_predicate = true;
                 return (Gap::Line, 2);
             }
             self.clause = Clause::Predicate;
@@ -256,10 +389,19 @@ impl Query {
             if token.any_word(&["USING", "ON", "WHEN"]) {
                 if token.word("WHEN") {
                     self.clause = Clause::MergeBranch;
+                    self.merge_predicate = false;
                 }
                 return (Gap::Line, 1);
             }
             if self.clause == Clause::MergeBranch {
+                if self.merge_predicate && token.any_word(&["AND", "OR"]) {
+                    return (Gap::Line, 3);
+                }
+                if self.merge_predicate
+                    && previous.is_some_and(|previous| previous.any_word(&["AND", "OR"]))
+                {
+                    return (Gap::Inline, 3);
+                }
                 if token.any_word(&["UPDATE", "DELETE", "INSERT", "SET"]) {
                     return (Gap::Line, 2);
                 }
@@ -281,6 +423,9 @@ impl Query {
                 && previous.is_some_and(|previous| previous.word("SELECT"))
             {
                 return (Gap::Inline, 0);
+            }
+            if let Some(layout) = &self.projection_layout {
+                return (layout.place(index), 1);
             }
             if self.multiline_projection
                 && previous.is_some_and(|previous| previous.text == "," || previous.word("SELECT"))
@@ -318,13 +463,15 @@ fn starts_join(tokens: &[Lexeme<'_>], index: usize, previous: Option<Lexeme<'_>>
                 .is_some_and(|token| token.word("JOIN"))
 }
 
-fn vertical_projection(tokens: &[Lexeme<'_>], items_per_row: u8) -> bool {
+fn vertical_projection(tokens: &[Lexeme<'_>], items_per_row: u8, width: Option<usize>) -> bool {
     let mut depth = 0_usize;
     let mut commas = 0;
     let mut broken = false;
-    for token in tokens.iter().copied() {
+    let mut end = tokens.len();
+    for (index, token) in tokens.iter().copied().enumerate() {
         if depth == 0 {
             if token.word("FROM") || matches!(token.text, ";" | ")") {
+                end = index;
                 break;
             }
             commas += usize::from(token.text == ",");
@@ -336,5 +483,7 @@ fn vertical_projection(tokens: &[Lexeme<'_>], items_per_row: u8) -> bool {
             _ => {}
         }
     }
-    commas >= usize::from(items_per_row.max(1)) || commas > 0 && broken
+    commas >= usize::from(items_per_row.max(1))
+        || commas > 0 && broken
+        || width.is_some_and(|maximum| inline_width(&tokens[..end]) > maximum)
 }

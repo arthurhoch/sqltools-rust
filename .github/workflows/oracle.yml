@@ -46,8 +46,21 @@ jobs:
             target
           key: rust-oracle-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ inputs.source || github.sha }}
           restore-keys: rust-oracle-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
+      - name: Prepare the external table fixture directory
+        env:
+          ORACLE_CONTAINER: ${{ job.services.oracle.id }}
+        run: |
+          docker exec "$ORACLE_CONTAINER" mkdir -p /tmp/sqltools-external
+          docker exec -i "$ORACLE_CONTAINER" sqlplus -s / as sysdba <<'SQL'
+          WHENEVER SQLERROR EXIT SQL.SQLCODE
+          ALTER SESSION SET CONTAINER = FREEPDB1;
+          CREATE OR REPLACE DIRECTORY SQLTOOLS_TEST_EXT AS '/tmp/sqltools-external';
+          GRANT READ ON DIRECTORY SQLTOOLS_TEST_EXT TO SQLTOOLS_TEST;
+          EXIT
+          SQL
       - name: Test against the disposable Oracle service
         env:
           SQLTOOLS_TEST_PORT: ${{ job.services.oracle.ports['1521'] }}
           SQLTOOLS_TEST_PASSWORD: SqlToolsCiOnly23
+          SQLTOOLS_TEST_EXT_DIRECTORY: SQLTOOLS_TEST_EXT
         run: cargo test --locked --test oracle_live -- --ignored

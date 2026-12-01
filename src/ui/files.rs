@@ -1,5 +1,6 @@
 use std::{
-    fs,
+    env, fs,
+    ops::Range,
     path::{Path, PathBuf},
     time::Instant,
 };
@@ -40,6 +41,46 @@ impl App {
             for path in paths {
                 self.open_file(path, None);
             }
+        }
+    }
+
+    pub(super) fn open_under_cursor(&mut self) {
+        let document = self.document();
+        let text = &document.sheet.text;
+        let caret = crate::script::char_to_byte(text, document.editor.caret);
+        let selection = crate::script::char_to_byte(text, document.editor.selection.start)
+            ..crate::script::char_to_byte(text, document.editor.selection.end);
+        let Some(reference) = file_reference(text, caret, selection) else {
+            self.notice("Put the cursor on a file name or select its path.");
+            return;
+        };
+        let current = document.sheet.path.as_deref().and_then(Path::parent);
+        let open = self
+            .documents
+            .iter()
+            .filter_map(|doc| doc.sheet.path.as_deref()?.parent());
+        let workspace = self
+            .workspace_file
+            .as_ref()
+            .and_then(|file| file.path().parent());
+        let working = env::current_dir().ok();
+        let search_path = env::var_os("PATH");
+        let directories = current
+            .into_iter()
+            .map(Path::to_owned)
+            .chain(working)
+            .chain(workspace.into_iter().map(Path::to_owned))
+            .chain(open.map(Path::to_owned))
+            .chain(
+                search_path
+                    .as_deref()
+                    .into_iter()
+                    .flat_map(env::split_paths),
+            );
+        if let Some(path) = find_reference(Path::new(reference), directories) {
+            self.open_file(path, None);
+        } else {
+            self.notice(format!("File not found: {reference}"));
         }
     }
 
@@ -519,9 +560,130 @@ impl App {
     }
 }
 
+fn file_reference(text: &str, caret: usize, selection: Range<usize>) -> Option<&str> {
+    fn clean(value: &str) -> Option<&str> {
+        let value = value.trim().trim_start_matches('@').trim();
+        let value = [('"', '"'), ('\'', '\''), ('<', '>')]
+            .into_iter()
+            .find_map(|(left, right)| value.strip_prefix(left)?.strip_suffix(right))
+            .unwrap_or(value);
+        (!value.is_empty() && !value.contains(['\r', '\n', '\0'])).then_some(value)
+    }
+    if !selection.is_empty() {
+        return clean(text.get(selection)?);
+    }
+    let start = text[..caret].rfind('\n').map_or(0, |line| line + 1);
+    let line = text[start..]
+        .split_once('\n')
+        .map_or(&text[start..], |(line, _)| line);
+    let relative = caret - start;
+    let mut quoted = None;
+    for (offset, character) in line.char_indices() {
+        if let Some((start, closing)) = quoted {
+            if character == closing {
+                if (start..=offset + character.len_utf8()).contains(&relative) {
+                    return clean(&line[start..offset + character.len_utf8()]);
+                }
+                quoted = None;
+            }
+        } else if matches!(character, '"' | '\'' | '<') {
+            quoted = Some((offset, if character == '<' { '>' } else { character }));
+        }
+    }
+    let boundary = |c: char| {
+        c.is_whitespace() || matches!(c, '@' | '"' | '\'' | '<' | '>' | '(' | ')' | ',' | ';')
+    };
+    let left = line[..relative].rfind(boundary).map_or(0, |offset| {
+        offset + line[offset..].chars().next().map_or(0, char::len_utf8)
+    });
+    let right = relative
+        + line[relative..]
+            .find(boundary)
+            .unwrap_or(line.len() - relative);
+    clean(&line[left..right])
+}
+
+fn find_reference(
+    reference: &Path,
+    directories: impl IntoIterator<Item = PathBuf>,
+) -> Option<PathBuf> {
+    let sql = reference
+        .extension()
+        .is_none()
+        .then(|| reference.with_extension("sql"));
+    if reference.is_absolute() {
+        return [Some(reference), sql.as_deref()]
+            .into_iter()
+            .flatten()
+            .find(|path| path.is_file())
+            .map(Path::to_owned);
+    }
+    let mut visited = std::collections::HashSet::new();
+    for directory in directories {
+        if !visited.insert(directory.clone()) {
+            continue;
+        }
+        for path in [Some(reference), sql.as_deref()].into_iter().flatten() {
+            let candidate = directory.join(path);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_file_at_cursor_opens_the_referenced_worksheet() -> std::io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let parent = temp.path().join("start.sql");
+        let child = temp.path().join("child worksheet.sql");
+        let statement = "@@\"child worksheet.sql\"";
+        fs::write(&parent, statement)?;
+        fs::write(&child, "select 2 from dual;")?;
+        let context = Context::default();
+        let mut app = App::initialize(&context, None, vec![parent]);
+        let document = app.document_mut();
+        let at = statement.find("worksheet").unwrap();
+        document.editor.select_bytes(&document.sheet.text, at..at);
+
+        app.open_under_cursor();
+        assert_eq!(app.documents.len(), 2);
+        assert_eq!(app.document().name(), "child worksheet.sql");
+        assert_eq!(app.document().sheet.text, "select 2 from dual;");
+        Ok(())
+    }
+
+    #[test]
+    fn worksheet_references_support_quotes_unicode_and_relative_search_order() -> std::io::Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        let first = temp.path().join("worksheet");
+        let second = temp.path().join("path");
+        fs::create_dir(&first)?;
+        fs::create_dir(&second)?;
+        let worksheet = first.join("café demo.sql");
+        fs::write(&worksheet, "select 1 from dual;")?;
+        fs::write(second.join("café demo.sql"), "select 2 from dual;")?;
+        let text = "prompt start\n@@\"café demo\"\nprompt done";
+        let caret = text.find("demo").unwrap();
+        let reference = file_reference(text, caret, 0..0).unwrap();
+        assert_eq!(reference, "café demo");
+        assert_eq!(
+            find_reference(Path::new(reference), [first, second]),
+            Some(worksheet)
+        );
+        assert_eq!(
+            file_reference(" @lib/init.sql;", 6, 0..0),
+            Some("lib/init.sql")
+        );
+        assert!(file_reference(text, caret, 0..text.len()).is_none());
+        Ok(())
+    }
 
     #[test]
     fn close_others_saves_only_the_worksheets_being_closed() -> std::io::Result<()> {

@@ -29,6 +29,7 @@ const PLAN_NODES: u32 = 4_096;
 pub(super) struct Session {
     connection: Option<Connection>,
     info: SessionInfo,
+    dictionary: objects::DictionaryAccess,
     login_user: String,
     instance_name: String,
     defines: BTreeMap<String, String>,
@@ -180,7 +181,8 @@ impl Session {
                 kind,
             } => {
                 emit(Event::Objects(objects::list(
-                    self.connection()?,
+                    self.connection.as_ref().ok_or(Error::Offline)?,
+                    &mut self.dictionary,
                     &schema,
                     &filter,
                     &kind,
@@ -192,15 +194,13 @@ impl Session {
                 cancel,
             )?)),
             Task::Describe(object) => emit(Event::Object(objects::describe(
-                self.connection()?,
+                self.connection.as_ref().ok_or(Error::Offline)?,
+                &mut self.dictionary,
                 object,
                 cancel,
             )?)),
-            Task::RecycleBin => emit(Event::Grid(objects::query_grid(
+            Task::RecycleBin => emit(Event::Grid(objects::recycle_bin(
                 self.connection()?,
-                "Recycle Bin",
-                "SELECT object_name, original_name, type, droptime, can_undrop, can_purge FROM user_recyclebin ORDER BY droptime DESC",
-                &[],
                 cancel,
             )?)),
             Task::Ddl(objects) => self.extract_ddl(&objects, cancel, emit)?,
@@ -303,6 +303,7 @@ impl Session {
         self.cursors.clear();
         self.connection.take();
         self.info = SessionInfo::default();
+        self.dictionary = objects::DictionaryAccess::default();
         self.login_user.clear();
         self.instance_name.clear();
         self.reset_connection_defines();
@@ -641,6 +642,12 @@ impl Session {
                 self.info.pending_transaction = true;
             }
             let mut result = statement.execute_named(&refs)?;
+            if session_control
+                || command.eq_ignore_ascii_case("GRANT")
+                || command.eq_ignore_ascii_case("REVOKE")
+            {
+                self.dictionary = objects::DictionaryAccess::default();
+            }
             if transaction_end || statement.is_ddl() && !session_control {
                 self.info.pending_transaction = false;
                 self.cursors.clear();

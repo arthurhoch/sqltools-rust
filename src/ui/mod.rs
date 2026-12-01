@@ -79,6 +79,7 @@ enum Confirm {
 enum Action {
     New,
     Open,
+    OpenUnderCursor,
     Save,
     SaveAs,
     SaveAll,
@@ -599,6 +600,7 @@ impl App {
         match action {
             Action::New => self.new_document(String::new(), None),
             Action::Open => self.choose_open(),
+            Action::OpenUnderCursor => self.open_under_cursor(),
             Action::Save => {
                 self.save_file(self.active, false);
             }
@@ -892,6 +894,21 @@ impl App {
                 Action::FindFiles,
             ),
             (Modifiers::COMMAND, Key::G, Action::GoTo),
+            (
+                Modifiers::CTRL,
+                Key::CloseBracket,
+                Action::Editor(EditorCommand::FindMatch),
+            ),
+            (
+                Modifiers::CTRL | Modifiers::SHIFT,
+                Key::CloseBracket,
+                Action::Editor(EditorCommand::SelectMatch),
+            ),
+            (
+                Modifiers::CTRL | Modifiers::SHIFT,
+                Key::CloseCurlyBracket,
+                Action::Editor(EditorCommand::SelectMatch),
+            ),
             (Modifiers::COMMAND, Key::Slash, Action::Comment),
             (Modifiers::CTRL, Key::F4, Action::Close),
             (Modifiers::ALT | Modifiers::SHIFT, Key::F4, Action::CloseAll),
@@ -991,6 +1008,7 @@ impl App {
                 ],
                 KeyPrefix::Editor => &[
                     (Key::Q, Action::Duplicate),
+                    (Key::F, Action::OpenUnderCursor),
                     (Key::E, Action::Format),
                     (Key::S, Action::Editor(EditorCommand::SortLines)),
                     (Key::J, Action::Editor(EditorCommand::JoinLines)),
@@ -1285,6 +1303,11 @@ impl App {
                         ("Find / Replace…", Action::Find),
                         ("Go to Line…", Action::GoTo),
                         ("Find in Files…", Action::FindFiles),
+                        ("Find Match", Action::Editor(EditorCommand::FindMatch)),
+                        (
+                            "Find Match & Select",
+                            Action::Editor(EditorCommand::SelectMatch),
+                        ),
                         ("Toggle Bookmark", Action::ToggleBookmark),
                         ("Next Bookmark", Action::NextBookmark),
                     ],
@@ -1669,36 +1692,40 @@ impl App {
 mod tests {
     use super::*;
 
+    fn control_key() -> Modifiers {
+        Modifiers {
+            ctrl: true,
+            command: !cfg!(target_os = "macos"),
+            ..Modifiers::NONE
+        }
+    }
+
+    fn press(app: &mut App, context: &Context, key: Key, modifiers: Modifiers) {
+        let raw = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key,
+                physical_key: Some(key),
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }],
+            ..Default::default()
+        };
+        context
+            .run_ui(raw, |ui| app.shortcuts(ui.ctx()))
+            .textures_delta
+            .clear();
+    }
+
     #[test]
     fn shift_format_chord_opens_settings_and_plain_chord_formats_the_worksheet() {
         let context = Context::default();
         let mut app = App::initialize(&context, None, Vec::new());
         let original = "select id from demo;";
         app.document_mut().sheet.text = original.into();
-        let control = Modifiers {
-            ctrl: true,
-            command: !cfg!(target_os = "macos"),
-            ..Modifiers::NONE
-        };
-        let press = |app: &mut App, key, modifiers| {
-            let raw = egui::RawInput {
-                events: vec![egui::Event::Key {
-                    key,
-                    physical_key: Some(key),
-                    pressed: true,
-                    repeat: false,
-                    modifiers,
-                }],
-                ..Default::default()
-            };
-            context
-                .run_ui(raw, |ui| app.shortcuts(ui.ctx()))
-                .textures_delta
-                .clear();
-        };
-
-        press(&mut app, Key::K, control | Modifiers::SHIFT);
-        press(&mut app, Key::E, Modifiers::NONE);
+        let control = control_key();
+        press(&mut app, &context, Key::K, control | Modifiers::SHIFT);
+        press(&mut app, &context, Key::E, Modifiers::NONE);
         assert_eq!(
             app.format_options,
             Some(app.preferences.settings.formatting)
@@ -1706,9 +1733,40 @@ mod tests {
         assert_eq!(app.document().sheet.text, original);
 
         app.format_options = None;
-        press(&mut app, Key::K, control);
-        press(&mut app, Key::E, Modifiers::NONE);
+        press(&mut app, &context, Key::K, control);
+        press(&mut app, &context, Key::E, Modifiers::NONE);
         assert_eq!(app.document().sheet.text, "select id\nfrom demo;");
         assert!(app.format_options.is_none());
+    }
+
+    #[test]
+    fn bracket_shortcuts_jump_and_select_without_editing_the_worksheet() {
+        let context = Context::default();
+        let mut app = App::initialize(&context, None, Vec::new());
+        let sql = "select f(q'[é) ]') from dual;";
+        let opening = sql.find('(').unwrap();
+        let closing = sql.rfind(')').unwrap();
+        let document = app.document_mut();
+        document.sheet.text = sql.to_owned();
+        document.editor.select_bytes(sql, opening..opening);
+
+        press(&mut app, &context, Key::CloseBracket, control_key());
+        assert_eq!(
+            script::char_to_byte(sql, app.document().editor.caret),
+            closing
+        );
+        press(
+            &mut app,
+            &context,
+            Key::CloseCurlyBracket,
+            control_key() | Modifiers::SHIFT,
+        );
+        let selection = &app.document().editor.selection;
+        assert_eq!(
+            script::char_to_byte(sql, selection.start)..script::char_to_byte(sql, selection.end),
+            opening..closing + 1
+        );
+        assert_eq!(app.document().sheet.text, sql);
+        assert!(!app.document().sheet.modified);
     }
 }

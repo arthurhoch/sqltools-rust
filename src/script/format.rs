@@ -1,6 +1,9 @@
 mod brick;
+mod delete;
 mod plsql;
+mod projection;
 mod sql;
+mod update;
 
 use std::ops::Range;
 
@@ -104,7 +107,17 @@ fn format_statements(
         .rfind('\n')
         .map_or(0, |index| index + 1);
     for statement in statements(text).filter(|statement| statement.command == Command::Sql) {
-        let lexemes = lex(statement.text(text));
+        let mut bytes = statement.bytes.clone();
+        let mut lexemes = lex(statement.text(text));
+        let tail = &text[bytes.end..];
+        if lexemes
+            .first()
+            .is_some_and(|token| token.any_word(&["DELETE", "MERGE"]))
+            && tail.trim_start().starts_with(';')
+        {
+            bytes.end += tail.len() - tail.trim_start().len() + 1;
+            lexemes = lex(&text[bytes.clone()]);
+        }
         let start = source_offset + statement.bytes.start;
         if let Some(index) = source[previous_start..start].rfind('\n') {
             line_start = previous_start + index + 1;
@@ -117,9 +130,9 @@ fn format_statements(
             sql::format(&lexemes, eol, base, options)
         };
         if let Some(formatted) = formatted.filter(|result| same_tokens(&lexemes, result, options)) {
-            output.push_str(&text[copied..statement.bytes.start]);
+            output.push_str(&text[copied..bytes.start]);
             output.push_str(&formatted);
-            copied = statement.bytes.end;
+            copied = bytes.end;
         }
     }
     output.push_str(&text[copied..]);
@@ -241,6 +254,9 @@ enum Gap {
     Inline,
     KeepLine,
     Line,
+    OneLine,
+    LineAt(usize),
+    Pad(usize),
 }
 
 struct Writer<'a> {
@@ -269,7 +285,7 @@ impl<'a> Writer<'a> {
     fn push_spelling(&mut self, token: Lexeme<'a>, level: usize, gap: Gap, spelling: &str) {
         if let Some(previous) = self.previous {
             let line_count = token.leading.bytes().filter(|&byte| byte == b'\n').count();
-            if matches!(gap, Gap::Line)
+            if matches!(gap, Gap::Line | Gap::OneLine | Gap::LineAt(_))
                 || previous.text.starts_with("--")
                 || line_count > 1
                 || line_count != 0 && matches!(gap, Gap::KeepLine)
@@ -288,12 +304,20 @@ impl<'a> Writer<'a> {
                                 self.output.push('\r');
                             }
                             self.output.push('\n');
+                            if matches!(gap, Gap::OneLine) {
+                                break;
+                            }
                         }
                     }
                 }
-                let indents = level * usize::from(self.options.indent_width.clamp(1, 32));
+                let indents = match gap {
+                    Gap::LineAt(column) => column,
+                    _ => level * usize::from(self.options.indent_width.clamp(1, 32)),
+                };
                 self.output
                     .extend(std::iter::repeat_n(' ', self.base + indents));
+            } else if let Gap::Pad(space) = gap {
+                self.output.extend(std::iter::repeat_n(' ', space));
             } else if space_between(previous, token) {
                 self.output.push(' ');
             }
@@ -345,6 +369,51 @@ fn space_between(left: Lexeme<'_>, right: Lexeme<'_>) -> bool {
         || matches!(right.text, ":=" | "=" | "=>" | "||")
 }
 
+fn inline_width(tokens: &[Lexeme<'_>]) -> usize {
+    tokens.first().map_or(0, |token| token.text.chars().count())
+        + tokens
+            .windows(2)
+            .map(|pair| pair[1].text.chars().count() + usize::from(space_between(pair[0], pair[1])))
+            .sum::<usize>()
+}
+
+fn outer_tokens(tokens: &[Lexeme<'_>]) -> impl Iterator<Item = usize> {
+    let mut parentheses = 0_usize;
+    let mut cases = 0_usize;
+    tokens
+        .iter()
+        .enumerate()
+        .filter_map(move |(index, &token)| {
+            let outer = parentheses == 0 && cases == 0;
+            if token.text == "(" {
+                parentheses += 1;
+            } else if token.text == ")" {
+                parentheses = parentheses.saturating_sub(1);
+            } else if token.word("CASE") {
+                cases += 1;
+            } else if token.word("END") {
+                cases = cases.saturating_sub(1);
+            }
+            outer.then_some(index)
+        })
+}
+
+fn comma_items(tokens: &[Lexeme<'_>], range: Range<usize>) -> Vec<Range<usize>> {
+    let mut start = range.start;
+    let first = range.start;
+    let end = range.end;
+    outer_tokens(&tokens[range])
+        .map(|index| index + first)
+        .filter(|&index| tokens[index].text == ",")
+        .chain(std::iter::once(end))
+        .filter_map(|end| {
+            let item = (start < end).then_some(start..end);
+            start = end + 1;
+            item
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -369,6 +438,60 @@ mod tests {
             assert_eq!(format_sql(source), expected);
             assert_eq!(format_sql(expected), expected);
         }
+    }
+
+    #[test]
+    fn matches_the_complete_original_update_and_delete_fixtures() {
+        for (source, expected) in [
+            (
+                include_str!("../../tests/fixtures/sqltools-r41/update.sql"),
+                include_str!("../../tests/fixtures/sqltools-r41/update.good"),
+            ),
+            (
+                include_str!("../../tests/fixtures/sqltools-r41/delete.sql"),
+                include_str!("../../tests/fixtures/sqltools-r41/delete.good"),
+            ),
+        ] {
+            let output = format_sql(source);
+            assert_eq!(
+                output.trim_end_matches('\n'),
+                expected.trim_end_matches('\n')
+            );
+            assert_eq!(output.ends_with('\n'), source.ends_with('\n'));
+            assert!(same_tokens(&lex(source), &output, FormatOptions::default()));
+            assert_eq!(format_sql(&output), output);
+        }
+    }
+
+    #[test]
+    fn delete_returning_preserves_the_existing_tokens_around_a_separate_terminator() {
+        let source = "delete from demo returning a,b,c,d,e,f into :a,:b,:c,:d,:e,:f\n;";
+        let output = format_sql(source);
+        assert!(output.ends_with(":f;"));
+        assert!(same_tokens(&lex(source), &output, FormatOptions::default()));
+    }
+
+    #[test]
+    fn matches_the_complete_original_merge_fixture_with_linked_bricks() {
+        let source = include_str!("../../tests/fixtures/sqltools-r41/merge.sql");
+        let expected = include_str!("../../tests/fixtures/sqltools-r41/merge.good");
+        let options = FormatOptions {
+            items_per_row: 10,
+            ..FormatOptions::default()
+        };
+        let output = format_sql_with_options(source, options);
+        assert!(output.contains("\n\n\nMERGE INTO people_target pt"));
+        let legacy_spacing = output.replacen(
+            "\n\n\nMERGE INTO people_target pt",
+            "\n\nMERGE INTO people_target pt",
+            1,
+        );
+        assert_eq!(
+            legacy_spacing.trim_end_matches('\n'),
+            expected.trim_end_matches('\n')
+        );
+        assert!(same_tokens(&lex(source), &output, options));
+        assert_eq!(format_sql_with_options(&output, options), output);
     }
 
     #[test]
@@ -477,13 +600,13 @@ mod tests {
             "  on (t.a = s.a)\n",
             "  when not matched then\n",
             "    insert (\n",
-            "      a, b, c,\n",
-            "      d, e\n",
-            "    )\n",
-            "    values (\n",
-            "      s.a, coalesce(s.b, 0), q'[a,b]',\n",
-            "      s.d, nq'!x!'\n",
-            "    );",
+            "        a, b, c,\n",
+            "        d, e\n",
+            "      )\n",
+            "      values (\n",
+            "        s.a, coalesce(s.b, 0), q'[a,b]',\n",
+            "        s.d, nq'!x!'\n",
+            "      );",
         );
         assert_eq!(format_sql(source), expected);
         assert_eq!(format_sql(expected), expected);

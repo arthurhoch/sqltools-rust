@@ -1,9 +1,9 @@
 use eframe::egui::{self, Context, Id, Rect, Ui, vec2};
 
 use super::{
-    Editor,
+    Editor, EditorCommand,
     columns::{NumberOptions, Position, Selection},
-    text_ops,
+    consume_exact_key, text_ops,
 };
 
 pub(super) enum ColumnDialog {
@@ -12,9 +12,22 @@ pub(super) enum ColumnDialog {
 }
 
 impl Editor {
-    pub(super) fn handle_editor_input(&mut self, context: &Context, text: &mut String) -> bool {
+    pub(super) fn handle_editor_input(
+        &mut self,
+        context: &Context,
+        text: &mut String,
+        settings: &crate::workspace::Settings,
+    ) -> bool {
+        if self.columns.is_some()
+            && context
+                .input_mut(|input| consume_exact_key(input, egui::Modifiers::SHIFT, egui::Key::Tab))
+        {
+            return self.transform_selection(text, EditorCommand::Unindent);
+        }
         let Some(columns) = &mut self.columns else {
-            return self.handle_tab(context, text);
+            return self
+                .handle_pair_input(context, text, settings)
+                .unwrap_or_else(|| self.handle_tab(context, text));
         };
         let events = context.input_mut(|input| {
             input

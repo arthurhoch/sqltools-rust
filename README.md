@@ -32,6 +32,8 @@ Double-click an object in Object List to open its dictionary properties, or use 
 
 Use **Text/Format → Format SQL** to format a worksheet or selection. Hold **Shift** when choosing the command to open formatting settings. The Cell Viewer offers a native preview for supported HTML and XML values and copies the original cell text.
 
+Use **Ctrl+]** to navigate between matching delimiters and SQL or PL/SQL block markers. **Ctrl+Shift+]** selects the range, and **Ctrl+K**, then **F**, opens the worksheet named at the cursor. Automatic closing and surrounding are configurable under **Tools → Settings**.
+
 ## Build and test
 
 Install Rust with rustup. The repository pins its toolchain. Linux build packages are listed in the [build workflow](https://github.com/arthurhoch/sqltools-rust/blob/main/.github/workflows/build.yml).
@@ -43,7 +45,7 @@ cargo clippy --all-targets --locked -- -D warnings
 cargo test --all-targets --locked
 ```
 
-CI runs the integration test against a disposable Oracle Free service. For a local run, set `SQLTOOLS_TEST_PORT` and `SQLTOOLS_TEST_PASSWORD` for a disposable `FREEPDB1` database with a `SQLTOOLS_TEST` account.
+CI runs the integration tests against a disposable Oracle Free service. For a local run, set `SQLTOOLS_TEST_PORT` and `SQLTOOLS_TEST_PASSWORD` for a disposable `FREEPDB1` database with a `SQLTOOLS_TEST` account. Set `SQLTOOLS_TEST_EXT_DIRECTORY` to the name of an Oracle directory object that grants that account `READ` for the external-table test.
 
 ```sh
 cargo test --locked --test oracle_live -- --ignored

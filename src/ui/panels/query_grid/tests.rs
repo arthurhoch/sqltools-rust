@@ -189,6 +189,286 @@ fn disjoint_records_copy_in_visual_order_in_both_orientations() {
 }
 
 #[test]
+fn sparse_cells_keep_their_fields_through_sorted_fetch_and_pending_output() {
+    for transposed in [false, true] {
+        let mut grid = result(0);
+        let record = |id: &str, name: &str| vec![Cell::Number(id.into()), Cell::Text(name.into())];
+        grid.rows = vec![record("4", "four"), record("2", "two")];
+        let mut state = GridState::default();
+        let sort = SortColumn {
+            column: 0,
+            descending: false,
+        };
+        let initial = GridView::new(&grid, transposed);
+        state.set_sort(initial, Some(sort));
+        let order = state.order();
+        let sorted = initial.with_order(order.as_deref());
+        state
+            .selection
+            .toggle_cell(sorted, Point { row: 0, column: 0 }, false);
+        state
+            .selection
+            .toggle_cell(sorted, Point { row: 1, column: 1 }, true);
+        state.selection_explicit = true;
+        let output = |state: &GridState, grid: &Grid, format| {
+            state.request(
+                GridView::new(grid, transposed),
+                Transfer::Copy,
+                format,
+                false,
+                false,
+                false,
+            )
+        };
+        let pending = output(&state, &grid, GridFormat::Tsv);
+
+        grid.rows.push(record("3", "three"));
+        state.rows_appended(&grid, transposed);
+        assert_eq!(pending.render(&grid).unwrap(), "2\t\n\tfour");
+        assert_eq!(
+            output(&state, &grid, GridFormat::Tsv)
+                .render(&grid)
+                .unwrap(),
+            if transposed {
+                "2\t\t\n\t\tfour"
+            } else {
+                "2\t\n\t\n\tfour"
+            }
+        );
+        assert_eq!(
+            output(&state, &grid, GridFormat::Csv)
+                .render(&grid)
+                .unwrap(),
+            if transposed {
+                "2,,\n,,four\n"
+            } else {
+                "2,\n,\n,four\n"
+            }
+        );
+        let options = OutputOptions {
+            format: GridFormat::Tsv,
+            headers: false,
+        };
+        let view = GridView::new(&grid, transposed);
+        let focused_row = state.request_scope(view, Transfer::Copy, options, Scope::Rows, false);
+        let focused_column =
+            state.request_scope(view, Transfer::Copy, options, Scope::Columns, false);
+        assert_eq!(
+            focused_row.render(&grid).unwrap(),
+            if transposed {
+                "two\tthree\tfour"
+            } else {
+                "4\tfour"
+            }
+        );
+        assert_eq!(
+            focused_column.render(&grid).unwrap(),
+            if transposed {
+                "4\nfour"
+            } else {
+                "two\nthree\nfour"
+            }
+        );
+        let plain = output(&state, &grid, GridFormat::PlainText)
+            .render(&grid)
+            .unwrap();
+        assert_eq!(plain.split_whitespace().collect::<Vec<_>>(), ["2", "four"]);
+        let html = output(&state, &grid, GridFormat::Html)
+            .render(&grid)
+            .unwrap();
+        assert!(html.contains(">2</td>") && html.contains(">four</td>"));
+        for unselected in [">3</td>", ">4</td>", ">two</td>", ">three</td>"] {
+            assert!(!html.contains(unselected));
+        }
+        if !transposed {
+            let xml = output(&state, &grid, GridFormat::XmlAttributes)
+                .render(&grid)
+                .unwrap();
+            let xml = roxmltree::Document::parse(&xml).unwrap();
+            let rows: Vec<_> = xml
+                .root_element()
+                .children()
+                .filter(roxmltree::Node::is_element)
+                .collect();
+            assert_eq!(rows[0].attribute("ID"), Some("2"));
+            assert_eq!(rows[0].attribute("NAME"), None);
+            assert_eq!(rows[1].attributes().len(), 0);
+            assert_eq!(rows[2].attribute("ID"), None);
+            assert_eq!(rows[2].attribute("NAME"), Some("four"));
+            let xml = output(&state, &grid, GridFormat::XmlElements)
+                .render(&grid)
+                .unwrap();
+            let xml = roxmltree::Document::parse(&xml).unwrap();
+            let fields: Vec<_> = xml
+                .root_element()
+                .descendants()
+                .filter(|element| element.has_tag_name("ID") || element.has_tag_name("NAME"))
+                .map(|element| (element.tag_name().name(), element.text()))
+                .collect();
+            assert_eq!(fields, [("ID", Some("2")), ("NAME", Some("four"))]);
+        }
+        for format in [
+            GridFormat::SqlValues,
+            GridFormat::SqlExpression,
+            GridFormat::SqlInList,
+            GridFormat::SqlInserts,
+        ] {
+            let error = output(&state, &grid, format).render(&grid).unwrap_err();
+            assert!(error.to_string().contains("rectangular selection"));
+        }
+
+        let order = state.order();
+        let sorted = GridView::new(&grid, transposed).with_order(order.as_deref());
+        state.selection.toggle_cell(sorted, Point::default(), true);
+        assert_eq!(
+            output(&state, &grid, GridFormat::Tsv)
+                .render(&grid)
+                .unwrap(),
+            "four"
+        );
+        assert_eq!(
+            output(&state, &grid, GridFormat::SqlValues)
+                .render(&grid)
+                .unwrap(),
+            "'four'\n"
+        );
+    }
+}
+
+#[test]
+fn control_click_adds_an_individual_cell_to_the_real_grid_selection() {
+    let context = ui_test_context();
+    let grid = result(3);
+    let view = GridView::new(&grid, false);
+    let mut state = GridState::default();
+    let mut frame = |events| {
+        let mut observed = None;
+        let mut coordinates = None;
+        let mut output = context.run_ui(
+            egui::RawInput {
+                events,
+                ..frame_input()
+            },
+            |ui| {
+                observed = show(
+                    ui,
+                    "cell-grid",
+                    view,
+                    &mut state,
+                    OutputOptions {
+                        format: GridFormat::Tsv,
+                        headers: false,
+                    },
+                );
+                let id = ui.make_persistent_id("cell-grid");
+                let first = context
+                    .read_response(id.with((0_usize, 0_usize)))
+                    .unwrap()
+                    .rect
+                    .center();
+                let last = context
+                    .read_response(id.with((2_usize, 1_usize)))
+                    .unwrap()
+                    .rect
+                    .center();
+                coordinates = Some((first, last));
+            },
+        );
+        output.textures_delta.clear();
+        (observed, coordinates.unwrap())
+    };
+    let (_, (first, last)) = frame(Vec::new());
+    let click = |pos, modifiers, pressed| {
+        vec![
+            egui::Event::ModifiersChanged(modifiers),
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers,
+            },
+        ]
+    };
+    for pressed in [true, false] {
+        frame(click(first, Modifiers::NONE, pressed));
+    }
+    for pressed in [true, false] {
+        frame(click(last, Modifiers::CTRL, pressed));
+    }
+    let (copied, _) = frame(vec![
+        egui::Event::ModifiersChanged(Modifiers::NONE),
+        egui::Event::Copy,
+    ]);
+    let Some(GridEvent::Output(copy)) = copied else {
+        panic!("grid should handle Copy");
+    };
+    assert_eq!(copy.render(&grid).unwrap(), "0\t\n\t\n\trow");
+}
+
+#[test]
+fn drag_preview_is_bounded_at_utf8_and_line_boundaries() {
+    let wide = "🌎".repeat(DRAG_PREVIEW_BYTES);
+    let preview = drag_preview(&wide);
+    assert!(preview.ends_with('…'));
+    assert_eq!(preview.trim_end_matches('…').len(), DRAG_PREVIEW_BYTES);
+    assert_eq!(
+        drag_preview("one\ntwo\nthree\nfour\nfive\nsix\nseven"),
+        "one\ntwo\nthree\nfour\nfive\nsix…"
+    );
+    assert_eq!(drag_preview("a\nb\n"), "a\nb\n");
+}
+
+#[test]
+fn drag_tooltip_shows_a_preview_without_consuming_the_worksheet_drop() {
+    let context = ui_test_context();
+    let pos = pos2(240.0, 105.0);
+    let payload = "α→β".repeat(DRAG_PREVIEW_BYTES);
+    let preview = drag_preview(&payload);
+    let frame = |pressed: Option<bool>| {
+        let mut events = vec![egui::Event::PointerMoved(pos)];
+        if let Some(pressed) = pressed {
+            events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            });
+        }
+        let mut drop = None;
+        let mut output = context.run_ui(
+            egui::RawInput {
+                events,
+                ..frame_input()
+            },
+            |ui| {
+                let id = ui.make_persistent_id("drag-preview-test");
+                show_drag_preview(ui, id);
+                let target = ui.interact(
+                    Rect::from_center_size(pos, vec2(40.0, 40.0)),
+                    id.with("worksheet"),
+                    Sense::hover(),
+                );
+                drop = target
+                    .dnd_release_payload::<GridDrop>()
+                    .map(|payload| payload.0.clone());
+            },
+        );
+        let shown = output.shapes.iter().any(|shape| {
+            matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == preview.as_ref())
+        });
+        output.textures_delta.clear();
+        (shown, drop)
+    };
+
+    frame(None);
+    DragAndDrop::set_payload(&context, GridDrop(payload.clone()));
+    frame(Some(true));
+    assert_eq!(frame(None), (true, None));
+    assert_eq!(frame(Some(false)), (false, Some(payload.clone())));
+}
+
+#[test]
 fn header_context_menu_orders_the_grid() {
     let context = ui_test_context();
     let grid = result(4);

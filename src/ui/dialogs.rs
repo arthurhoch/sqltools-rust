@@ -623,6 +623,18 @@ impl App {
                     )
                     .changed();
                 changed |= ui
+                    .checkbox(
+                        &mut settings.auto_close,
+                        "Automatically close brackets and quotes",
+                    )
+                    .changed();
+                changed |= ui
+                    .checkbox(
+                        &mut settings.auto_surround,
+                        "Surround selected text with brackets or quotes",
+                    )
+                    .changed();
+                changed |= ui
                     .add(
                         egui::Slider::new(&mut settings.row_limit, 10..=10_000)
                             .logarithmic(true)

@@ -14,12 +14,14 @@ use crate::oracle::{Cell, Grid, GridArea, GridFormat, GridView};
 use super::{GridDrop, grid_font};
 use rows::{SortColumn, SortedRows};
 use search::{Direction, Search};
-use selection::{Point, Selection};
+use selection::{CellMask, Point, Selection};
 
 const HEADER_HEIGHT: f32 = 20.0;
 const ROW_HEIGHT: f32 = 19.0;
 const MIN_COLUMN: f32 = 40.0;
 const MAX_COLUMN: f32 = 1200.0;
+const DRAG_PREVIEW_BYTES: usize = 512;
+const DRAG_PREVIEW_LINES: usize = 6;
 
 #[derive(Clone, Copy)]
 pub(super) enum Transfer {
@@ -46,13 +48,18 @@ pub(super) struct OutputRequest {
     pub choose_format: bool,
     transposed: bool,
     order: Option<Rc<[usize]>>,
+    cells: Option<CellMask>,
 }
 
 impl OutputRequest {
     pub(super) fn render(&self, grid: &Grid) -> io::Result<String> {
-        GridView::new(grid, self.transposed)
-            .with_order(self.order.as_deref())
-            .export(&self.area, self.format, self.headers)
+        let view = GridView::new(grid, self.transposed).with_order(self.order.as_deref());
+        if let Some(cells) = &self.cells {
+            view.with_mask(&|row, column| cells.contains(row, column))
+                .export(&self.area, self.format, self.headers)
+        } else {
+            view.export(&self.area, self.format, self.headers)
+        }
     }
 }
 
@@ -246,7 +253,8 @@ impl GridState {
         let view = view.with_order(order.as_deref());
         let selection = self.selection.area(view);
         let single = selection.rows.len() == 1 && selection.columns.len() == 1;
-        let default_full = single && !matches!(operation, Transfer::Copy);
+        let individual = self.selection.has_cell_changes();
+        let default_full = single && !individual && !matches!(operation, Transfer::Copy);
         let mut area = if scope == Scope::All || default_full {
             view.area()
         } else {
@@ -254,20 +262,31 @@ impl GridState {
         };
         let (rows, columns) = view.size();
         let keep_selected_records = match scope {
-            Scope::Selection => !default_full,
+            Scope::Selection => !default_full && !individual,
             Scope::All => false,
             Scope::Rows => {
                 area.columns = 0..columns;
-                !view.transposed
+                if individual {
+                    area.rows = self.selection.focus.row..self.selection.focus.row + 1;
+                }
+                !view.transposed && !individual
             }
             Scope::Columns => {
                 area.rows = 0..rows;
-                view.transposed
+                if individual {
+                    area.columns = self.selection.focus.column..self.selection.focus.column + 1;
+                }
+                view.transposed && !individual
             }
         };
         let records = keep_selected_records
             .then(|| self.selection.compact_records(view, &mut area))
             .flatten();
+        let cells = if scope == Scope::Selection {
+            self.selection.cell_mask(view)
+        } else {
+            None
+        };
         OutputRequest {
             operation,
             format: options.format,
@@ -276,6 +295,7 @@ impl GridState {
             choose_format,
             transposed: view.transposed,
             order: records.map(Rc::from).or(order),
+            cells,
         }
     }
 
@@ -442,11 +462,7 @@ pub(super) fn show(
                 let Some(cell) = view.cell(row, column) else {
                     continue;
                 };
-                let selected_here = selected.rows.contains(&row)
-                    && selected.columns.contains(&column)
-                    && state
-                        .selection
-                        .includes_record(point.record(view.transposed));
+                let selected_here = state.selection.includes_cell(view, point);
                 paint_cell(
                     ui,
                     rect,
@@ -602,6 +618,7 @@ pub(super) fn show(
         state.set_sort(view, change);
         ui.ctx().request_repaint();
     }
+    show_drag_preview(ui, id);
     event
 }
 
@@ -785,6 +802,45 @@ fn drag_result(ui: &Ui, result: io::Result<String>, event: &mut Option<GridEvent
     }
 }
 
+fn show_drag_preview(ui: &Ui, id: Id) {
+    if !ui.input(|input| input.pointer.primary_down()) {
+        return;
+    }
+    let Some(payload) = DragAndDrop::payload::<GridDrop>(ui.ctx()) else {
+        return;
+    };
+    if payload.0.is_empty() {
+        return;
+    }
+    let preview = drag_preview(&payload.0);
+    egui::Tooltip::always_open(
+        ui.ctx().clone(),
+        ui.layer_id(),
+        id.with("drag-preview"),
+        egui::PopupAnchor::Pointer,
+    )
+    .gap(12.0)
+    .accessible_name("Text to insert")
+    .show(|ui| {
+        ui.monospace(preview);
+    });
+}
+
+fn drag_preview(text: &str) -> std::borrow::Cow<'_, str> {
+    let byte_limit = text.floor_char_boundary(text.len().min(DRAG_PREVIEW_BYTES));
+    let prefix = &text[..byte_limit];
+    let end = prefix
+        .match_indices('\n')
+        .nth(DRAG_PREVIEW_LINES - 1)
+        .map_or(prefix.len(), |(offset, _)| offset);
+    let preview = text[..end].trim_end_matches('\r');
+    if matches!(&text[end..], "" | "\n" | "\r" | "\r\n") {
+        std::borrow::Cow::Borrowed(preview)
+    } else {
+        std::borrow::Cow::Owned(format!("{preview}…"))
+    }
+}
+
 fn handle_cell(
     ui: &Ui,
     id: Id,
@@ -796,12 +852,7 @@ fn handle_cell(
 ) {
     let (point, hit) = cell;
     let modifiers = ui.input(|input| input.modifiers);
-    let selected = state.selection.area(view);
-    let inside = selected.rows.contains(&point.row)
-        && selected.columns.contains(&point.column)
-        && state
-            .selection
-            .includes_record(point.record(view.transposed));
+    let inside = state.selection.includes_cell(view, point);
     let popup = || {
         let cell = view.cell(point.row, point.column)?;
         Some(GridEvent::Cell(
@@ -811,7 +862,13 @@ fn handle_cell(
     };
     if hit.clicked() {
         ui.memory_mut(|memory| memory.request_focus(id));
-        state.selection.select(point, modifiers.shift);
+        if modifiers.ctrl || modifiers.command {
+            state
+                .selection
+                .toggle_cell(view, point, state.selection_explicit);
+        } else {
+            state.selection.select(point, modifiers.shift);
+        }
         state.selection_explicit = true;
     }
     if hit.double_clicked() || hit.middle_clicked() || (hit.clicked() && modifiers.alt) {

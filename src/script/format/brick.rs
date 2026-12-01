@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use super::{FormatOptions, Gap, Lexeme};
+use super::{FormatOptions, Gap, Lexeme, inline_width};
 
 pub(super) struct LinkedInsert {
     columns: List,
@@ -35,7 +35,7 @@ impl LinkedInsert {
             return None;
         }
         let values = list(tokens, values_keyword + 1)?;
-        if columns.items.len() != values.items.len() {
+        if columns.items.len() < 5 || columns.items.len() != values.items.len() {
             return None;
         }
 
@@ -43,7 +43,10 @@ impl LinkedInsert {
         let mut row_width = 0;
         let mut count = 0;
         let max_items = usize::from(options.items_per_row.max(1));
-        let max_width = usize::from(options.line_width.max(16));
+        let indents = 4 * usize::from(options.indent_width.clamp(1, 32));
+        let max_width = usize::from(options.line_width)
+            .saturating_sub(indents)
+            .max(16);
         for (index, (column, value)) in columns.items.iter().zip(&values.items).enumerate() {
             let width = item_width(tokens, column).max(item_width(tokens, value));
             if count == max_items || count > 0 && row_width + width > max_width {
@@ -65,7 +68,7 @@ impl LinkedInsert {
     pub(super) fn placement(&self, index: usize) -> Option<(Gap, usize)> {
         if index == self.values_keyword || index == self.columns.close || index == self.values.close
         {
-            return Some((Gap::Line, 2));
+            return Some((Gap::Line, 3));
         }
         for list in [&self.columns, &self.values] {
             if list.open < index && index < list.close {
@@ -73,7 +76,7 @@ impl LinkedInsert {
                     .items
                     .binary_search_by_key(&index, |item| item.start)
                     .is_ok_and(|item| self.row_starts.binary_search(&item).is_ok());
-                return Some((if starts_row { Gap::Line } else { Gap::Inline }, 3));
+                return Some((if starts_row { Gap::Line } else { Gap::Inline }, 4));
             }
         }
         None
@@ -118,8 +121,5 @@ fn list(tokens: &[Lexeme<'_>], open: usize) -> Option<List> {
 }
 
 fn item_width(tokens: &[Lexeme<'_>], item: &Range<usize>) -> usize {
-    tokens[item.clone()]
-        .iter()
-        .map(|token| token.text.chars().count() + 1)
-        .sum()
+    inline_width(&tokens[item.clone()]) + 2
 }

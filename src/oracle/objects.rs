@@ -1,4 +1,4 @@
-use std::{io::Read, sync::atomic::AtomicBool};
+use std::{collections::BTreeSet, io::Read, sync::atomic::AtomicBool};
 
 use oracledb::{Connection, ToDbValue};
 
@@ -81,8 +81,35 @@ pub struct PackageArgument {
     pub defaulted: bool,
 }
 
+#[derive(Default)]
+pub(super) struct DictionaryAccess {
+    denied: BTreeSet<&'static str>,
+}
+
+impl DictionaryAccess {
+    fn read<T>(
+        &mut self,
+        dba: &'static str,
+        all: &'static str,
+        mut query: impl FnMut(&str) -> Result<T>,
+    ) -> Result<T> {
+        if !self.denied.contains(dba) {
+            match query(dba) {
+                Err(Error::Database {
+                    code: 942 | 1031, ..
+                }) => {
+                    self.denied.insert(dba);
+                }
+                result => return result,
+            }
+        }
+        query(all)
+    }
+}
+
 pub(super) fn list(
     connection: &Connection,
+    dictionary: &mut DictionaryAccess,
     schema: &str,
     filter: &str,
     kind: &str,
@@ -100,19 +127,28 @@ pub(super) fn list(
         format!("%{escaped}%")
     };
 
-    let (query, params): (&str, &[&dyn ToDbValue]) = match kind {
+    let (dba, all, params): (&str, &str, &[&dyn ToDbValue]) = match kind {
         "DATABASE LINK" => (
-            "SELECT owner, db_link, 'DATABASE LINK', 'VALID' FROM all_db_links
+            "SELECT owner, db_link, 'DATABASE LINK', 'VALID' FROM SYS.DBA_DB_LINKS
+             WHERE owner = :1 AND UPPER(db_link) LIKE UPPER(:2) ESCAPE '\\' ORDER BY db_link",
+            "SELECT owner, db_link, 'DATABASE LINK', 'VALID' FROM SYS.ALL_DB_LINKS
              WHERE owner = :1 AND UPPER(db_link) LIKE UPPER(:2) ESCAPE '\\' ORDER BY db_link",
             &[&schema, &pattern],
         ),
         "CONSTRAINT" => (
-            "SELECT owner, constraint_name, 'CONSTRAINT', status FROM all_constraints
+            "SELECT owner, constraint_name, 'CONSTRAINT', status FROM SYS.DBA_CONSTRAINTS
+             WHERE owner = :1 AND UPPER(constraint_name) LIKE UPPER(:2) ESCAPE '\\' ORDER BY constraint_name",
+            "SELECT owner, constraint_name, 'CONSTRAINT', status FROM SYS.ALL_CONSTRAINTS
              WHERE owner = :1 AND UPPER(constraint_name) LIKE UPPER(:2) ESCAPE '\\' ORDER BY constraint_name",
             &[&schema, &pattern],
         ),
         _ => (
-            "SELECT owner, object_name, object_type, status FROM all_objects
+            "SELECT owner, object_name, object_type, status FROM SYS.DBA_OBJECTS
+             WHERE owner = :schema AND UPPER(object_name) LIKE UPPER(:pattern) ESCAPE '\\'
+             AND subobject_name IS NULL
+             AND (:kind IS NULL OR (:kind = 'INVALID' AND status = 'INVALID') OR object_type = :kind)
+             ORDER BY object_type, object_name",
+            "SELECT owner, object_name, object_type, status FROM SYS.ALL_OBJECTS
              WHERE owner = :schema AND UPPER(object_name) LIKE UPPER(:pattern) ESCAPE '\\'
              AND subobject_name IS NULL
              AND (:kind IS NULL OR (:kind = 'INVALID' AND status = 'INVALID') OR object_type = :kind)
@@ -120,20 +156,23 @@ pub(super) fn list(
             &[&schema, &pattern, &kind_filter, &kind_filter, &kind_filter],
         ),
     };
-    connection
-        .query(query, params)?
-        .take(10_000)
-        .map(|row| {
-            check_cancel(cancel)?;
-            let row = row?;
-            Ok(ObjectRef {
-                owner: row.get(0)?,
-                name: row.get(1)?,
-                kind: row.get(2)?,
-                status: row.get(3)?,
+    dictionary.read(dba, all, |sql| {
+        check_cancel(cancel)?;
+        connection
+            .query(sql, params)?
+            .take(10_000)
+            .map(|row| {
+                check_cancel(cancel)?;
+                let row = row?;
+                Ok(ObjectRef {
+                    owner: row.get(0)?,
+                    name: row.get(1)?,
+                    kind: row.get(2)?,
+                    status: row.get(3)?,
+                })
             })
-        })
-        .collect()
+            .collect()
+    })
 }
 
 pub(super) fn schemas(connection: &Connection, cancel: &AtomicBool) -> Result<Vec<String>> {
@@ -147,8 +186,52 @@ pub(super) fn schemas(connection: &Connection, cancel: &AtomicBool) -> Result<Ve
         .collect()
 }
 
+pub(super) fn recycle_bin(connection: &Connection, cancel: &AtomicBool) -> Result<Grid> {
+    query_grid(
+        connection,
+        "Recycle Bin",
+        "WITH entries AS (
+             SELECT object_name, original_name, type, droptime, can_undrop, can_purge,
+                    base_object, purge_object, related, space,
+                    CASE
+                        WHEN UPPER(type) LIKE 'TABLE%PARTITION' OR type = 'TABLE' THEN 'TABLE'
+                        WHEN UPPER(type) LIKE 'INDEX%PARTITION' OR type LIKE '% INDEX' THEN 'INDEX'
+                        WHEN UPPER(type) LIKE 'LOB%PARTITION' OR type = 'LOB' THEN 'LOB'
+                    END AS object_family,
+                    CASE WHEN UPPER(type) LIKE '%PARTITION' THEN 1 ELSE 0 END AS part
+             FROM SYS.USER_RECYCLEBIN
+         ), paths AS (
+             SELECT CONNECT_BY_ROOT object_name AS root_name, object_name, space, LEVEL AS depth
+             FROM entries
+             START WITH part = 0 AND object_family IS NOT NULL
+             CONNECT BY NOCYCLE PRIOR purge_object = related
+                 AND PRIOR base_object = base_object
+                 AND PRIOR object_family = object_family
+                 AND part = 1
+         ), assigned AS (
+             SELECT root_name, object_name, space, depth,
+                    ROW_NUMBER() OVER (PARTITION BY object_name ORDER BY depth, root_name) AS path_rank
+             FROM paths
+         ), totals AS (
+             SELECT root_name, SUM(NVL(space, 0)) AS blocks
+             FROM assigned WHERE path_rank = 1 GROUP BY root_name
+         )
+         SELECT e.object_name, e.original_name, e.type, e.droptime, e.can_undrop, e.can_purge,
+                COALESCE(t.blocks, e.space, 0) AS space_blocks
+         FROM entries e LEFT JOIN totals t ON t.root_name = e.object_name
+         WHERE NOT EXISTS (
+             SELECT 1 FROM assigned a WHERE a.object_name = e.object_name
+               AND a.depth > 1 AND a.path_rank = 1
+         )
+         ORDER BY e.droptime DESC, e.object_name",
+        &[],
+        cancel,
+    )
+}
+
 pub(super) fn describe(
     connection: &Connection,
+    dictionary: &mut DictionaryAccess,
     object: ObjectRef,
     cancel: &AtomicBool,
 ) -> Result<ObjectDetails> {
@@ -156,7 +239,7 @@ pub(super) fn describe(
     let name = &object.name;
     let args: &[&dyn ToDbValue] = &[owner, name];
     let typed: &[&dyn ToDbValue] = &[owner, name, &object.kind];
-    let properties = properties(connection, &object, cancel)?;
+    let properties = properties(connection, dictionary, &object, cancel)?;
     let mut sections = Vec::new();
 
     if object.has_rows() && object.kind != "SYNONYM" {
@@ -194,6 +277,27 @@ pub(super) fn describe(
                 sections.push(grid);
             }
         }
+    }
+
+    if properties
+        .iter()
+        .any(|(name, value)| name == "EXTERNAL" && value.text() == "YES")
+    {
+        sections.push(query_grid(
+            connection,
+            "External Table",
+            "SELECT * FROM SYS.ALL_EXTERNAL_TABLES WHERE owner = :1 AND table_name = :2",
+            args,
+            cancel,
+        )?);
+        sections.push(query_grid(
+            connection,
+            "External Locations",
+            "SELECT directory_owner, directory_name, location FROM SYS.ALL_EXTERNAL_LOCATIONS
+             WHERE owner = :1 AND table_name = :2 ORDER BY directory_name, location",
+            args,
+            cancel,
+        )?);
     }
 
     if properties
@@ -302,68 +406,86 @@ pub(super) fn describe(
 
 fn properties(
     connection: &Connection,
+    dictionary: &mut DictionaryAccess,
     object: &ObjectRef,
     cancel: &AtomicBool,
 ) -> Result<Vec<(String, Cell)>> {
     let args: &[&dyn ToDbValue] = &[&object.owner, &object.name];
     let typed: &[&dyn ToDbValue] = &[&object.owner, &object.name, &object.kind];
-    let (sql, binds) = match object.kind.as_str() {
+    let (dba, all, binds) = match object.kind.as_str() {
         "TABLE" => (
+            "SELECT * FROM SYS.DBA_TABLES WHERE owner = :1 AND table_name = :2",
             "SELECT * FROM SYS.ALL_TABLES WHERE owner = :1 AND table_name = :2",
             args,
         ),
         "VIEW" => (
+            "SELECT * FROM SYS.DBA_VIEWS WHERE owner = :1 AND view_name = :2",
             "SELECT * FROM SYS.ALL_VIEWS WHERE owner = :1 AND view_name = :2",
             args,
         ),
         "MATERIALIZED VIEW" => (
+            "SELECT * FROM SYS.DBA_MVIEWS WHERE owner = :1 AND mview_name = :2",
             "SELECT * FROM SYS.ALL_MVIEWS WHERE owner = :1 AND mview_name = :2",
             args,
         ),
         "SEQUENCE" => (
+            "SELECT * FROM SYS.DBA_SEQUENCES WHERE sequence_owner = :1 AND sequence_name = :2",
             "SELECT * FROM SYS.ALL_SEQUENCES WHERE sequence_owner = :1 AND sequence_name = :2",
             args,
         ),
         "SYNONYM" => (
+            "SELECT * FROM SYS.DBA_SYNONYMS WHERE owner = :1 AND synonym_name = :2",
             "SELECT * FROM SYS.ALL_SYNONYMS WHERE owner = :1 AND synonym_name = :2",
             args,
         ),
         "PACKAGE" | "FUNCTION" | "PROCEDURE" => (
+            "SELECT * FROM SYS.DBA_PROCEDURES WHERE owner = :1 AND object_name = :2
+             AND object_type = :3 AND procedure_name IS NULL",
             "SELECT * FROM SYS.ALL_PROCEDURES WHERE owner = :1 AND object_name = :2
              AND object_type = :3 AND procedure_name IS NULL",
             typed,
         ),
         "TYPE" => (
+            "SELECT * FROM SYS.DBA_TYPES WHERE owner = :1 AND type_name = :2",
             "SELECT * FROM SYS.ALL_TYPES WHERE owner = :1 AND type_name = :2",
             args,
         ),
         "TRIGGER" => (
+            "SELECT * FROM SYS.DBA_TRIGGERS WHERE owner = :1 AND trigger_name = :2",
             "SELECT * FROM SYS.ALL_TRIGGERS WHERE owner = :1 AND trigger_name = :2",
             args,
         ),
         "INDEX" => (
+            "SELECT * FROM SYS.DBA_INDEXES WHERE owner = :1 AND index_name = :2",
             "SELECT * FROM SYS.ALL_INDEXES WHERE owner = :1 AND index_name = :2",
             args,
         ),
         "CONSTRAINT" => (
+            "SELECT * FROM SYS.DBA_CONSTRAINTS WHERE owner = :1 AND constraint_name = :2",
             "SELECT * FROM SYS.ALL_CONSTRAINTS WHERE owner = :1 AND constraint_name = :2",
             args,
         ),
         "CLUSTER" => (
+            "SELECT * FROM SYS.DBA_CLUSTERS WHERE owner = :1 AND cluster_name = :2",
             "SELECT * FROM SYS.ALL_CLUSTERS WHERE owner = :1 AND cluster_name = :2",
             args,
         ),
         "DATABASE LINK" => (
+            "SELECT * FROM SYS.DBA_DB_LINKS WHERE owner = :1 AND db_link = :2",
             "SELECT * FROM SYS.ALL_DB_LINKS WHERE owner = :1 AND db_link = :2",
             args,
         ),
         _ => (
+            "SELECT * FROM SYS.DBA_OBJECTS WHERE owner = :1 AND object_name = :2
+             AND object_type = :3 AND subobject_name IS NULL",
             "SELECT * FROM SYS.ALL_OBJECTS WHERE owner = :1 AND object_name = :2
              AND object_type = :3 AND subobject_name IS NULL",
             typed,
         ),
     };
-    let grid = query_grid(connection, "Properties", sql, binds, cancel)?;
+    let grid = dictionary.read(dba, all, |sql| {
+        query_grid(connection, "Properties", sql, binds, cancel)
+    })?;
     Ok(grid.rows.into_iter().next().map_or_else(Vec::new, |row| {
         grid.columns
             .into_iter()
@@ -779,4 +901,45 @@ fn append_comments_and_grants(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dictionary_falls_back_only_when_access_is_denied() -> Result<()> {
+        let mut catalog = DictionaryAccess::default();
+        let mut attempted = Vec::new();
+        for _ in 0..2 {
+            let value = catalog.read("DBA_OBJECTS", "ALL_OBJECTS", |view| {
+                attempted.push(view.to_owned());
+                if view == "DBA_OBJECTS" {
+                    return Err(Error::Database {
+                        code: 942,
+                        message: String::new(),
+                    });
+                }
+                Ok(1)
+            })?;
+            assert_eq!(value, 1);
+        }
+        assert_eq!(attempted, ["DBA_OBJECTS", "ALL_OBJECTS", "ALL_OBJECTS"]);
+
+        let available = catalog.read("DBA_TABLES", "ALL_TABLES", |view| {
+            assert_eq!(view, "DBA_TABLES");
+            Ok(2)
+        })?;
+        assert_eq!(available, 2);
+
+        let failed: Result<()> = catalog.read("DBA_TYPES", "ALL_TYPES", |view| {
+            assert_eq!(view, "DBA_TYPES");
+            Err(Error::Database {
+                code: 1002,
+                message: String::new(),
+            })
+        });
+        assert!(matches!(failed, Err(Error::Database { code: 1002, .. })));
+        Ok(())
+    }
 }

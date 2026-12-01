@@ -1,5 +1,6 @@
 mod column_ui;
 mod columns;
+mod pairs;
 mod text_ops;
 
 use std::{
@@ -28,6 +29,8 @@ use text_ops::{
 pub(super) enum EditorCommand {
     SelectWord,
     SelectLine,
+    FindMatch,
+    SelectMatch,
     StreamMode,
     ToggleColumnMode,
     Indent,
@@ -87,6 +90,8 @@ pub(super) struct Editor {
     pane: Pane,
     highlights: Option<HighlightCache>,
     completion: Vec<String>,
+    auto_pairs: pairs::AutoPairs,
+    describe_requested: bool,
     columns: Option<Selection>,
     column_dialog: Option<ColumnDialog>,
     column_dialog_error: bool,
@@ -103,6 +108,8 @@ impl Default for Editor {
             pane: Pane::default(),
             highlights: None,
             completion: Vec::new(),
+            auto_pairs: pairs::AutoPairs::default(),
+            describe_requested: false,
             columns: None,
             column_dialog: None,
             column_dialog_error: false,
@@ -158,7 +165,7 @@ impl Editor {
         let text_id = self.widget_id(id);
         let mut changed = self.column_dialog.is_none()
             && ui.memory(|memory| memory.has_focus(text_id))
-            && self.handle_editor_input(ui.ctx(), &mut sheet.text);
+            && self.handle_editor_input(ui.ctx(), &mut sheet.text, settings);
         let line_count = sheet.text.bytes().filter(|&byte| byte == b'\n').count() + 1;
         let mut scroll = egui::ScrollArea::both()
             .id_salt(("editor-scroll", id, self.pane))
@@ -305,8 +312,24 @@ impl Editor {
                         });
                     }
                 }
-                self.track_column_pointer(ui, &output, line_count, cell_width, row_height);
-                if let Some(columns) = self.columns {
+                let describe = output.response.clicked_by(egui::PointerButton::Primary)
+                    && ui.input(|input| {
+                        input.events.iter().any(|event| {
+                            matches!(event, egui::Event::PointerButton {
+                                button: egui::PointerButton::Primary, pressed: false, modifiers, ..
+                            } if modifiers.alt)
+                        })
+                    });
+                if describe && let Some(pointer) = output.response.interact_pointer_pos() {
+                    let cursor = output.galley.cursor_from_pos(pointer - output.galley_pos);
+                    let byte = script::char_to_byte(&sheet.text, cursor.index.into());
+                    self.select_bytes(&sheet.text, byte..byte);
+                    self.describe_requested = true;
+                    output.response.request_focus();
+                } else {
+                    self.track_column_pointer(ui, &output, line_count, cell_width, row_height);
+                }
+                if !describe && let Some(columns) = self.columns {
                     let cursor = columns.caret.cursor(&sheet.text);
                     self.selection = cursor..cursor;
                     self.caret = cursor;
@@ -317,7 +340,7 @@ impl Editor {
                         .cursor
                         .set_char_range(Some(CCursorRange::one(CCursor::new(cursor))));
                     state.store(ui.ctx(), text_id);
-                } else if let Some(range) = output.cursor_range {
+                } else if !describe && let Some(range) = output.cursor_range {
                     let [start, end] = range.sorted_cursors();
                     self.selection = start.index.into()..end.index.into();
                     self.caret = range.primary.index.into();
@@ -768,6 +791,9 @@ impl App {
         } else {
             self.arranged_editor(ui);
         }
+        if std::mem::take(&mut self.document_mut().editor.describe_requested) {
+            self.object_at_cursor(Action::FindObject);
+        }
     }
 
     pub(super) fn edit_menu(&mut self, ui: &mut Ui, context: &Context) {
@@ -782,6 +808,7 @@ impl App {
                 ("Paste", Action::Paste),
                 ("Select Word", Action::Editor(EditorCommand::SelectWord)),
                 ("Select Line", Action::Editor(EditorCommand::SelectLine)),
+                ("Open File Under Cursor", Action::OpenUnderCursor),
                 ("Duplicate Line or Selection", Action::Duplicate),
                 ("Find / Replace…", Action::Find),
             ],
@@ -909,6 +936,22 @@ impl App {
             }
             Command::SelectWord => editor.select_bytes(text, word_range(text, at)),
             Command::SelectLine => editor.select_bytes(text, line_range(text, at..at)),
+            Command::FindMatch | Command::SelectMatch => {
+                let Some(found) = script::matching_token(text, at) else {
+                    self.notice("Matching token not found.");
+                    return;
+                };
+                let range = if matches!(command, Command::SelectMatch) {
+                    found.selection
+                } else {
+                    found.target..found.target
+                };
+                editor.select_bytes(text, range);
+                editor.goto = Some(editor.line_column.0);
+                self.dirty_snapshot = true;
+                self.notice("Match found.");
+                return;
+            }
             Command::FillColumn | Command::NumberColumn => {
                 if editor.columns.is_none() {
                     editor.start_columns(text);
@@ -992,7 +1035,18 @@ impl App {
                     || (prefix.len() >= template.min_prefix
                         && template.keyword.starts_with(&prefix))
             }) {
-                if ui.button(&template.name).clicked() {
+                if ui
+                    .button(&template.name)
+                    .on_hover_ui(|ui| {
+                        ui.set_max_width(460.0);
+                        let mut excerpt: String = template.text.chars().take(1000).collect();
+                        if excerpt.len() < template.text.len() {
+                            excerpt.push('…');
+                        }
+                        ui.monospace(excerpt);
+                    })
+                    .clicked()
+                {
                     self.insert_template(template);
                     ui.close();
                 }
@@ -1406,6 +1460,62 @@ pub(super) fn replace_range(document: &mut super::Document, range: Range<usize>,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alt_click_describes_and_alt_drag_selects_columns() {
+        let context = Context::default();
+        let mut app = App::initialize(&context, None, Vec::new());
+        app.document_mut().sheet.text = "select\n  id\nfrom employees;".into();
+        let widget = app.document().editor.widget_id(app.document().id);
+        let render = |app: &mut App, events| {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1150.0, 760.0))),
+                events,
+                ..Default::default()
+            };
+            context
+                .run_ui(raw, |ui| app.desktop(ui))
+                .textures_delta
+                .clear();
+        };
+        render(&mut app, Vec::new());
+        let editor = context.read_response(widget).unwrap().interact_rect;
+        let start = editor.min + vec2(10.0, 7.0);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::ALT,
+        };
+
+        render(
+            &mut app,
+            vec![
+                egui::Event::ModifiersChanged(egui::Modifiers::ALT),
+                egui::Event::PointerMoved(start),
+                button(start, true),
+            ],
+        );
+        render(&mut app, vec![button(start, false)]);
+        assert_eq!(
+            app.output_status,
+            "Connect to Oracle to describe an object."
+        );
+        assert!(app.document().editor.columns.is_none());
+
+        app.output_status.clear();
+        let end = start + vec2(28.0, 23.0);
+        render(&mut app, vec![button(start, true)]);
+        render(&mut app, vec![egui::Event::PointerMoved(end)]);
+        render(&mut app, vec![button(end, false)]);
+        assert!(app.output_status.is_empty());
+        assert!(
+            app.document()
+                .editor
+                .column_selection_text(&app.document().sheet.text)
+                .is_some()
+        );
+    }
 
     #[test]
     fn unshifted_shortcut_leaves_shifted_key_for_its_own_action() {

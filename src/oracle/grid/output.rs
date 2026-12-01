@@ -73,6 +73,7 @@ pub struct GridView<'a> {
     pub grid: &'a Grid,
     pub transposed: bool,
     order: Option<&'a [usize]>,
+    included: Option<&'a dyn Fn(usize, usize) -> bool>,
 }
 
 impl<'a> GridView<'a> {
@@ -81,11 +82,19 @@ impl<'a> GridView<'a> {
             grid,
             transposed,
             order: None,
+            included: None,
         }
     }
 
     pub(crate) fn with_order(self, order: Option<&'a [usize]>) -> Self {
         Self { order, ..self }
+    }
+
+    pub(crate) fn with_mask(self, included: &'a dyn Fn(usize, usize) -> bool) -> Self {
+        Self {
+            included: Some(included),
+            ..self
+        }
     }
 
     pub(crate) fn record(self, index: usize) -> Option<usize> {
@@ -115,6 +124,9 @@ impl<'a> GridView<'a> {
     }
 
     pub fn cell(self, row: usize, column: usize) -> Option<&'a Cell> {
+        if self.included.is_some_and(|included| !included(row, column)) {
+            return None;
+        }
         let (row, column) = if self.transposed {
             (column, row)
         } else {
@@ -169,6 +181,13 @@ impl<'a> GridView<'a> {
         }
         if area.columns.is_empty() {
             return Ok(String::new());
+        }
+        if self.included.is_some()
+            && matches!(format, SqlValues | SqlExpression | SqlInList | SqlInserts)
+        {
+            return Err(io::Error::other(
+                "Choose a rectangular selection for SQL output.",
+            ));
         }
         let headers = include_headers && !(area.rows.len() == 1 && area.columns.len() == 1);
         match format {

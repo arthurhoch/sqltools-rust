@@ -309,7 +309,14 @@ impl App {
     }
 
     pub(super) fn object_at_cursor(&mut self, command: super::Action) {
-        if self.session.connection.is_none() || self.job.is_some() {
+        if self.session.connection.is_none() {
+            if matches!(command, super::Action::FindObject) {
+                self.notice("Connect to Oracle to describe an object.");
+            }
+            return;
+        }
+        if self.job.is_some() {
+            self.notice("Oracle is busy.");
             return;
         }
         let document = self.document();

@@ -655,6 +655,232 @@ fn browser_and_ddl_preserve_clob_cache_storage() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+#[test]
+#[ignore = "requires the disposable Oracle Free service configured in GitHub Actions"]
+fn browser_shows_external_table_and_file_locations() -> Result<(), Box<dyn Error>> {
+    let worker = connected_worker()?;
+    let suffix = uuid::Uuid::new_v4().simple().to_string()[..12].to_ascii_uppercase();
+    let table_name = format!("ST_EXT_{suffix}");
+    let directory = std::env::var("SQLTOOLS_TEST_EXT_DIRECTORY")?;
+    let directory_sql = oracledb::enquote_name(&directory, false)?;
+    let fixtures = [(
+        format!(
+            "CREATE TABLE {table_name} (label VARCHAR2(100))
+             ORGANIZATION EXTERNAL (TYPE ORACLE_LOADER DEFAULT DIRECTORY {directory_sql}
+                 ACCESS PARAMETERS (RECORDS DELIMITED BY NEWLINE NOLOGFILE NOBADFILE NODISCARDFILE)
+                 LOCATION ({directory_sql}:'left.csv', {directory_sql}:'right.csv'))
+             REJECT LIMIT 2;"
+        ),
+        format!("DROP TABLE {table_name} PURGE;"),
+    )];
+    let (details, ddl) = with_fixtures(&worker, &fixtures, || {
+        let table = test_object(&table_name, "TABLE");
+        let details = describe(&worker, table.clone())
+            .map_err(|error| format!("Describe external table: {error}"))?;
+        let ddl = ddl_tokens(&worker, table)
+            .map_err(|error| format!("Extract external table DDL: {error}"))?;
+        Ok((details, ddl))
+    })?;
+
+    assert!(
+        details
+            .properties
+            .iter()
+            .any(|(field, value)| { field == "EXTERNAL" && value.text() == "YES" })
+    );
+    let metadata = section(&details, "External Table")?;
+    assert!(metadata.rows[0][column(metadata, "TYPE_NAME")?].text() == "ORACLE_LOADER");
+    assert!(metadata.rows[0][column(metadata, "DEFAULT_DIRECTORY_NAME")?].text() == directory);
+    assert!(metadata.rows[0][column(metadata, "REJECT_LIMIT")?].text() == "2");
+    let access = &metadata.rows[0][column(metadata, "ACCESS_PARAMETERS")?];
+    let access = access.text().to_ascii_uppercase();
+    assert!(access.split_whitespace().any(|token| token == "NEWLINE"));
+    let locations = section(&details, "External Locations")?;
+    let name = column(locations, "LOCATION")?;
+    let source_directory = column(locations, "DIRECTORY_NAME")?;
+    assert_eq!(locations.rows.len(), 2);
+    for file in ["left.csv", "right.csv"] {
+        assert!(
+            locations.rows.iter().any(|row| {
+                row[name].text() == file && row[source_directory].text() == directory
+            })
+        );
+        assert!(
+            ddl.iter()
+                .any(|token| token == &format!("'{}'", file.to_ascii_uppercase()))
+        );
+    }
+    assert!(
+        ddl.windows(2)
+            .any(|clause| clause == ["ORGANIZATION", "EXTERNAL"])
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the disposable Oracle Free service configured in GitHub Actions"]
+fn object_browser_falls_back_to_the_accessible_catalog() -> Result<(), Box<dyn Error>> {
+    let worker = connected_worker()?;
+    let suffix = uuid::Uuid::new_v4().simple().to_string()[..12].to_ascii_uppercase();
+    let table_name = format!("ST_CATALOG_{suffix}");
+    let fixtures = [(
+        format!("CREATE TABLE {table_name} (value NUMBER);"),
+        format!("DROP TABLE {table_name} PURGE;"),
+    )];
+    let (listed, details) = with_fixtures(&worker, &fixtures, || {
+        run(&worker, "SET ROLE NONE;", 5)?;
+        for sql in [
+            "SELECT 1 FROM SYS.DBA_OBJECTS WHERE ROWNUM = 1;",
+            "SELECT 1 FROM SYS.DBA_TABLES WHERE ROWNUM = 1;",
+        ] {
+            let denied = run(&worker, sql, 5).is_err_and(|error| {
+                let message = error.to_string();
+                message.contains("ORA-00942") || message.contains("ORA-01031")
+            });
+            if !denied {
+                return Err("The catalog fixture user still had DBA catalog access".into());
+            }
+        }
+        let listed = invoke(
+            &worker,
+            Task::Objects {
+                schema: "SQLTOOLS_TEST".into(),
+                filter: table_name.clone(),
+                kind: "TABLE".into(),
+            },
+        )
+        .map_err(|error| format!("List objects without DBA catalog privileges: {error}"))?;
+        let details = describe(&worker, test_object(&table_name, "TABLE"))
+            .map_err(|error| format!("Describe objects without DBA catalog privileges: {error}"))?;
+        Ok((listed, details))
+    })?;
+    assert!(
+        listed
+            .iter()
+            .any(|event| matches!(event, Event::Objects(objects)
+        if objects.iter().any(|object| object.name == table_name)))
+    );
+    assert!(
+        details
+            .properties
+            .iter()
+            .any(|(field, value)| { field == "TABLE_NAME" && value.text() == table_name })
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the disposable Oracle Free service configured in GitHub Actions"]
+fn recycle_bin_sums_partition_segments_once_for_each_table_and_index() -> Result<(), Box<dyn Error>>
+{
+    let worker = connected_worker()?;
+    let suffix = uuid::Uuid::new_v4().simple().to_string()[..12].to_ascii_uppercase();
+    let table_name = format!("ST_BIN_{suffix}");
+    let index_name = format!("ST_BIN_IDX_{suffix}");
+    let fixtures = [(
+        format!(
+            "CREATE TABLE {table_name} (id NUMBER, region VARCHAR2(8))
+             PARTITION BY RANGE (id) SUBPARTITION BY LIST (region)
+             (PARTITION P_LOW VALUES LESS THAN (100)
+                 (SUBPARTITION P_LOW_N VALUES ('N'), SUBPARTITION P_LOW_OTHER VALUES (DEFAULT)),
+              PARTITION P_HIGH VALUES LESS THAN (MAXVALUE)
+                 (SUBPARTITION P_HIGH_N VALUES ('N'), SUBPARTITION P_HIGH_OTHER VALUES (DEFAULT)));"
+        ),
+        format!(
+            "BEGIN
+                BEGIN
+                    EXECUTE IMMEDIATE 'DROP TABLE {table_name} PURGE';
+                EXCEPTION WHEN OTHERS THEN
+                    IF SQLCODE <> -942 THEN RAISE; END IF;
+                END;
+                BEGIN
+                    EXECUTE IMMEDIATE 'PURGE TABLE {table_name}';
+                EXCEPTION WHEN OTHERS THEN
+                    IF SQLCODE <> -38307 THEN RAISE; END IF;
+                END;
+             END;\n/"
+        ),
+    )];
+    let (expected, catalog, browser) = with_fixtures(&worker, &fixtures, || {
+        run(&worker, "ALTER SESSION SET RECYCLEBIN = ON;", 5)?;
+        run(
+            &worker,
+            &format!("CREATE INDEX {index_name} ON {table_name}(id) LOCAL;"),
+            5,
+        )?;
+        run(
+            &worker,
+            &format!(
+                "INSERT ALL INTO {table_name} VALUES (1, 'N') INTO {table_name} VALUES (1, 'S')
+                     INTO {table_name} VALUES (200, 'N') INTO {table_name} VALUES (200, 'S')
+                 SELECT 1 FROM dual;"
+            ),
+            5,
+        )?;
+        let expected = run(
+            &worker,
+            &format!(
+                "SELECT segment_name, SUM(blocks) FROM SYS.USER_SEGMENTS
+                 WHERE segment_name IN ('{table_name}', '{index_name}') GROUP BY segment_name;"
+            ),
+            5,
+        )?;
+        run(&worker, &format!("DROP TABLE {table_name};"), 5)?;
+        let catalog = run(
+            &worker,
+            &format!(
+                "SELECT object_name FROM SYS.USER_RECYCLEBIN WHERE base_object IN (
+                     SELECT base_object FROM SYS.USER_RECYCLEBIN WHERE type = 'TABLE'
+                     AND original_name = '{table_name}'
+                 );"
+            ),
+            30,
+        )?;
+        let browser = invoke(&worker, Task::RecycleBin)
+            .map_err(|error| format!("Load grouped recycle bin: {error}"))?;
+        Ok((expected, catalog, browser))
+    })?;
+    let expected = grid(&expected)?;
+    let catalog = grid(&catalog)?;
+    let browser = grid(&browser)?;
+    let blocks = column(browser, "SPACE_BLOCKS")?;
+    let original = column(browser, "ORIGINAL_NAME")?;
+    let object = column(browser, "OBJECT_NAME")?;
+    assert_eq!(expected.rows.len(), 2);
+    assert!(
+        catalog.rows.len() > 2,
+        "Fixture failed to recycle partition segments"
+    );
+    let relevant: Vec<_> = browser
+        .rows
+        .iter()
+        .filter(|row| catalog.rows.iter().any(|entry| entry[0] == row[object]))
+        .collect();
+    assert_eq!(
+        relevant.len(),
+        2,
+        "Recycle bin must display each table and index once"
+    );
+    for row in relevant {
+        let baseline = expected
+            .rows
+            .iter()
+            .find(|segment| segment[0] == row[original])
+            .ok_or("Recycle bin did not preserve a base object's original name")?;
+        let expected_blocks: u64 = baseline[1].text().parse()?;
+        let actual_blocks: u64 = row[blocks].text().parse()?;
+        assert!(
+            expected_blocks > 0,
+            "Fixture did not allocate segment blocks"
+        );
+        assert_eq!(
+            actual_blocks, expected_blocks,
+            "Partition block count differed from allocated segments"
+        );
+    }
+    Ok(())
+}
+
 fn nested_table_ddl(worker: &Worker) -> Result<(), Box<dyn Error>> {
     let suffix = uuid::Uuid::new_v4().simple().to_string()[..12].to_ascii_uppercase();
     let address = format!("ST_ADDRESS_{suffix}");

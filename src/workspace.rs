@@ -194,6 +194,8 @@ pub struct Settings {
     pub grid_output_format: GridFormat,
     pub grid_output_headers: bool,
     pub formatting: crate::script::FormatOptions,
+    pub auto_close: bool,
+    pub auto_surround: bool,
     pub autosave: bool,
     pub keep_history: bool,
 }
@@ -214,6 +216,8 @@ impl Default for Settings {
             grid_output_format: GridFormat::default(),
             grid_output_headers: true,
             formatting: crate::script::FormatOptions::default(),
+            auto_close: true,
+            auto_surround: true,
             autosave: true,
             keep_history: false,
         }
