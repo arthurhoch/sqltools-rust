@@ -1,0 +1,106 @@
+name: Build packages
+
+on:
+  workflow_call:
+    inputs:
+      source:
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: "2"
+
+jobs:
+  desktop:
+    name: ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, platform: linux-x64, target: x86_64-unknown-linux-gnu }
+          - { runner: ubuntu-24.04-arm, platform: linux-arm64, target: aarch64-unknown-linux-gnu }
+          - { runner: macos-15-intel, platform: macos-x64, target: x86_64-apple-darwin }
+          - { runner: macos-15, platform: macos-arm64, target: aarch64-apple-darwin }
+          - { runner: windows-2025, platform: windows-x64, target: x86_64-pc-windows-msvc }
+          - { runner: windows-11-arm, platform: windows-arm64, target: aarch64-pc-windows-msvc }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.source || github.sha }}
+          persist-credentials: false
+      - name: Install Linux desktop build support
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgl1-mesa-dev libxkbcommon-dev libwayland-dev libx11-dev pkg-config
+      - name: Activate the target toolchain
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          rustup target add "$TARGET"
+          printf 'CARGO_BUILD_TARGET=%s\n' "$TARGET" >> "$GITHUB_ENV"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            printf 'RUSTFLAGS=-C target-feature=+crt-static\n' >> "$GITHUB_ENV"
+          fi
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: rust-${{ matrix.platform }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ inputs.source || github.sha }}
+          restore-keys: rust-${{ matrix.platform }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --all-targets --locked
+      - run: cargo build --release --locked
+      - name: Package desktop application
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          binary="target/$CARGO_BUILD_TARGET/release/sqltools-rust"
+          mkdir -p dist
+          case "$RUNNER_OS" in
+            macOS)
+              app='dist/SQLTools.app'
+              version="$(cargo metadata --no-deps --locked --format-version=1 | jq -er '.packages[0].version')"
+              mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+              cp "$binary" "$app/Contents/MacOS/"
+              cp packaging/macos/Info.plist "$app/Contents/"
+              /usr/libexec/PlistBuddy -c "Set CFBundleShortVersionString ${version%%-*}" "$app/Contents/Info.plist"
+              cp assets/SQLTools.icns README.md CHANGELOG.md LICENSE "$app/Contents/Resources/"
+              codesign --force --sign - "$app"
+              codesign --verify --strict "$app"
+              ditto -c -k --keepParent "$app" "dist/sqltools-$PLATFORM.zip"
+              ;;
+            Windows)
+              mkdir dist/windows
+              cp "$binary.exe" LICENSE README.md CHANGELOG.md dist/windows/
+              export ARCHIVE_PATH="dist/sqltools-$PLATFORM.zip"
+              # PowerShell expands the destination variable.
+              # shellcheck disable=SC2016
+              pwsh -NoProfile -Command 'Compress-Archive -Path dist/windows/* -DestinationPath $env:ARCHIVE_PATH'
+              ;;
+            Linux)
+              mkdir dist/linux
+              cp "$binary" LICENSE README.md CHANGELOG.md dist/linux/
+              tar -czf "dist/sqltools-$PLATFORM.tar.gz" -C dist/linux sqltools-rust LICENSE README.md CHANGELOG.md
+              ;;
+          esac
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sqltools-${{ matrix.platform }}
+          path: |
+            dist/*.zip
+            dist/*.tar.gz
+          if-no-files-found: error

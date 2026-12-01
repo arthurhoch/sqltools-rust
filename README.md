@@ -1,48 +1,48 @@
 # SQLTools Rust
 
-Cliente desktop local para Oracle, baseado no SQLTools 2.0 de Aleksey Kochetov e colaboradores. A interface usa egui com OpenGL nativo e mantém a estrutura do original: duas barras de ferramentas com os ícones do SQLTools 2.0, ferramentas de objetos e arquivos à esquerda, editor com régua e abas e resultados abaixo. O editor usa Courier New a 9 pt, e a grade usa Verdana a 8 pt quando as fontes estão instaladas. Em sistemas sem essas fontes, o aplicativo procura as famílias Liberation ou usa as fontes entregues com a biblioteca gráfica. A variável SQLTOOLS_FONTS_DIR permite indicar uma pasta de fontes instalada pelo usuário.
+SQLTools is a native Oracle worksheet and object browser for Windows, macOS, and Linux. This port keeps the SQLTools 2.0 toolbar icons, worksheet shortcuts, editor ruler, and result panes. It uses Courier New for worksheets and Verdana for grids when those fonts are installed. Set `SQLTOOLS_FONTS_DIR` to use fonts from an additional directory.
 
-Usa o mesmo driver thin [oracledb 26.0.0-beta.6](https://crates.io/crates/oracledb/26.0.0-beta.6) do [DB MCP](https://github.com/arthurhoch/db-mcp). O aplicativo é escrito em Rust e conecta diretamente ao Oracle, sem Oracle Instant Client, WebView ou servidor local. O driver inclui AWS-LC transitivamente para TLS e a interface usa as bibliotecas gráficas e de janela do sistema.
+## Install
 
-## Executar
+Download the archive for your platform from [Releases](https://github.com/arthurhoch/sqltools-rust/releases). Each release includes packages for x64 and ARM64 on Windows, macOS, and Linux, plus `SHA256SUMS`. The macOS app is ad hoc signed. Linux needs an X11 or Wayland session with OpenGL and an XDG desktop portal for file dialogs.
 
-Baixe o artefato da sua plataforma em [Desktop builds](https://github.com/arthurhoch/sqltools-rust/actions/workflows/ci.yml). Os artefatos incluem um **SQLTools.app** para macOS Intel ou Apple Silicon, um **sqltools-rust.exe** para Windows x64 e um executável **sqltools-rust** para Linux x64. Abra o pacote externo do GitHub Actions e depois o arquivo compactado interno. O pacote macOS tem assinatura ad hoc.
+The Oracle connection uses the [same thin driver as DB MCP](https://github.com/arthurhoch/db-mcp), without Oracle Instant Client. The desktop code is Rust. The driver links AWS-LC for TLS.
 
-Para compilar localmente, instale Rust via rustup. O projeto fixa a toolchain em `rust-toolchain.toml`. No Linux, use um ambiente gráfico X11 ou Wayland com OpenGL e um portal XDG para os diálogos de arquivos. Os pacotes de compilação para Ubuntu estão listados na CI.
+## Use the worksheet
+
+Select **Session → Connect** for service name, SID, or TNS connections. Use **Save** to store a profile or **Import Profiles** to load a classic connection XML file. Saved profiles omit passwords.
+
+| Shortcut | Action |
+| --- | --- |
+| **F10** or **Ctrl+Enter** | Execute the statement at the cursor |
+| **F5** | Execute the worksheet |
+| **Ctrl+F5** | Execute from the cursor |
+| **F9** | Explain the current statement |
+| **F11** | Query the selected object |
+| **F12** | Open the Object Viewer |
+| **Esc** | Request cancellation |
+
+A text or column selection limits what is executed. Put a slash on its own line after a PL/SQL block. Commit and rollback apply to the open Oracle session. Oracle's implicit DDL commit rules still apply. Cancellation stops the script at the next driver boundary and can cancel a substitution prompt immediately.
+
+Use **File → Workspace** to open or save classic `.oe-workspace` files. **Snapshot → Quick Save** writes a dated `.oe-snapshot` with the current tabs and edits. Use the **Grid** menu to copy or export query data. The object browser shows metadata, dependencies, source, and compiler errors, and can open Oracle-generated DDL in a new worksheet.
+
+## Build and test
+
+Install Rust with rustup. The repository pins its toolchain. Linux build packages are listed in the [build workflow](.github/workflows/build.yml).
 
 ```sh
-cargo run --locked --release
-cargo run --locked --release -- caminho/consulta.sql
-```
-
-Em **Session → Connect**, informe usuário, senha e destino. O diálogo aceita service name, SID e alias ou descriptor TNS. Use **Save** para guardar um perfil sem a senha ou **Import Profiles** para carregar os perfis de um arquivo XML legado.
-
-- **F10** ou **Ctrl+Enter** executa a instrução atual. **F5** executa o script inteiro e **Ctrl+F5** executa a partir do cursor. Uma seleção delimita o texto executado. Use uma linha com `/` para separar blocos PL/SQL.
-- **F9** abre o plano de execução. **F11** executa uma consulta rápida e **F12** abre o visualizador do objeto sob o cursor ou selecionado. **Esc** solicita cancelamento. O cancelamento é observado entre chamadas ao driver e durante a leitura dos resultados. A chamada em curso continua sujeita ao timeout.
-- **Commit** e **Rollback** operam na sessão interativa. Os scripts também aceitam `COMMIT` e `ROLLBACK`. O Oracle aplica suas próprias regras de commit implícito para DDL.
-- A lista de objetos oferece filtros por schema, nome e tipo. O visualizador exibe metadados, dependências, código-fonte e erros de compilação. Use **Load DDL** para abrir o script de um objeto.
-- **Table Transformation Helper** gera uma worksheet com a reconstrução e cópia de dados de uma tabela heap, com o nome da tabela de backup e verificações de contagem. Revise o DDL gerado antes de executar.
-- A grade pagina sem executar a consulta novamente. O menu **Grid** oferece cópia, exportação CSV/TSV, visualização transposta e geração de INSERTs. Valores longos têm uma prévia limitada.
-- Use **File → Workspace** para salvar abas e textos como um workspace. **Snapshot** oferece salvamento rápido e cópia entre instâncias. O aplicativo abre arquivos legados .oe-workspace e .oe-snapshot, com texto autosalvo e marcadores. O histórico persistente é opcional. O autosave local pode conter o texto das worksheets abertas. Em scripts com senhas literais, mantenha o autosave desabilitado ou conecte pelo diálogo.
-
-## Desenvolvimento
-
-As cinco skills do DB MCP estão em [.agents/skills](.agents/skills), com a origem e as licenças registradas no [manifesto](.agents/skills/manifest.json). O adaptador Oracle mantém uma sessão em uma thread dedicada. O parser de scripts, os arquivos locais e a interface ficam em módulos separados.
-
-```sh
+cargo run --locked --release -- path/to/worksheet.sql
 cargo fmt --check
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --all-targets --locked
 ```
 
-A CI executa `tests/oracle_live.rs` com um Oracle Free isolado. Para rodar o mesmo teste localmente, crie uma instância descartável com o service `FREEPDB1` e o usuário `SQLTOOLS_TEST`, ajuste `SQLTOOLS_TEST_PORT` e `SQLTOOLS_TEST_PASSWORD` e execute:
+CI runs the integration test against a disposable Oracle Free service. For a local run, set `SQLTOOLS_TEST_PORT` and `SQLTOOLS_TEST_PASSWORD` for a disposable `FREEPDB1` database with a `SQLTOOLS_TEST` account.
 
 ```sh
 cargo test --locked --test oracle_live -- --ignored
 ```
 
-## Compatibilidade
+See the [compatibility report](docs/compatibility.md) for the differences from SQLTools 2.0 and [release instructions](docs/releases.md) for publishing packages. The five [project skills](.agents/skills) come from DB MCP.
 
-O [inventário de paridade](docs/compatibilidade.md) compara o comportamento com o código e a ajuda de `sqlt.20-41.tar.bz2`.
-
-Distribuído sob [GPLv3](LICENSE). O [SQLTools original](https://www.sqltools.net/sqltools.html) é de Aleksey Kochetov e colaboradores.
+SQLTools Rust is licensed under [GPLv3](LICENSE). The [original SQLTools](https://www.sqltools.net/sqltools.html) was written by Aleksey Kochetov and contributors.

@@ -1,3 +1,7 @@
+mod output;
+
+pub use output::{GridArea, GridFormat, GridView};
+
 use std::{fmt, io::Read, sync::atomic::AtomicBool};
 
 use base64::{Engine, engine::general_purpose::STANDARD};

@@ -1,15 +1,76 @@
+mod column_ui;
+mod columns;
+mod text_ops;
+
 use std::{ops::Range, sync::Arc};
 
 use eframe::egui::{
     self, Align2, Color32, Context, FontId, Id, Rect, Response, RichText, Sense, Stroke, Ui,
     ViewportCommand, pos2,
-    text::{CCursor, CCursorRange, LayoutJob, TextFormat},
+    text::{ByteIndex, CCursor, CCursorRange, LayoutJob, LayoutSection, TextFormat},
     vec2,
 };
 
 use crate::script::{self, TokenKind};
 
 use super::{Action, App, accent, bar_frame};
+use column_ui::ColumnDialog;
+use columns::{Align, NumberOptions, Position, Selection};
+use text_ops::{line_ending, line_parts, line_range, transform, word_range};
+
+#[derive(Clone, Copy)]
+pub(super) enum EditorCommand {
+    SelectWord,
+    SelectLine,
+    StreamMode,
+    ToggleColumnMode,
+    Indent,
+    Unindent,
+    Untabify,
+    TabifyAll,
+    TabifyLeading,
+    NormalizeKeywords,
+    Capitalize,
+    InvertCase,
+    InsertTimestamp,
+    SortLines,
+    JoinLines,
+    RemoveBlankLines,
+    RemoveExcessBlankLines,
+    TrimLeading,
+    TrimExcess,
+    TrimTrailing,
+    FillColumn,
+    NumberColumn,
+    AlignColumnLeft,
+    AlignColumnCenter,
+    AlignColumnRight,
+    SplitEditor,
+    FocusOtherPane,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+enum Pane {
+    #[default]
+    Top,
+    Bottom,
+}
+
+impl Pane {
+    fn other(self) -> Self {
+        match self {
+            Self::Top => Self::Bottom,
+            Self::Bottom => Self::Top,
+        }
+    }
+}
+
+struct HighlightCache {
+    font_size: f32,
+    dark: bool,
+    pixels_per_point: f32,
+    galley: Arc<egui::Galley>,
+}
 
 pub(super) struct Editor {
     pub selection: Range<usize>,
@@ -17,8 +78,12 @@ pub(super) struct Editor {
     pub line_column: (usize, usize),
     pub goto: Option<usize>,
     cursor: Option<Range<usize>>,
-    highlights: Option<(String, f32, bool, Arc<egui::Galley>)>,
+    pane: Pane,
+    highlights: Option<HighlightCache>,
     completion: Vec<String>,
+    columns: Option<Selection>,
+    column_dialog: Option<ColumnDialog>,
+    column_dialog_error: bool,
 }
 
 impl Default for Editor {
@@ -29,49 +94,77 @@ impl Default for Editor {
             line_column: (1, 1),
             goto: None,
             cursor: None,
+            pane: Pane::default(),
             highlights: None,
             completion: Vec::new(),
+            columns: None,
+            column_dialog: None,
+            column_dialog_error: false,
         }
     }
 }
 
-pub(super) fn editor_id(id: u64) -> Id {
-    Id::unique(("worksheet-text", id))
-}
-
 impl Editor {
+    fn widget_id(&self, id: u64) -> Id {
+        Id::unique(("worksheet-text", id, self.pane))
+    }
+
+    fn show_pane(
+        &mut self,
+        ui: &mut Ui,
+        id: u64,
+        sheet: &mut crate::workspace::Worksheet,
+        settings: &crate::workspace::Settings,
+        highlights: &mut Option<HighlightCache>,
+    ) -> bool {
+        if settings.ruler {
+            let left = if settings.line_numbers { 52.0 } else { 23.0 };
+            ruler(ui, settings.editor_size.clamp(10.0, 30.0), left);
+        }
+        self.show(ui, id, sheet, settings, highlights)
+    }
+
     fn show(
         &mut self,
         ui: &mut Ui,
         id: u64,
         sheet: &mut crate::workspace::Worksheet,
         settings: &crate::workspace::Settings,
+        highlights: &mut Option<HighlightCache>,
     ) -> bool {
         let font_size = settings.editor_size.clamp(10.0, 30.0);
         let justify = ui.available_width();
         let height = ui.available_height();
-        let row_height = ui.fonts_mut(|fonts| fonts.row_height(&FontId::monospace(font_size)));
+        let font = FontId::monospace(font_size);
+        let (row_height, cell_width) = ui.fonts_mut(|fonts| {
+            (
+                fonts.row_height(&font),
+                fonts.glyph_width(&font, ' ').max(1.0),
+            )
+        });
         let goto = self.goto.take().inspect(|&line| {
             let character = line_offset(&sheet.text, line);
             if self.cursor.is_none() {
                 self.cursor = Some(character..character);
             }
+            self.columns = None;
         });
+        let text_id = self.widget_id(id);
+        let mut changed = self.column_dialog.is_none()
+            && ui.memory(|memory| memory.has_focus(text_id))
+            && self.handle_editor_input(ui.ctx(), &mut sheet.text);
+        let line_count = sheet.text.bytes().filter(|&byte| byte == b'\n').count() + 1;
         let mut scroll = egui::ScrollArea::both()
-            .id_salt(("editor-scroll", id))
+            .id_salt(("editor-scroll", id, self.pane))
             .auto_shrink([false, false]);
         if let Some(line) = goto {
             scroll = scroll
                 .vertical_scroll_offset(((line.saturating_sub(2) as f32) * row_height).max(0.0));
         }
-        let mut changed = false;
         scroll.show_viewport(ui, |ui, viewport| {
             let gutter = if settings.line_numbers { 45.0 } else { 16.0 };
             let start = ui.cursor().min;
-            let h = height.max(
-                row_height * (sheet.text.bytes().filter(|&byte| byte == b'\n').count() + 1) as f32
-                    + 8.0,
-            );
+            let h = height.max(row_height * line_count as f32 + 8.0);
             let gutter_rect = Rect::from_min_size(start, vec2(gutter - 1.0, h));
             ui.painter()
                 .rect_filled(gutter_rect, 0.0, ui.visuals().faint_bg_color);
@@ -102,7 +195,6 @@ impl Editor {
             let color = ui.visuals().weak_text_color();
             let first_line = (viewport.top() / row_height).floor().max(0.0) as usize;
             let last_line = (viewport.bottom() / row_height).ceil() as usize + 1;
-            let line_count = sheet.text.bytes().filter(|&byte| byte == b'\n').count() + 1;
             for line in first_line..last_line.min(line_count) {
                 let y = start.y + 4.0 + line as f32 * row_height;
                 let is_bookmarked = sheet.bookmarks.contains(&(line + 1));
@@ -141,50 +233,85 @@ impl Editor {
                     }
                 }
                 ui.add_space(7.0);
-                let text_id = editor_id(id);
                 if let Some(range) = self.cursor.take() {
                     let mut state =
                         egui::TextEdit::load_state(ui.ctx(), text_id).unwrap_or_default();
                     state.cursor.set_char_range(Some(CCursorRange::two(
-                        CCursor::new(range.start),
                         CCursor::new(range.end),
+                        CCursor::new(range.start),
                     )));
                     state.store(ui.ctx(), text_id);
                     ui.memory_mut(|memory| memory.request_focus(text_id));
                 }
                 let dark = ui.visuals().dark_mode;
-                let highlights = &mut self.highlights;
                 let mut layouter = |ui: &Ui, text: &dyn egui::TextBuffer, _: f32| {
                     let text = text.as_str();
-                    if let Some((cached, size, cached_dark, galley)) = highlights
-                        && *size == font_size
-                        && *cached_dark == dark
-                        && cached == text
+                    let pixels_per_point = ui.ctx().pixels_per_point();
+                    if let Some(cache) = highlights
+                        && cache.font_size == font_size
+                        && cache.dark == dark
+                        && cache.pixels_per_point == pixels_per_point
+                        && cache.galley.text() == text
                     {
-                        return Arc::clone(galley);
+                        return Arc::clone(&cache.galley);
                     }
                     let job = highlight(text, font_size, dark);
                     let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
-                    *highlights = Some((text.to_owned(), font_size, dark, Arc::clone(&galley)));
+                    *highlights = Some(HighlightCache {
+                        font_size,
+                        dark,
+                        pixels_per_point,
+                        galley: Arc::clone(&galley),
+                    });
                     galley
                 };
-                let output = egui::TextEdit::multiline(&mut sheet.text)
-                    .id(text_id)
-                    .code_editor()
-                    .frame(egui::Frame::NONE)
-                    .font(FontId::monospace(font_size))
-                    .hint_text("Enter SQL or PL/SQL…")
-                    .margin(egui::Margin::symmetric(8, 4))
-                    .desired_rows(((height - 10.0) / row_height).max(1.0) as usize)
-                    .desired_width((justify - gutter - 22.0).max(150.0))
-                    .layouter(&mut layouter)
-                    .show(ui);
+                let column_mode = self.columns.is_some();
+                let output = ui
+                    .scope(|ui| {
+                        if column_mode {
+                            ui.visuals_mut().selection.bg_fill = Color32::TRANSPARENT;
+                        }
+                        egui::TextEdit::multiline(&mut sheet.text)
+                            .id(text_id)
+                            .code_editor()
+                            .frame(egui::Frame::NONE)
+                            .font(FontId::monospace(font_size))
+                            .hint_text("Enter SQL or PL/SQL…")
+                            .margin(egui::Margin::symmetric(8, 4))
+                            .desired_rows(((height - 10.0) / row_height).max(1.0) as usize)
+                            .desired_width((justify - gutter - 22.0).max(150.0))
+                            .layouter(&mut layouter)
+                            .show(ui)
+                    })
+                    .inner;
                 if output.response.changed() {
                     sheet.modified = true;
                     self.completion.clear();
                     changed = true;
+                    if column_mode {
+                        self.columns = output.cursor_range.map(|range| {
+                            let caret =
+                                Position::from_cursor(&sheet.text, range.primary.index.into());
+                            Selection {
+                                anchor: caret,
+                                caret,
+                            }
+                        });
+                    }
                 }
-                if let Some(range) = output.cursor_range {
+                self.track_column_pointer(ui, &output, line_count, cell_width, row_height);
+                if let Some(columns) = self.columns {
+                    let cursor = columns.caret.cursor(&sheet.text);
+                    self.selection = cursor..cursor;
+                    self.caret = cursor;
+                    self.line_column = (columns.caret.line + 1, columns.caret.column + 1);
+                    self.paint_column_selection(ui, &output, columns, cell_width, row_height);
+                    let mut state = output.state.clone();
+                    state
+                        .cursor
+                        .set_char_range(Some(CCursorRange::one(CCursor::new(cursor))));
+                    state.store(ui.ctx(), text_id);
+                } else if let Some(range) = output.cursor_range {
                     let [start, end] = range.sorted_cursors();
                     self.selection = start.index.into()..end.index.into();
                     self.caret = range.primary.index.into();
@@ -198,18 +325,111 @@ impl Editor {
                             .map_or(1, |last| last.chars().count() + 1),
                     );
                 }
+                if let Some(payload) = output
+                    .response
+                    .dnd_release_payload::<super::panels::GridDrop>()
+                    && let Some(pointer) = ui.input(|input| input.pointer.hover_pos())
+                {
+                    let cursor = output.galley.cursor_from_pos(pointer - output.galley_pos);
+                    let position = script::char_to_byte(&sheet.text, cursor.index.into());
+                    sheet.text.insert_str(position, &payload.0);
+                    let end = position + payload.0.len();
+                    self.select_bytes(&sheet.text, end..end);
+                    output.response.request_focus();
+                    changed = true;
+                }
                 editor_context(output.response.response, ui);
             });
         });
+        if changed {
+            sheet.modified = true;
+            self.completion.clear();
+        }
         changed
     }
 
     pub(super) fn select_bytes(&mut self, text: &str, range: Range<usize>) {
+        self.columns = None;
         let start = text[..range.start].chars().count();
         let end = start + text[range].chars().count();
         self.cursor = Some(start..end);
         self.selection = start..end;
         self.caret = end;
+    }
+
+    pub(super) fn column_selection_text(&self, text: &str) -> Option<String> {
+        self.columns?.copy(text)
+    }
+
+    pub(super) fn column_selection_line(&self) -> Option<usize> {
+        let columns = self.columns?;
+        (!columns.columns().is_empty()).then(|| columns.rows().start() + 1)
+    }
+
+    pub(super) fn column_dialog_open(&self) -> bool {
+        self.column_dialog.is_some()
+    }
+
+    fn start_columns(&mut self, text: &str) {
+        let caret = Position::from_cursor(text, self.caret);
+        let anchor = if self.caret == self.selection.start {
+            self.selection.end
+        } else {
+            self.selection.start
+        };
+        self.columns = Some(Selection {
+            anchor: Position::from_cursor(text, anchor),
+            caret,
+        });
+        self.sync_column_cursor(text);
+    }
+
+    fn sync_column_cursor(&mut self, text: &str) {
+        if let Some(columns) = self.columns {
+            let caret = columns.caret.cursor(text);
+            self.cursor = Some(caret..caret);
+            self.selection = caret..caret;
+            self.caret = caret;
+            self.line_column = (columns.caret.line + 1, columns.caret.column + 1);
+        }
+    }
+
+    fn handle_tab(&mut self, context: &Context, text: &mut String) -> bool {
+        let command = context.input_mut(|input| {
+            if input.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab) {
+                Some(EditorCommand::Unindent)
+            } else if input.consume_key(egui::Modifiers::NONE, egui::Key::Tab) {
+                Some(EditorCommand::Indent)
+            } else {
+                None
+            }
+        });
+        let Some(command) = command else {
+            return false;
+        };
+        let selection = stream_selection(text, &self.selection);
+        let (range, value) = if selection.is_empty() && matches!(command, EditorCommand::Indent) {
+            let position = Position::from_cursor(text, self.caret);
+            let spaces = text_ops::next_tab_stop(position.column) - position.column;
+            (selection, " ".repeat(spaces))
+        } else {
+            let range = line_range(text, selection);
+            let value = transform(&text[range.clone()], command);
+            (range, value)
+        };
+        if text[range.clone()] == value {
+            return false;
+        }
+        let start = range.start;
+        text.replace_range(range, &value);
+        let end = start + value.len();
+        let selected = if self.selection.is_empty() {
+            end..end
+        } else {
+            start..end
+        };
+        self.select_bytes(text, selected);
+        true
     }
 }
 
@@ -241,16 +461,20 @@ fn line_offset(text: &str, line: usize) -> usize {
 }
 
 fn highlight(text: &str, size: f32, dark: bool) -> LayoutJob {
-    let mut job = LayoutJob::default();
+    let mut job = LayoutJob {
+        text: text.into(),
+        ..LayoutJob::default()
+    };
     job.wrap.max_width = f32::INFINITY;
     for token in script::tokens(text) {
-        let word = &text[token.bytes];
+        let word = &text[token.bytes.clone()];
+        let is_keyword = token.kind == TokenKind::Word && script::is_keyword(word);
         let colors = match token.kind {
             TokenKind::Comment => ((128, 128, 128), (139, 173, 150)),
             TokenKind::Literal => ((0, 128, 0), (233, 152, 137)),
             TokenKind::Identifier => ((0, 0, 0), (226, 198, 127)),
             TokenKind::Bind => ((212, 0, 0), (218, 165, 239)),
-            TokenKind::Word if script::is_keyword(word) => ((0, 0, 128), (136, 180, 252)),
+            TokenKind::Word if is_keyword => ((0, 0, 128), (136, 180, 252)),
             TokenKind::Word if word.as_bytes().first().is_some_and(u8::is_ascii_digit) => {
                 ((0, 128, 0), (139, 173, 150))
             }
@@ -259,8 +483,7 @@ fn highlight(text: &str, size: f32, dark: bool) -> LayoutJob {
         let (r, g, b) = if dark { colors.1 } else { colors.0 };
         let color = Color32::from_rgb(r, g, b);
         let mut format = TextFormat::simple(FontId::monospace(size), color);
-        if matches!(token.kind, TokenKind::Word)
-            && script::is_keyword(word)
+        if is_keyword
             && !matches!(
                 word.to_ascii_uppercase().as_str(),
                 "BEGIN"
@@ -276,7 +499,17 @@ fn highlight(text: &str, size: f32, dark: bool) -> LayoutJob {
         {
             format.underline = Stroke::new(1.0, color);
         }
-        job.append(word, 0.0, format);
+        if let Some(previous) = job.sections.last_mut()
+            && previous.format == format
+        {
+            previous.byte_range.end = ByteIndex(token.bytes.end);
+        } else {
+            job.sections.push(LayoutSection {
+                leading_space: 0.0,
+                byte_range: ByteIndex(token.bytes.start)..ByteIndex(token.bytes.end),
+                format,
+            });
+        }
     }
     job
 }
@@ -375,16 +608,61 @@ impl App {
             }
         }
         let settings = &self.preferences.settings;
-        if settings.ruler {
-            let left = if settings.line_numbers { 52.0 } else { 23.0 };
-            ruler(ui, settings.editor_size.clamp(10.0, 30.0), left);
-        }
         let document = &mut self.documents[self.active];
-        if document
+        let mut highlights = document.editor.highlights.take();
+        let edited = if let Some(inactive) = &mut document.split_editor {
+            let (upper, lower) = if document.editor.pane == Pane::Top {
+                (&mut document.editor, &mut *inactive)
+            } else {
+                (&mut *inactive, &mut document.editor)
+            };
+            let height = ui.available_height().max(0.0);
+            let lower_bound = 65.0_f32.min(height * 0.33);
+            let upper_edited = egui::Panel::top(("worksheet-split", document.id))
+                .resizable(true)
+                .size_range(lower_bound..=(height - lower_bound).max(lower_bound))
+                .default_size(height * 0.5)
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| {
+                    upper.show_pane(
+                        ui,
+                        document.id,
+                        &mut document.sheet,
+                        settings,
+                        &mut highlights,
+                    )
+                })
+                .inner;
+            let lower_edited = lower.show_pane(
+                ui,
+                document.id,
+                &mut document.sheet,
+                settings,
+                &mut highlights,
+            );
+            if ui.memory(|memory| memory.has_focus(inactive.widget_id(document.id))) {
+                std::mem::swap(&mut document.editor, inactive);
+            }
+            upper_edited || lower_edited
+        } else {
+            document.editor.show_pane(
+                ui,
+                document.id,
+                &mut document.sheet,
+                settings,
+                &mut highlights,
+            )
+        };
+        document.editor.highlights = highlights;
+        let column_edited = document
             .editor
-            .show(ui, document.id, &mut document.sheet, settings)
-        {
+            .show_column_dialog(ui.ctx(), &mut document.sheet.text);
+        if edited || column_edited {
+            document.sheet.modified |= column_edited;
             self.dirty_snapshot = true;
+            if document.split_editor.is_some() {
+                ui.ctx().request_repaint();
+            }
         }
     }
 
@@ -398,10 +676,203 @@ impl App {
                 ("Cut", Action::Cut),
                 ("Copy", Action::Copy),
                 ("Paste", Action::Paste),
+                ("Select Word", Action::Editor(EditorCommand::SelectWord)),
+                ("Select Line", Action::Editor(EditorCommand::SelectLine)),
                 ("Duplicate Line or Selection", Action::Duplicate),
                 ("Find / Replace…", Action::Find),
             ],
         );
+    }
+
+    pub(super) fn text_format_menu(&mut self, ui: &mut Ui, context: &Context) {
+        use EditorCommand as Command;
+
+        ui.separator();
+        self.menu_entries(
+            ui,
+            context,
+            &[
+                ("Sort Lines", Action::Editor(Command::SortLines)),
+                ("Indent", Action::Editor(Command::Indent)),
+                ("Unindent", Action::Editor(Command::Unindent)),
+                ("Join Lines", Action::Editor(Command::JoinLines)),
+                (
+                    "Remove Blank Lines",
+                    Action::Editor(Command::RemoveBlankLines),
+                ),
+                (
+                    "Remove Excessive Blank Lines",
+                    Action::Editor(Command::RemoveExcessBlankLines),
+                ),
+                ("Trim Leading Spaces", Action::Editor(Command::TrimLeading)),
+                ("Trim Excessive Spaces", Action::Editor(Command::TrimExcess)),
+                (
+                    "Trim Trailing Spaces",
+                    Action::Editor(Command::TrimTrailing),
+                ),
+            ],
+        );
+        ui.menu_button("Tabs", |ui| {
+            self.menu_entries(
+                ui,
+                context,
+                &[
+                    ("Untabify Selection", Action::Editor(Command::Untabify)),
+                    ("Tabify All Spaces", Action::Editor(Command::TabifyAll)),
+                    (
+                        "Tabify Leading Spaces",
+                        Action::Editor(Command::TabifyLeading),
+                    ),
+                ],
+            )
+        });
+        ui.menu_button("Case", |ui| {
+            self.menu_entries(
+                ui,
+                context,
+                &[
+                    ("Lowercase", Action::Lower),
+                    ("Uppercase", Action::Upper),
+                    ("Capitalize", Action::Editor(Command::Capitalize)),
+                    ("Invert Case", Action::Editor(Command::InvertCase)),
+                    (
+                        "Normalize Keywords",
+                        Action::Editor(Command::NormalizeKeywords),
+                    ),
+                ],
+            )
+        });
+        ui.menu_button("Column", |ui| {
+            self.menu_entries(
+                ui,
+                context,
+                &[
+                    (
+                        "Column Selection    Ctrl+Shift+F8",
+                        Action::Editor(Command::ToggleColumnMode),
+                    ),
+                    (
+                        "Stream Selection    F8",
+                        Action::Editor(Command::StreamMode),
+                    ),
+                    ("Insert/Fill Columns…", Action::Editor(Command::FillColumn)),
+                    ("Insert Number…", Action::Editor(Command::NumberColumn)),
+                    ("Left Justify", Action::Editor(Command::AlignColumnLeft)),
+                    ("Center Justify", Action::Editor(Command::AlignColumnCenter)),
+                    ("Right Justify", Action::Editor(Command::AlignColumnRight)),
+                ],
+            )
+        });
+        self.menu_entries(
+            ui,
+            context,
+            &[("Datetime Stamp", Action::Editor(Command::InsertTimestamp))],
+        );
+    }
+
+    pub(super) fn editor_command(&mut self, command: EditorCommand, context: &Context) {
+        use EditorCommand as Command;
+
+        let document = self.document_mut();
+        if matches!(command, Command::SplitEditor) {
+            document.toggle_split(context);
+            return;
+        }
+        if matches!(command, Command::FocusOtherPane) {
+            if let Some(other) = &mut document.split_editor {
+                let highlights = document.editor.highlights.take();
+                std::mem::swap(&mut document.editor, other);
+                document.editor.highlights = highlights;
+                context.memory_mut(|memory| {
+                    memory.request_focus(document.editor.widget_id(document.id))
+                });
+            }
+            return;
+        }
+        let text = &mut document.sheet.text;
+        let editor = &mut document.editor;
+        let selection = stream_selection(text, &editor.selection);
+        let at = script::char_to_byte(text, editor.caret);
+        let mut changed = false;
+        match command {
+            Command::StreamMode => {
+                editor.columns = None;
+            }
+            Command::ToggleColumnMode => {
+                if editor.columns.take().is_none() {
+                    editor.start_columns(text);
+                }
+            }
+            Command::SelectWord => editor.select_bytes(text, word_range(text, at)),
+            Command::SelectLine => editor.select_bytes(text, line_range(text, at..at)),
+            Command::FillColumn | Command::NumberColumn => {
+                if editor.columns.is_none() {
+                    editor.start_columns(text);
+                }
+                editor.column_dialog = Some(match command {
+                    Command::FillColumn => ColumnDialog::Fill {
+                        value: String::new(),
+                        focus: true,
+                    },
+                    _ => ColumnDialog::Number(NumberOptions::default()),
+                });
+            }
+            Command::AlignColumnLeft | Command::AlignColumnCenter | Command::AlignColumnRight => {
+                if editor.columns.is_none() && !selection.is_empty() {
+                    editor.start_columns(text);
+                }
+                if let Some(columns) = &mut editor.columns {
+                    let align = match command {
+                        Command::AlignColumnLeft => Align::Left,
+                        Command::AlignColumnCenter => Align::Center,
+                        _ => Align::Right,
+                    };
+                    changed = columns.align(text, align);
+                    editor.sync_column_cursor(text);
+                }
+            }
+            Command::InsertTimestamp => {
+                let stamp = chrono::Local::now().format("%d.%m.%Y %H:%M").to_string();
+                if let Some(columns) = &mut editor.columns {
+                    changed = columns.replace(text, &[&stamp], false);
+                    editor.sync_column_cursor(text);
+                } else {
+                    let end = selection.start + stamp.len();
+                    text.replace_range(selection, &stamp);
+                    editor.select_bytes(text, end..end);
+                    changed = true;
+                }
+            }
+            _ => {
+                let range = match command {
+                    Command::JoinLines if selection.is_empty() => return,
+                    Command::JoinLines => selection,
+                    Command::Capitalize | Command::InvertCase if selection.is_empty() => {
+                        word_range(text, at)
+                    }
+                    Command::Capitalize | Command::InvertCase => selection,
+                    Command::Indent | Command::Unindent => line_range(text, selection),
+                    _ if selection.is_empty() => 0..text.len(),
+                    _ => line_range(text, selection),
+                };
+                let value = transform(&text[range.clone()], command);
+                if text[range.clone()] != value {
+                    let end = range.start + value.len();
+                    let start = range.start;
+                    text.replace_range(range, &value);
+                    editor.select_bytes(text, start..end);
+                    changed = true;
+                }
+            }
+        }
+        if !document.editor.column_dialog_open() {
+            context
+                .memory_mut(|memory| memory.request_focus(document.editor.widget_id(document.id)));
+        }
+        if changed {
+            document.sheet.modified = true;
+            self.dirty_snapshot = true;
+        }
     }
 
     pub(super) fn encoding_menu(&mut self, ui: &mut Ui) {
@@ -498,12 +969,14 @@ impl App {
             _ => None,
         };
         if let Some(command) = command {
-            context.memory_mut(|memory| memory.request_focus(editor_id(document.id)));
+            context
+                .memory_mut(|memory| memory.request_focus(document.editor.widget_id(document.id)));
             context.send_viewport_cmd(command);
             return;
         }
         if matches!(action, Action::Undo | Action::Redo) {
-            context.memory_mut(|memory| memory.request_focus(editor_id(document.id)));
+            context
+                .memory_mut(|memory| memory.request_focus(document.editor.widget_id(document.id)));
             let modifiers = if matches!(action, Action::Redo) {
                 egui::Modifiers::COMMAND | egui::Modifiers::SHIFT
             } else {
@@ -521,23 +994,9 @@ impl App {
             return;
         }
         let text = &document.sheet.text;
-        let selection = script::char_to_byte(text, document.editor.selection.start)
-            ..script::char_to_byte(text, document.editor.selection.end);
+        let selection = stream_selection(text, &document.editor.selection);
         let at = script::char_to_byte(text, document.editor.caret);
-        let start = if selection.is_empty() {
-            at
-        } else {
-            selection.start
-        };
-        let end = if selection.is_empty() {
-            at
-        } else {
-            selection.end
-        };
-        let line = text[..start].rfind('\n').map_or(0, |index| index + 1)
-            ..text[end..]
-                .find('\n')
-                .map_or(text.len(), |index| end + index);
+        let line = line_range(text, selection.clone());
         match action {
             Action::ToggleBookmark => {
                 toggle_bookmark(&mut document.sheet.bookmarks, document.editor.line_column.0)
@@ -575,7 +1034,7 @@ impl App {
             }
             Action::Upper | Action::Lower => {
                 let range = if selection.is_empty() {
-                    completion_range(text, document.editor.caret)
+                    word_range(text, at)
                 } else {
                     selection
                 };
@@ -590,7 +1049,12 @@ impl App {
             }
             Action::Duplicate => {
                 let (range, snippet) = if selection.is_empty() {
-                    let snippet = format!("\n{}", &text[line.clone()]);
+                    let content = &text[line.clone()];
+                    let snippet = if content.ends_with('\n') {
+                        content.to_owned()
+                    } else {
+                        format!("{}{content}", line_ending(text))
+                    };
                     (line.end..line.end, snippet)
                 } else {
                     (selection.end..selection.end, text[selection].into())
@@ -600,28 +1064,33 @@ impl App {
             Action::Comment => {
                 let source = &text[line.clone()];
                 let uncomment = source
-                    .split('\n')
+                    .split_inclusive('\n')
                     .all(|line| line.trim_start().starts_with("--") || line.trim().is_empty());
                 let changed = source
-                    .split('\n')
+                    .split_inclusive('\n')
                     .map(|line| {
+                        let (line, ending) = line_parts(line);
                         let content = line.trim_start_matches([' ', '\t']);
                         let indentation = &line[..line.len() - content.len()];
                         if let Some(rest) = content.strip_prefix("--").filter(|_| uncomment) {
-                            format!("{indentation}{}", rest.strip_prefix(' ').unwrap_or(rest))
-                        } else if !uncomment {
-                            format!("{indentation}-- {content}")
+                            format!(
+                                "{indentation}{}{ending}",
+                                rest.strip_prefix(' ').unwrap_or(rest)
+                            )
+                        } else if !uncomment && !content.is_empty() {
+                            format!("{indentation}-- {content}{ending}")
                         } else {
-                            line.into()
+                            format!("{line}{ending}")
                         }
                     })
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                replace_range(document, line, &changed);
+                    .collect::<String>();
+                if changed != source {
+                    replace_range(document, line, &changed);
+                }
             }
             _ => return,
         }
-        context.memory_mut(|memory| memory.request_focus(editor_id(document.id)));
+        context.memory_mut(|memory| memory.request_focus(document.editor.widget_id(document.id)));
         self.dirty_snapshot = true;
     }
 
@@ -677,6 +1146,26 @@ impl App {
     }
 }
 
+impl super::Document {
+    fn toggle_split(&mut self, context: &Context) {
+        let active_id = self.editor.widget_id(self.id);
+        if self.split_editor.take().is_none() {
+            let second = Editor {
+                pane: self.editor.pane.other(),
+                selection: self.editor.selection.clone(),
+                caret: self.editor.caret,
+                line_column: self.editor.line_column,
+                ..Editor::default()
+            };
+            // Cloning the widget state shares undo history; each pane stores its own cursor.
+            let state = egui::TextEdit::load_state(context, active_id).unwrap_or_default();
+            state.store(context, second.widget_id(self.id));
+            self.split_editor = Some(second);
+        }
+        context.memory_mut(|memory| memory.request_focus(active_id));
+    }
+}
+
 fn ruler(ui: &mut Ui, size: f32, gutter: f32) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 12.0), Sense::hover());
     let painter = ui.painter();
@@ -713,6 +1202,10 @@ fn completion_range(text: &str, caret: usize) -> Range<usize> {
         .last()
         .map_or(at, |(index, _)| index);
     start..at
+}
+
+fn stream_selection(text: &str, selection: &Range<usize>) -> Range<usize> {
+    script::char_to_byte(text, selection.start)..script::char_to_byte(text, selection.end)
 }
 
 fn toggle_bookmark(bookmarks: &mut Vec<usize>, line: usize) {
@@ -766,4 +1259,49 @@ fn format_sql(text: &str) -> String {
     }
     output.push_str(&text[offset..]);
     output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_keeps_distinct_cursors_and_one_worksheet_undo_history() {
+        let context = Context::default();
+        let mut document = super::super::Document {
+            id: 1,
+            editor: Editor::default(),
+            split_editor: None,
+            sheet: crate::workspace::Worksheet::new("select 1;".into()),
+            results: super::super::Results::default(),
+        };
+        let first = document.editor.widget_id(document.id);
+        let start = CCursorRange::one(CCursor::new(0));
+        let mut state = egui::TextEdit::load_state(&context, first).unwrap_or_default();
+        state.cursor.set_char_range(Some(start));
+        state.store(&context, first);
+
+        document.toggle_split(&context);
+        let second = document
+            .split_editor
+            .as_ref()
+            .expect("split pane")
+            .widget_id(document.id);
+        assert_ne!(first, second);
+
+        let end = CCursorRange::one(CCursor::new(7));
+        let mut second_state = egui::TextEdit::load_state(&context, second).expect("split state");
+        second_state.cursor.set_char_range(Some(end));
+        let mut undo = second_state.undoer();
+        undo.add_undo(&(end, "select 1;".into()));
+        second_state.set_undoer(undo);
+        second_state.store(&context, second);
+
+        let first_state = egui::TextEdit::load_state(&context, first).expect("first pane state");
+        assert_eq!(first_state.cursor.char_range(), Some(start));
+        assert!(first_state.undoer().has_undo(&(start, "select 2;".into())));
+        document.toggle_split(&context);
+        assert!(document.split_editor.is_none());
+        assert_eq!(document.editor.widget_id(document.id), first);
+    }
 }

@@ -22,18 +22,17 @@ fn invoke(worker: &Worker, task: Task) -> Result<Vec<Event>, Box<dyn Error>> {
 }
 
 fn run(worker: &Worker, sql: &str, rows: usize) -> Result<Vec<Event>, Box<dyn Error>> {
-    let operation = sql.split_whitespace().take(2).collect::<Vec<_>>().join(" ");
-    invoke(
-        worker,
-        Task::Run {
-            source: sql.into(),
-            start_line: 1,
-            rows,
-            statistics: false,
-            halt_on_error: true,
-        },
-    )
-    .map_err(|error| format!("{operation}: {error}").into())
+    invoke(worker, worksheet(sql, 1, rows))
+}
+
+fn worksheet(text: &str, start_line: usize, rows: usize) -> Task {
+    Task::Run {
+        source: text.into(),
+        start_line,
+        rows,
+        statistics: false,
+        halt_on_error: true,
+    }
 }
 
 fn grid(events: &[Event]) -> Result<&Grid, Box<dyn Error>> {
@@ -54,6 +53,72 @@ fn status(events: &[Event]) -> Result<&SessionInfo, Box<dyn Error>> {
             _ => None,
         })
         .ok_or_else(|| "No session status was emitted".into())
+}
+
+#[test]
+fn substitution_resumes_same_script_and_cancellation_releases_the_worker()
+-> Result<(), Box<dyn Error>> {
+    let worker = Worker::start(|| {})?;
+    let state = invoke(&worker, Task::SetSubstitution(true))?;
+    assert!(status(&state)?.substitution);
+    assert!(!worker.provide_substitution(String::new()));
+
+    let source = "PROMPT &value / &value\nPROMPT &&alias.. &alias\nPROMPT Stop at &next\nPROMPT must not run";
+    assert!(worker.submit(worksheet(source, 20, 5), 2));
+    let mut answers = ["first", "", "remembered"].into_iter();
+    let mut requested = Vec::new();
+    let mut output = Vec::new();
+    let mut cancelled = false;
+    loop {
+        let (id, event) = worker.events.recv_timeout(Duration::from_secs(5))?;
+        assert_eq!(id, 2);
+        match event {
+            Event::Substitution { variable, line } => {
+                requested.push((variable, line));
+                assert!(!worker.submit(Task::Disconnect, 3));
+                if let Some(value) = answers.next() {
+                    assert!(worker.provide_substitution(value.into()));
+                } else {
+                    worker.cancel();
+                }
+            }
+            Event::Output(text) => output.push(text),
+            Event::Error { line, message } => {
+                assert_eq!(line, Some(22));
+                cancelled = message.contains("Cancellation requested");
+            }
+            Event::Finished => break,
+            _ => {}
+        }
+    }
+
+    assert_eq!(
+        requested,
+        [
+            ("VALUE".into(), 20),
+            ("VALUE".into(), 20),
+            ("ALIAS".into(), 21),
+            ("NEXT".into(), 22)
+        ]
+    );
+    assert_eq!(output, ["first / ", "remembered. remembered"]);
+    assert!(cancelled);
+    let next = run(&worker, "PROMPT &alias", 5)?;
+    assert!(
+        next.iter()
+            .any(|event| matches!(event, Event::Output(text) if text == "remembered"))
+    );
+    let next = run(
+        &worker,
+        "SET DEFINE OFF\nDEFINE alias = changed\nPROMPT &alias",
+        5,
+    )?;
+    assert!(!status(&next)?.substitution);
+    assert!(
+        next.iter()
+            .any(|event| matches!(event, Event::Output(text) if text == "&alias"))
+    );
+    Ok(())
 }
 
 #[test]
@@ -120,6 +185,28 @@ fn worksheet_session() -> Result<(), Box<dyn Error>> {
             .any(|event| matches!(event, Event::Output(text) if text.contains("worksheet output")))
     );
     assert!(output.iter().any(|event| matches!(event, Event::Bindings(binds) if binds.iter().any(|(name, value)| name == "VALUE" && value.text.as_deref() == Some("42")))));
+    let output = run(
+        &worker,
+        "DECLARE payload VARCHAR2(32767);\n\
+         BEGIN\n\
+         FOR n IN 1..257 LOOP DBMS_OUTPUT.PUT_LINE('line-' || n); END LOOP;\n\
+         FOR n IN 1..10 LOOP payload := payload || RPAD('x', 2000, 'x'); END LOOP;\n\
+         DBMS_OUTPUT.PUT_LINE(payload);\n\
+         END;\n/",
+        5,
+    )?;
+    assert!(
+        output
+            .iter()
+            .any(|event| matches!(event, Event::Output(text)
+        if text.lines().any(|line| line == "line-257")))
+    );
+    assert!(
+        output
+            .iter()
+            .any(|event| matches!(event, Event::Output(text)
+        if text.lines().any(|line| line.len() == 20_000 && line.bytes().all(|byte| byte == b'x'))))
+    );
     invoke(&worker, Task::DbmsOutput(false))?;
 
     let lob = run(
@@ -143,7 +230,14 @@ fn worksheet_session() -> Result<(), Box<dyn Error>> {
         5,
     )?;
     assert!(status(&write)?.pending_transaction);
-    invoke(&worker, Task::Transaction(Transaction::Rollback))?;
+    let alter_session = run(
+        &worker,
+        "ALTER SESSION SET CURRENT_SCHEMA = SQLTOOLS_TEST;",
+        5,
+    )?;
+    assert!(status(&alter_session)?.pending_transaction);
+    let rollback = run(&worker, "ROLLBACK /* keep the session */ WORK;", 5)?;
+    assert!(!status(&rollback)?.pending_transaction);
     let result = run(&worker, &format!("SELECT COUNT(*) FROM {name};"), 5)?;
     assert_eq!(grid(&result)?.rows[0][0].text(), "0");
 
@@ -169,11 +263,32 @@ fn worksheet_session() -> Result<(), Box<dyn Error>> {
         ddl.iter()
             .any(|event| matches!(event, Event::Ddl { text, .. } if text.contains(&name)))
     );
-    let plan = invoke(&worker, Task::Explain(format!("SELECT ID FROM {name}")))?;
+    let plan = invoke(&worker, Task::Explain(format!("SELECT LABEL FROM {name}")))?;
     assert!(
         plan.iter()
             .any(|event| matches!(event, Event::Plan(plan) if !plan.rows.is_empty()))
     );
+    let (nodes, truncated) = plan
+        .iter()
+        .find_map(|event| match event {
+            Event::PlanTree { nodes, truncated } => Some((nodes, truncated)),
+            _ => None,
+        })
+        .ok_or("Explain plan tree was absent")?;
+    assert!(!truncated);
+    assert!(
+        nodes
+            .iter()
+            .any(|node| node.parent_id.is_none() && node.operation == "SELECT STATEMENT")
+    );
+    assert!(nodes.iter().any(|node| {
+        node.object_name.as_deref() == Some(name.as_str())
+            && node.parent_id.is_some_and(|parent| {
+                nodes
+                    .iter()
+                    .any(|candidate| candidate.id == parent && candidate.id < node.id)
+            })
+    }));
     let transformation = invoke(&worker, Task::TransformTable(object))?;
     assert!(
         transformation
@@ -183,6 +298,7 @@ fn worksheet_session() -> Result<(), Box<dyn Error>> {
         && text.contains(&name)))
     );
 
+    invoke(&worker, Task::Transaction(Transaction::Rollback))?;
     run(&worker, &format!("DROP TABLE {name} PURGE;"), 5)?;
     Ok(())
 }

@@ -7,11 +7,11 @@ use std::{
 use eframe::egui::{self, Context, ViewportCommand};
 use rfd::FileDialog;
 
-use crate::workspace::{self, Worksheet, Workspace};
+use crate::workspace::{self, OpenWorkspace, Worksheet, Workspace};
 
 use super::{App, Confirm};
 
-const WORKSPACE_SUFFIX: &str = "sqltools-workspace";
+const WORKSPACE_SUFFIX: &str = "oe-workspace";
 
 fn sql_dialog() -> FileDialog {
     FileDialog::new()
@@ -23,7 +23,9 @@ fn sql_dialog() -> FileDialog {
 }
 
 fn workspace_dialog() -> FileDialog {
-    FileDialog::new().add_filter("SQLTools workspace", &[WORKSPACE_SUFFIX])
+    FileDialog::new()
+        .add_filter("SQLTools workspace", &[WORKSPACE_SUFFIX])
+        .add_filter("SQLTools Rust workspace", &["sqltools-workspace"])
 }
 
 fn remember(paths: &mut Vec<PathBuf>, path: PathBuf) {
@@ -43,10 +45,7 @@ impl App {
 
     pub(super) fn open_file(&mut self, path: PathBuf, line: Option<usize>) {
         if crate::legacy::workspace_extension(&path) {
-            match Workspace::load(&path) {
-                Ok(workspace) => self.append_snapshot(workspace),
-                Err(error) => self.notice(format!("Could not open workspace: {error}")),
-            }
+            self.request_workspace(path);
             return;
         }
         let path = path.canonicalize().unwrap_or(path);
@@ -92,6 +91,7 @@ impl App {
         } else {
             return false;
         };
+        let path = path.canonicalize().unwrap_or(path);
         if self
             .documents
             .iter()
@@ -101,7 +101,12 @@ impl App {
             self.notice("That path is open in a different worksheet.");
             return false;
         }
-        match self.documents[index].sheet.save(path.clone()) {
+        let written = if choose {
+            self.documents[index].sheet.save_as(path.clone())
+        } else {
+            self.documents[index].sheet.save(path.clone())
+        };
+        match written {
             Ok(()) => {
                 remember(&mut self.preferences.recent, path);
                 self.persist_preferences();
@@ -206,6 +211,7 @@ impl App {
                 .map(|doc| {
                     let mut sheet = doc.sheet.clone();
                     sheet.caret_line = Some(doc.editor.line_column.0);
+                    sheet.caret_column = Some(doc.editor.line_column.1);
                     sheet
                 })
                 .collect(),
@@ -224,7 +230,7 @@ impl App {
     }
 
     pub(super) fn clear_workspace(&mut self) {
-        self.workspace_path = None;
+        self.workspace_file = None;
         self.restore(Workspace::new(0, Vec::new()));
     }
 
@@ -241,13 +247,31 @@ impl App {
     }
 
     pub(super) fn open_workspace(&mut self, path: PathBuf) {
+        if crate::legacy::snapshot_extension(&path) {
+            match Workspace::load(&path) {
+                Ok(workspace) => self.append_snapshot(workspace),
+                Err(error) => self.notice(format!("Could not open snapshot: {error}")),
+            }
+            return;
+        }
+        let path = path.canonicalize().unwrap_or(path);
+        if !path.is_file() {
+            self.notice("The workspace file is missing.");
+            return;
+        }
+        let file = match self.open_workspace_lock(&path) {
+            Ok(file) => file,
+            Err(error) => {
+                self.notice(format!("Could not open workspace: {error}"));
+                return;
+            }
+        };
         match Workspace::load(&path) {
             Ok(workspace) => {
                 self.restore(workspace);
-                self.workspace_path = path
-                    .extension()
-                    .is_some_and(|extension| extension == WORKSPACE_SUFFIX)
-                    .then_some(path.clone());
+                if let Some(file) = file {
+                    self.workspace_file = Some(file);
+                }
                 remember(&mut self.preferences.recent_workspaces, path);
                 self.persist_preferences();
                 self.notice("Workspace opened.");
@@ -256,17 +280,41 @@ impl App {
         }
     }
 
+    pub(super) fn request_workspace(&mut self, path: PathBuf) {
+        if !crate::legacy::snapshot_extension(&path)
+            && self
+                .documents
+                .iter()
+                .any(|document| document.sheet.modified)
+        {
+            self.pending_workspace = Some(path);
+            self.confirm = Some(Confirm::OpenWorkspaceFile);
+        } else {
+            self.open_workspace(path);
+        }
+    }
+
     pub(super) fn save_workspace(&mut self, choose: bool) {
-        let path = match (&self.workspace_path, choose) {
-            (Some(path), false) => Some(path.clone()),
+        let path = match (&self.workspace_file, choose) {
+            (Some(file), false) => Some(file.path().to_owned()),
             _ => workspace_dialog()
                 .set_file_name(format!("Workspace.{WORKSPACE_SUFFIX}"))
                 .save_file(),
         };
         if let Some(path) = path {
+            let path = path.canonicalize().unwrap_or(path);
+            let file = match self.open_workspace_lock(&path) {
+                Ok(file) => file,
+                Err(error) => {
+                    self.notice(format!("Could not save workspace: {error}"));
+                    return;
+                }
+            };
             match self.snapshot().save(&path) {
                 Ok(()) => {
-                    self.workspace_path = Some(path.clone());
+                    if let Some(file) = file {
+                        self.workspace_file = Some(file);
+                    }
                     remember(&mut self.preferences.recent_workspaces, path);
                     self.persist_preferences();
                     self.notice("Workspace saved.");
@@ -276,13 +324,28 @@ impl App {
         }
     }
 
+    fn open_workspace_lock(&self, path: &Path) -> std::io::Result<Option<OpenWorkspace>> {
+        if self
+            .workspace_file
+            .as_ref()
+            .is_some_and(|file| file.path() == path)
+        {
+            Ok(None)
+        } else {
+            OpenWorkspace::open(path.to_owned()).map(Some)
+        }
+    }
+
     pub(super) fn quick_save(&mut self) {
         let Some(path) = &self.storage else {
             self.notice("Application settings folder is unavailable.");
             return;
         };
-        let result = fs::create_dir_all(path)
-            .and_then(|()| self.snapshot().save(&path.join("snapshot.json")));
+        let directory = path.join("snapshots");
+        let timestamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S-%3f");
+        let name = format!("QS_{timestamp}_{}.oe-snapshot", std::process::id());
+        let result = fs::create_dir_all(&directory)
+            .and_then(|()| self.snapshot().save(&directory.join(name)));
         match result {
             Ok(()) => self.notice("Snapshot saved."),
             Err(error) => self.notice(format!("Could not save snapshot: {error}")),
@@ -294,7 +357,18 @@ impl App {
             self.notice("Application settings folder is unavailable.");
             return;
         };
-        match Workspace::load(&path.join("snapshot.json")) {
+        let directory = path.join("snapshots");
+        let Some(snapshot) = FileDialog::new()
+            .set_directory(if directory.is_dir() { &directory } else { path })
+            .add_filter(
+                "SQLTools snapshots",
+                &["oe-snapshot", "oe-workspace", "sqltools-workspace", "json"],
+            )
+            .pick_file()
+        else {
+            return;
+        };
+        match Workspace::load(&snapshot) {
             Ok(workspace) => self.append_snapshot(workspace),
             Err(error) => self.notice(format!("Could not open snapshot: {error}")),
         }
@@ -342,6 +416,10 @@ impl App {
     }
 
     fn append_snapshot(&mut self, workspace: Workspace) {
+        let first = self.documents.len();
+        let active = workspace
+            .active
+            .min(workspace.worksheets.len().saturating_sub(1));
         for mut sheet in workspace.worksheets {
             if self
                 .documents
@@ -349,9 +427,13 @@ impl App {
                 .any(|doc| doc.sheet.path.is_some() && doc.sheet.path == sheet.path)
             {
                 sheet.path = None;
+                sheet.disk_version = None;
                 sheet.modified = !sheet.text.is_empty();
             }
             self.add_document(sheet, None);
+        }
+        if first < self.documents.len() {
+            self.active = first + active;
         }
         self.notice("Snapshot opened in new worksheets.");
     }
@@ -382,16 +464,26 @@ impl App {
             return;
         }
         self.persist_preferences();
-        if self.preferences.settings.autosave
-            && let Some(storage) = &self.storage
-        {
-            let result = fs::create_dir_all(storage)
-                .and_then(|()| self.snapshot().save(&storage.join("autosave.json")));
-            if let Err(error) = result {
+        if self.preferences.settings.autosave {
+            if self.recovery_file.is_none() {
+                self.acquire_recovery_file();
+            }
+            if let Some(file) = &self.recovery_file
+                && let Err(error) = self.snapshot().save(file.path())
+            {
                 self.notice(format!("Autosave failed: {error}"));
                 return;
             }
         }
         self.dirty_snapshot = false;
+    }
+
+    pub(super) fn acquire_recovery_file(&mut self) {
+        if let Some(storage) = &self.storage {
+            match workspace::open_recovery(storage) {
+                Ok(file) => self.recovery_file = Some(file),
+                Err(error) => self.notice(format!("Could not open a recovery file: {error}")),
+            }
+        }
     }
 }

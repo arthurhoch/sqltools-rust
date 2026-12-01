@@ -1,6 +1,7 @@
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, VecDeque},
-    sync::atomic::AtomicBool,
+    sync::{OnceLock, atomic::AtomicBool},
     time::{Duration, Instant},
 };
 
@@ -12,21 +13,24 @@ use zeroize::Zeroizing;
 use crate::script::{self, Command, TokenKind};
 
 use super::{
-    Bind, BindType, Cell, Credentials, Error, Event, Profile, Result, Role, SessionInfo, Target,
-    Task, Transaction, check_cancel,
+    Bind, BindType, Cell, Credentials, Error, Event, PlanNode, Profile, Result, Role, SessionInfo,
+    Target, Task, Transaction, check_cancel,
     grid::{Fetch, decode},
     objects,
 };
 
 const CURSORS: usize = 8;
 const SESSION_TIMEOUT: u64 = 30;
+const OUTPUT_BATCH: usize = 16;
+const OUTPUT_EVENT_BYTES: usize = 256 * 1024;
+const PLAN_NODES: u32 = 4_096;
 
 #[derive(Default)]
 pub(super) struct Session {
     connection: Option<Connection>,
     info: SessionInfo,
     defines: BTreeMap<String, String>,
-    substitute: bool,
+    substitution: Option<bool>,
     binds: BTreeMap<String, Bind>,
     cursors: VecDeque<Fetch>,
     cursor_id: u64,
@@ -37,6 +41,7 @@ impl Session {
     pub(super) fn info(&self) -> SessionInfo {
         let mut info = self.info.clone();
         info.cursors = self.cursors.iter().map(Fetch::id).collect();
+        info.substitution = self.substitution.unwrap_or_default();
         info
     }
 
@@ -48,8 +53,14 @@ impl Session {
         self.connection.as_ref().ok_or(Error::Offline)
     }
 
-    pub(super) fn run(&mut self, task: Task, cancel: &AtomicBool, emit: &impl Fn(Event)) {
-        if let Err(error) = self.dispatch(task, cancel, emit) {
+    pub(super) fn run(
+        &mut self,
+        task: Task,
+        cancel: &AtomicBool,
+        emit: &impl Fn(Event),
+        ask: &impl Fn(&str, usize) -> Result<String>,
+    ) {
+        if let Err(error) = self.dispatch(task, cancel, emit, ask) {
             self.report(error, None, emit);
         }
     }
@@ -64,7 +75,13 @@ impl Session {
         });
     }
 
-    fn dispatch(&mut self, task: Task, cancel: &AtomicBool, emit: &impl Fn(Event)) -> Result<()> {
+    fn dispatch(
+        &mut self,
+        task: Task,
+        cancel: &AtomicBool,
+        emit: &impl Fn(Event),
+        ask: &impl Fn(&str, usize) -> Result<String>,
+    ) -> Result<()> {
         check_cancel(cancel)?;
         match task {
             Task::Connect {
@@ -115,6 +132,7 @@ impl Session {
                 self.info.read_only = read_only;
             }
             Task::DbmsOutput(enabled) => self.set_dbms_output(enabled)?,
+            Task::SetSubstitution(enabled) => self.substitution = Some(enabled),
             Task::Run {
                 source,
                 rows,
@@ -132,6 +150,7 @@ impl Session {
                     },
                     cancel,
                     emit,
+                    ask,
                 );
             }
             Task::Fetch { cursor, rows } => {
@@ -152,10 +171,7 @@ impl Session {
                 }
                 emit(Event::Grid(grid));
             }
-            Task::Explain(sql) => {
-                let plan = self.explain(&sql, cancel)?;
-                emit(Event::Plan(plan));
-            }
+            Task::Explain(sql) => self.explain(&sql, cancel, emit)?,
             Task::Objects {
                 schema,
                 filter,
@@ -318,37 +334,48 @@ impl Session {
         Ok(())
     }
 
-    fn run_script(&mut self, run: ScriptRun<'_>, cancel: &AtomicBool, emit: &impl Fn(Event)) {
-        let ScriptRun {
-            source,
-            rows,
-            start_line,
-            statistics,
-            halt_on_error,
-        } = run;
-        let statements = script::split(source);
-        if statements.is_empty() {
+    fn run_script(
+        &mut self,
+        run: ScriptRun<'_>,
+        cancel: &AtomicBool,
+        emit: &impl Fn(Event),
+        ask: &impl Fn(&str, usize) -> Result<String>,
+    ) {
+        let mut statements = script::statements(run.source).peekable();
+        if statements.peek().is_none() {
             emit(Event::Output("No statement to execute.".into()));
             return;
         }
-        let before = if statistics {
+        let before = if run.statistics {
             self.connection().and_then(session_stats).ok()
         } else {
             None
         };
         for statement in statements {
-            let line = start_line + statement.line - 1;
-            let result = check_cancel(cancel)
-                .and_then(|()| self.run_statement(source, &statement, rows, cancel, emit));
+            let line = run.start_line + statement.line - 1;
+            let result = check_cancel(cancel).and_then(|()| {
+                let source = statement.text(run.source);
+                let expanded = if self.substitution.unwrap_or_default()
+                    && !matches!(statement.command, Command::Remark | Command::Set)
+                {
+                    script::substitute(source, &mut self.defines, |name, relative| {
+                        ask(name, line + relative)
+                    })?
+                } else {
+                    Cow::Borrowed(source)
+                };
+                check_cancel(cancel)?;
+                self.run_statement(statement.command, &expanded, source, run.rows, cancel, emit)
+            });
             if let Err(error) = result {
                 let recoverable = matches!(error, Error::Database { .. } | Error::Input(_));
                 self.report(error, Some(line), emit);
-                if halt_on_error || !recoverable {
+                if run.halt_on_error || !recoverable {
                     break;
                 }
             }
         }
-        if statistics
+        if run.statistics
             && !cancel.load(std::sync::atomic::Ordering::Relaxed)
             && let Ok(connection) = self.connection()
         {
@@ -396,21 +423,20 @@ impl Session {
 
     fn run_statement(
         &mut self,
+        command: Command,
+        sql: &str,
         source: &str,
-        statement: &script::Statement,
         rows: usize,
         cancel: &AtomicBool,
         emit: &impl Fn(Event),
     ) -> Result<()> {
-        let arguments = statement.arguments(source);
-        match statement.command {
-            Command::Sql => self.execute(statement.text(source), rows, cancel, emit),
-            Command::Execute => self.execute(
-                &format!("BEGIN {}; END;", arguments.trim_end_matches(';')),
-                rows,
-                cancel,
-                emit,
-            ),
+        let arguments = script::arguments(sql);
+        match command {
+            Command::Sql => self.execute(sql, source, rows, cancel, emit),
+            Command::Execute => {
+                let block = procedure_block(arguments)?;
+                self.execute(&block, source, rows, cancel, emit)
+            }
             Command::Remark => Ok(()),
             Command::Prompt => {
                 emit(Event::Output(arguments.into()));
@@ -418,11 +444,9 @@ impl Session {
             }
             Command::Define => {
                 if let Some((name, value)) = arguments.split_once('=') {
-                    self.defines.insert(
-                        script::bind_name(name.trim()),
-                        value.trim().trim_matches('"').into(),
-                    );
-                    self.substitute = true;
+                    self.defines
+                        .insert(script::bind_name(name.trim()), define_value(value.trim()));
+                    self.substitution.get_or_insert(true);
                 } else {
                     for (name, value) in &self.defines {
                         if arguments.is_empty() || name.eq_ignore_ascii_case(arguments) {
@@ -510,8 +534,8 @@ impl Session {
                     .collect::<Vec<_>>()
                     .as_slice()
                 {
-                    ["DEFINE", "ON"] => self.substitute = true,
-                    ["DEFINE", "OFF"] => self.substitute = false,
+                    ["DEFINE", "ON"] => self.substitution = Some(true),
+                    ["DEFINE", "OFF"] => self.substitution = Some(false),
                     ["SERVEROUTPUT", "ON", ..] => self.set_dbms_output(true)?,
                     ["SERVEROUTPUT", "OFF"] => self.set_dbms_output(false)?,
                     _ => return Err(Error::Input("SET supports DEFINE and SERVEROUTPUT.".into())),
@@ -530,40 +554,58 @@ impl Session {
 
     fn execute(
         &mut self,
+        sql: &str,
         source: &str,
         rows: usize,
         cancel: &AtomicBool,
         emit: &impl Fn(Event),
     ) -> Result<()> {
-        let sql = if self.substitute {
-            script::substitute(source, &self.defines).map_err(Error::Input)?
-        } else {
-            source.to_owned()
-        };
-        let command = sql
-            .split_whitespace()
-            .next()
-            .unwrap_or_default()
-            .trim_end_matches(';')
-            .to_ascii_uppercase();
-        if sql.trim().eq_ignore_ascii_case("COMMIT")
-            || sql.trim().eq_ignore_ascii_case("COMMIT WORK")
-        {
-            return self.transaction(Transaction::Commit, emit);
+        let mut words = script::significant_tokens(sql);
+        let command = words.next().unwrap_or_default();
+        let argument = words.next().unwrap_or_default();
+        let mut rest = words.peekable();
+        let commit = command.eq_ignore_ascii_case("COMMIT");
+        let rollback = command.eq_ignore_ascii_case("ROLLBACK");
+        let bare_transaction =
+            argument.is_empty() || argument.eq_ignore_ascii_case("WORK") && rest.peek().is_none();
+        if bare_transaction && (commit || rollback) {
+            let action = if commit {
+                Transaction::Commit
+            } else {
+                Transaction::Rollback
+            };
+            return self.transaction(action, emit);
         }
-        if sql.trim().eq_ignore_ascii_case("ROLLBACK")
-            || sql.trim().eq_ignore_ascii_case("ROLLBACK WORK")
+        if self.info.read_only
+            && !command.eq_ignore_ascii_case("SELECT")
+            && !command.eq_ignore_ascii_case("WITH")
         {
-            return self.transaction(Transaction::Rollback, emit);
-        }
-        if self.info.read_only && !matches!(command.as_str(), "SELECT" | "WITH") {
             return Err(Error::Input("This session is in read-only mode.".into()));
         }
+        let rollback_to = rollback
+            && (argument.eq_ignore_ascii_case("TO")
+                || argument.eq_ignore_ascii_case("WORK")
+                    && rest
+                        .next()
+                        .is_some_and(|word| word.eq_ignore_ascii_case("TO")));
+        let transaction_end = commit || rollback && !rollback_to;
+        let alter_session =
+            command.eq_ignore_ascii_case("ALTER") && argument.eq_ignore_ascii_case("SESSION");
+        let session_control = alter_session
+            || command.eq_ignore_ascii_case("ALTER") && argument.eq_ignore_ascii_case("SYSTEM")
+            || command.eq_ignore_ascii_case("SET") && argument.eq_ignore_ascii_case("ROLE");
+        let schema_change = alter_session
+            && rest
+                .next()
+                .is_some_and(|word| word.eq_ignore_ascii_case("SET"))
+            && rest
+                .next()
+                .is_some_and(|word| word.eq_ignore_ascii_case("CURRENT_SCHEMA"));
 
         let started = Instant::now();
         let mut statement = self
             .connection()?
-            .statement(&sql)?
+            .statement(sql)?
             .fetch_array_size(rows.clamp(1, 64) as u32)
             .prefetch_rows(1)
             .fetch_lobs()
@@ -579,8 +621,14 @@ impl Session {
             self.deliver_cursor("Query".into(), cursor, rows, cancel, emit)?
         } else {
             // An interrupted DML/PLSQL call may still have changed the open transaction.
-            self.info.pending_transaction = true;
+            if !session_control && !transaction_end && !rollback_to {
+                self.info.pending_transaction = true;
+            }
             let mut result = statement.execute_named(&refs)?;
+            if transaction_end || statement.is_ddl() && !session_control {
+                self.info.pending_transaction = false;
+                self.cursors.clear();
+            }
             let mut output = result.out_bind_data();
             let mut result_cursors = Vec::new();
             for index in 0..output.columns().len() {
@@ -608,10 +656,7 @@ impl Session {
             for (name, cursor) in result_cursors {
                 self.deliver_cursor(name, cursor, rows, cancel, emit)?;
             }
-            if statement.is_ddl() {
-                self.info.pending_transaction = false;
-            }
-            if command == "ALTER" && sql.to_ascii_uppercase().contains("CURRENT_SCHEMA") {
+            if schema_change {
                 self.info.schema = self
                     .connection()?
                     .query_row(
@@ -628,8 +673,8 @@ impl Session {
         };
         let summary = format!("{summary} in {:.2}s", started.elapsed().as_secs_f64());
         emit(Event::Output(summary.clone()));
-        if !script::tokens(source).any(|token| {
-            token.kind == TokenKind::Word && source[token.bytes].eq_ignore_ascii_case("IDENTIFIED")
+        if !script::tokens(sql).any(|token| {
+            token.kind == TokenKind::Word && sql[token.bytes].eq_ignore_ascii_case("IDENTIFIED")
         }) {
             emit(Event::History {
                 sql: source.into(),
@@ -674,33 +719,41 @@ impl Session {
 
     fn read_dbms_output(&self, cancel: &AtomicBool, emit: &impl Fn(Event)) -> Result<()> {
         let connection = self.connection()?;
+        let (sql, buffer) = dbms_output_batch();
+        let mut binds: [&dyn ToDbValue; OUTPUT_BATCH + 1] = [buffer; OUTPUT_BATCH + 1];
+        binds[0] = &oracledb::DB_TYPE_NUMBER;
         let mut lines = String::new();
-        for _ in 0..200 {
-            check_cancel(cancel)?;
-            let mut result = connection.execute(
-                "BEGIN DBMS_OUTPUT.GET_LINE(:1, :2); END;",
-                &[&oracledb::DB_TYPE_VARCHAR, &oracledb::DB_TYPE_NUMBER],
-            )?;
-            let values = result.out_bind_data();
-            if values.get::<i32>(1)? != 0 {
-                break;
+        let result = (|| {
+            loop {
+                check_cancel(cancel)?;
+                let mut execution = connection.execute(sql, &binds)?;
+                let values = execution.out_bind_data();
+                let count = values.get::<u32>(0)? as usize;
+                if count > OUTPUT_BATCH {
+                    return Err(Error::Driver(
+                        "Oracle returned an invalid DBMS_OUTPUT line count.",
+                    ));
+                }
+                for index in 1..=count {
+                    let line = values.get::<Option<String>>(index)?.unwrap_or_default();
+                    if lines.len() + line.len() + 1 > OUTPUT_EVENT_BYTES {
+                        emit(Event::Output(std::mem::take(&mut lines)));
+                    }
+                    lines.push_str(&line);
+                    lines.push('\n');
+                }
+                if count < OUTPUT_BATCH {
+                    return Ok(());
+                }
             }
-            if let Some(line) = values.get::<Option<String>>(0)? {
-                lines.push_str(&line);
-            }
-            lines.push('\n');
-            if lines.len() > 256 * 1024 {
-                lines.push_str("DBMS_OUTPUT page limit reached.");
-                break;
-            }
-        }
+        })();
         if !lines.is_empty() {
             emit(Event::Output(lines));
         }
-        Ok(())
+        result
     }
 
-    fn explain(&self, sql: &str, cancel: &AtomicBool) -> Result<super::Grid> {
+    fn explain(&self, sql: &str, cancel: &AtomicBool, emit: &impl Fn(Event)) -> Result<()> {
         let connection = self.connection()?;
         let id = uuid::Uuid::new_v4().simple().to_string();
         let id = &id[..30];
@@ -713,18 +766,26 @@ impl Session {
             .map(|(name, value)| (name.as_str(), &**value))
             .collect();
         statement.execute_named(&refs)?;
-        let result = objects::query_grid(
-            connection,
-            "Explain Plan",
-            "SELECT plan_table_output FROM TABLE(SYS.DBMS_XPLAN.DISPLAY('SYS.PLAN_TABLE$', :1, 'TYPICAL'))",
-            &[&id],
-            cancel,
-        );
-        connection.execute(
+        let result = (|| -> Result<()> {
+            let text = objects::query_grid(
+                connection,
+                "Explain Plan",
+                "SELECT plan_table_output FROM TABLE(SYS.DBMS_XPLAN.DISPLAY('SYS.PLAN_TABLE$', :1, 'TYPICAL'))",
+                &[&id],
+                cancel,
+            )?;
+            emit(Event::Plan(text));
+            let (nodes, truncated) = read_plan_tree(connection, id, cancel)?;
+            emit(Event::PlanTree { nodes, truncated });
+            Ok(())
+        })();
+        let cleanup = connection.execute(
             "DELETE FROM SYS.PLAN_TABLE$ WHERE statement_id = :1",
             &[&id],
-        )?;
-        result
+        );
+        result?;
+        cleanup?;
+        Ok(())
     }
 
     fn extract_ddl(
@@ -776,12 +837,113 @@ impl Session {
     }
 }
 
+fn read_plan_tree(
+    connection: &Connection,
+    id: &str,
+    cancel: &AtomicBool,
+) -> Result<(Vec<PlanNode>, bool)> {
+    check_cancel(cancel)?;
+    let limit = PLAN_NODES + 1;
+    let rows = connection
+        .statement(
+            "SELECT * FROM (
+               SELECT id, parent_id, CASE WHEN parent_id IS NOT NULL THEN position END,
+                      operation, options, object_owner, object_name, object_type,
+                      TO_CHAR(cost), TO_CHAR(cardinality), TO_CHAR(bytes),
+                      TO_CHAR(cpu_cost), TO_CHAR(io_cost), TO_CHAR(temp_space),
+                      access_predicates, filter_predicates
+               FROM SYS.PLAN_TABLE$ WHERE statement_id = :1 ORDER BY id
+             ) WHERE ROWNUM <= :2",
+        )?
+        .fetch_array_size(32)
+        .build()?
+        .query(&[&id, &limit])?;
+    let mut nodes = Vec::new();
+    for row in rows {
+        check_cancel(cancel)?;
+        let row = row?;
+        if nodes.len() == PLAN_NODES as usize {
+            return Ok((nodes, true));
+        }
+        nodes.push(PlanNode {
+            id: row.get(0)?,
+            parent_id: row.get(1)?,
+            position: row.get(2)?,
+            operation: row.get(3)?,
+            options: row.get(4)?,
+            object_owner: row.get(5)?,
+            object_name: row.get(6)?,
+            object_type: row.get(7)?,
+            cost: row.get(8)?,
+            cardinality: row.get(9)?,
+            bytes: row.get(10)?,
+            cpu_cost: row.get(11)?,
+            io_cost: row.get(12)?,
+            temp_space: row.get(13)?,
+            access_predicates: row.get(14)?,
+            filter_predicates: row.get(15)?,
+        });
+    }
+    Ok((nodes, false))
+}
+
 struct ScriptRun<'a> {
     source: &'a str,
     rows: usize,
     start_line: usize,
     statistics: bool,
     halt_on_error: bool,
+}
+
+fn define_value(value: &str) -> String {
+    let quoted = |quote| {
+        value
+            .strip_prefix(quote)
+            .and_then(|text| text.strip_suffix(quote))
+    };
+    if let Some(inner) = quoted('"') {
+        inner.replace("\"\"", "\"")
+    } else if let Some(inner) = quoted('\'') {
+        inner.replace("''", "'")
+    } else {
+        value.into()
+    }
+}
+
+fn procedure_block(arguments: &str) -> Result<String> {
+    let last = script::tokens(arguments)
+        .filter(|token| !matches!(token.kind, TokenKind::Whitespace | TokenKind::Comment))
+        .last()
+        .ok_or_else(|| Error::Input("EXECUTE requires a PL/SQL statement.".into()))?;
+    let terminator = if &arguments[last.bytes.clone()] == ";" {
+        ""
+    } else {
+        ";"
+    };
+    Ok(format!(
+        "BEGIN {}{terminator}\nEND;",
+        &arguments[..last.bytes.end]
+    ))
+}
+
+fn dbms_output_batch() -> &'static (String, String) {
+    static BATCH: OnceLock<(String, String)> = OnceLock::new();
+    BATCH.get_or_init(|| {
+        let mut sql = format!(
+            "DECLARE lines DBMS_OUTPUT.CHARARR; amount INTEGER := {OUTPUT_BATCH};\n\
+            BEGIN DBMS_OUTPUT.GET_LINES(lines, amount); :1 := amount;\n"
+        );
+        for index in 1..=OUTPUT_BATCH {
+            sql.push_str(&format!(
+                ":{} := CASE WHEN amount >= {index} THEN lines({index}) END;\n",
+                index + 1
+            ));
+        }
+        sql.push_str("END;");
+        // The driver infers the VARCHAR2 bind capacity from the initial string.
+        // Subsequent cached executions already know these are OUT binds.
+        (sql, " ".repeat(32767))
+    })
 }
 
 fn endpoint(profile: &Profile, timeout: Duration) -> Result<String> {

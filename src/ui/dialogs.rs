@@ -35,6 +35,9 @@ pub(super) struct FindDialog {
 impl App {
     pub(super) fn dialogs(&mut self, context: &Context) {
         self.connection_dialog(context);
+        if self.confirm.is_none() {
+            self.substitution_dialog(context);
+        }
         self.confirm_dialog(context);
         self.settings_dialog(context);
         self.find_dialog(context);
@@ -70,6 +73,49 @@ impl App {
                 ui.label("Oracle thin driver shared with DB MCP.");
                 ui.label("GNU General Public License v3");
             });
+    }
+
+    fn substitution_dialog(&mut self, context: &Context) {
+        let Some(prompt) = &mut self.substitution else {
+            return;
+        };
+        let mut submit = false;
+        let mut cancel = false;
+        let modal =
+            egui::Modal::new(egui::Id::unique("oracle-script-substitution")).show(context, |ui| {
+                ui.heading("Substitution Variable");
+                ui.label(format!(
+                    "Enter a value for &{} on line {}.",
+                    prompt.variable, prompt.line
+                ));
+                let response =
+                    ui.add(egui::TextEdit::singleline(&mut prompt.value).desired_width(270.0));
+                if std::mem::take(&mut prompt.focus) {
+                    response.request_focus();
+                }
+                submit = response.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter));
+                ui.horizontal(|ui| {
+                    submit |= ui.button("OK").clicked();
+                    cancel = ui.button("Cancel").clicked();
+                });
+            });
+        if cancel || modal.should_close() {
+            if let Some(worker) = &self.worker {
+                worker.cancel();
+            }
+            self.substitution = None;
+        } else if submit {
+            let value = std::mem::take(&mut prompt.value);
+            if self
+                .worker
+                .as_ref()
+                .is_some_and(|worker| worker.provide_substitution(value))
+                && let Some(job) = &mut self.job
+            {
+                job.label = "Executing";
+            }
+            self.substitution = None;
+        }
     }
 
     fn help_dialog(&mut self, context: &Context) {
@@ -446,7 +492,7 @@ impl App {
             Confirm::Exit => ("Exit SQLTools", "Save modified worksheets before exiting?".into(), "Exit", true),
             Confirm::Disconnect => ("Disconnect", "Disconnect and roll back the open transaction?".into(), "Disconnect", false),
             Confirm::ReplaceConnection => ("Replace connection", "The open Oracle transaction will be rolled back after connecting to the new database.".into(), "Connect", false),
-            Confirm::OpenWorkspace => ("Open workspace", "Replace the open worksheets with another workspace?".into(), "Open Workspace", true),
+            Confirm::OpenWorkspace | Confirm::OpenWorkspaceFile => ("Open workspace", "Replace the open worksheets with another workspace?".into(), "Open Workspace", true),
             Confirm::ClearWorkspace => ("Close workspace", "Close all open worksheets?".into(), "Close Workspace", true),
             Confirm::Reload => ("Reload worksheet", "Discard the editor changes and reload the file from disk?".into(), "Reload", false),
         };
@@ -477,6 +523,7 @@ impl App {
         self.confirm = None;
         if choice == 0 {
             self.pending_credentials = None;
+            self.pending_workspace = None;
             return;
         }
         if choice == 1 {
@@ -500,6 +547,11 @@ impl App {
                 }
             }
             Confirm::OpenWorkspace => self.choose_workspace(),
+            Confirm::OpenWorkspaceFile => {
+                if let Some(path) = self.pending_workspace.take() {
+                    self.open_workspace(path);
+                }
+            }
             Confirm::ClearWorkspace => self.clear_workspace(),
             Confirm::Reload => self.reload(),
         }

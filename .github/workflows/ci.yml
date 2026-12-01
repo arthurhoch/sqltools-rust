@@ -1,4 +1,4 @@
-name: Desktop builds
+name: CI
 
 on:
   push:
@@ -9,95 +9,29 @@ on:
 permissions:
   contents: read
 
-env:
-  CARGO_TERM_COLOR: always
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  desktop:
-    name: ${{ matrix.package }}
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: macos-15
-            package: macos-arm64
-          - runner: macos-15-intel
-            package: macos-x86_64
-          - runner: windows-2025
-            package: windows-x86_64
-          - runner: ubuntu-24.04
-            package: linux-x86_64
-    steps:
-      - uses: actions/checkout@v6
-      - name: Install Linux desktop build support
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libgl1-mesa-dev libxkbcommon-dev libwayland-dev libx11-dev pkg-config
-      - name: Format
-        run: cargo fmt --check
-      - name: Lint
-        run: cargo clippy --all-targets --locked -- -D warnings
-      - name: Test
-        run: cargo test --all-targets --locked
-      - name: Build release executable
-        run: cargo build --locked --release
-      - name: Package macOS
-        if: runner.os == 'macOS'
-        run: |
-          mkdir -p 'dist/SQLTools.app/Contents/MacOS' 'dist/SQLTools.app/Contents/Resources'
-          cp target/release/sqltools-rust 'dist/SQLTools.app/Contents/MacOS/'
-          cp packaging/macos/Info.plist 'dist/SQLTools.app/Contents/'
-          cp assets/SQLTools.icns 'dist/SQLTools.app/Contents/Resources/'
-          cp LICENSE 'dist/SQLTools.app/Contents/Resources/'
-          codesign --force --sign - 'dist/SQLTools.app'
-          ditto -c -k --keepParent 'dist/SQLTools.app' "dist/sqltools-${{ matrix.package }}.zip"
-      - name: Package Windows
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Path dist
-          Compress-Archive -Path target/release/sqltools-rust.exe,LICENSE -DestinationPath dist/sqltools-windows-x86_64.zip
-      - name: Package Linux
-        if: runner.os == 'Linux'
-        run: |
-          mkdir -p dist
-          tar -czf dist/sqltools-linux-x86_64.tar.gz -C target/release sqltools-rust -C ../.. LICENSE
-      - uses: actions/upload-artifact@v7
-        with:
-          name: sqltools-${{ matrix.package }}
-          path: |
-            dist/*.zip
-            dist/*.tar.gz
-          if-no-files-found: error
+  build:
+    uses: ./.github/workflows/build.yml
 
   oracle:
-    name: Oracle integration
+    uses: ./.github/workflows/oracle.yml
+
+  security:
+    uses: ./.github/workflows/security.yml
+
+  passed:
+    name: CI passed
+    if: always()
+    needs: [build, oracle, security]
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    services:
-      oracle:
-        image: gvenzl/oracle-free:23-slim-faststart
-        env:
-          ORACLE_RANDOM_PASSWORD: "yes"
-          APP_USER: SQLTOOLS_TEST
-          APP_USER_PASSWORD: SqlToolsCiOnly23
-        ports:
-          - 1521/tcp
-        options: >-
-          --health-cmd healthcheck.sh
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 24
+    timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v6
-      - name: Install Linux desktop build support
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libgl1-mesa-dev libxkbcommon-dev libwayland-dev libx11-dev pkg-config
-      - name: Test worksheet against the disposable Oracle service
-        env:
-          SQLTOOLS_TEST_PORT: ${{ job.services.oracle.ports[1521] }}
-          SQLTOOLS_TEST_PASSWORD: SqlToolsCiOnly23
-        run: cargo test --locked --test oracle_live -- --ignored
+      - env:
+          BUILD: ${{ needs.build.result }}
+          ORACLE: ${{ needs.oracle.result }}
+          SECURITY: ${{ needs.security.result }}
+        run: test "$BUILD:$ORACLE:$SECURITY" = success:success:success

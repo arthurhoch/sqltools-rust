@@ -2,6 +2,7 @@ mod dialogs;
 mod editor;
 mod files;
 mod panels;
+mod plan;
 mod theme;
 
 use std::{
@@ -16,22 +17,25 @@ use eframe::egui::{
 };
 
 use crate::{
-    oracle::{self, Bind, Credentials, Event, ObjectRef, SessionInfo, Task, Transaction, Worker},
+    oracle::{Bind, Credentials, Event, ObjectRef, SessionInfo, Task, Transaction, Worker},
     script,
-    workspace::{self, HistoryItem, Preferences, Worksheet, Workspace},
+    workspace::{self, HistoryItem, OpenWorkspace, Preferences, Worksheet, Workspace},
 };
 
 use dialogs::{ConnectDialog, FindDialog};
-use editor::Editor;
+use editor::{Editor, EditorCommand};
 use panels::{Browser, ResultTab, Results, SideTab};
 use theme::{Icons, Toolbar, apply_style};
 
 pub(crate) use theme::window_icon;
 
+const AUTOSAVE_INTERVAL: Duration = Duration::from_secs(10);
+
 pub(super) struct Document {
     id: u64,
     sheet: Worksheet,
     editor: Editor,
+    split_editor: Option<Editor>,
     results: Results,
 }
 
@@ -48,6 +52,13 @@ struct Job {
     step_to: Option<usize>,
 }
 
+struct SubstitutionPrompt {
+    variable: String,
+    line: usize,
+    value: String,
+    focus: bool,
+}
+
 #[derive(Clone, Copy)]
 enum Confirm {
     Close(usize),
@@ -55,6 +66,7 @@ enum Confirm {
     Disconnect,
     ReplaceConnection,
     OpenWorkspace,
+    OpenWorkspaceFile,
     ClearWorkspace,
     Reload,
 }
@@ -87,6 +99,7 @@ enum Action {
     OutputOn,
     Stats,
     HaltOnError,
+    ToggleSubstitution,
     Run,
     RunFrom,
     RunStep,
@@ -98,6 +111,7 @@ enum Action {
     TransformTable,
     RecycleBin,
     Format,
+    Editor(EditorCommand),
     Comment,
     Duplicate,
     Upper,
@@ -141,10 +155,12 @@ enum KeyPrefix {
 pub(super) struct App {
     pub(super) preferences: Preferences,
     storage: Option<PathBuf>,
+    recovery_file: Option<OpenWorkspace>,
     pub(super) documents: Vec<Document>,
     active: usize,
     next_id: u64,
-    workspace_path: Option<PathBuf>,
+    workspace_file: Option<OpenWorkspace>,
+    pending_workspace: Option<PathBuf>,
     dirty_snapshot: bool,
     last_snapshot: Instant,
     output_status: String,
@@ -171,6 +187,7 @@ pub(super) struct App {
     paste_pending: bool,
     icons: Icons,
     key_prefix: Option<(KeyPrefix, Instant)>,
+    substitution: Option<SubstitutionPrompt>,
 }
 
 impl App {
@@ -192,10 +209,12 @@ impl App {
         let mut app = Self {
             preferences,
             storage,
+            recovery_file: None,
             documents: Vec::new(),
             active: 0,
             next_id: 1,
-            workspace_path: None,
+            workspace_file: None,
+            pending_workspace: None,
             dirty_snapshot: false,
             last_snapshot: Instant::now(),
             output_status: status,
@@ -222,11 +241,14 @@ impl App {
             paste_pending: false,
             icons: Icons::new(&context.egui_ctx),
             key_prefix: None,
+            substitution: None,
         };
+        if app.preferences.settings.autosave {
+            app.acquire_recovery_file();
+        }
         if paths.is_empty()
-            && app.preferences.settings.autosave
-            && let Some(path) = app.storage.as_ref().map(|base| base.join("autosave.json"))
-            && let Ok(workspace) = Workspace::load(&path)
+            && let Some(path) = app.recovery_file.as_ref().map(|file| file.path())
+            && let Ok(workspace) = Workspace::load(path)
         {
             app.restore(workspace);
             app.output_status = "Workspace restored".into();
@@ -263,10 +285,15 @@ impl App {
         }
         let mut editor = Editor::default();
         editor.goto = sheet.caret_line;
+        if let (Some(line), Some(column)) = (sheet.caret_line, sheet.caret_column) {
+            let offset = workspace::position_offset(&sheet.text, line, column);
+            editor.select_bytes(&sheet.text, offset..offset);
+        }
         self.documents.push(Document {
             id,
             sheet,
             editor,
+            split_editor: None,
             results: Results::default(),
         });
         self.active = self.documents.len() - 1;
@@ -319,6 +346,17 @@ impl App {
         {
             let document = self.documents.iter().position(|document| document.id == id);
             match event {
+                Event::Substitution { variable, line } => {
+                    self.substitution = Some(SubstitutionPrompt {
+                        variable,
+                        line,
+                        value: String::new(),
+                        focus: true,
+                    });
+                    if let Some(job) = &mut self.job {
+                        job.label = "Waiting for a substitution variable";
+                    }
+                }
                 Event::Status(status) => {
                     self.refresh_after_connect |= status.connection.is_some()
                         && (status.connection != self.session.connection
@@ -347,7 +385,14 @@ impl App {
                     if let Some(index) = document {
                         let results = &mut self.documents[index].results;
                         results.plan = Some(plan);
+                        results.plan_tree = None;
                         results.tab = ResultTab::Plan;
+                    }
+                }
+                Event::PlanTree { nodes, truncated } => {
+                    if let Some(index) = document {
+                        self.documents[index].results.plan_tree =
+                            Some(plan::PlanTree::new(nodes, truncated));
                     }
                 }
                 Event::Statistics(grid) => {
@@ -403,6 +448,7 @@ impl App {
                 }
                 Event::Ddl { title, text } => self.new_document(text, Some(title)),
                 Event::Finished => {
+                    self.substitution = None;
                     if let Some(job) = self.job.take()
                         && let Some(line) = job.step_to
                         && let Some(index) = document
@@ -443,8 +489,11 @@ impl App {
         let selection = document.editor.selection.clone();
         let selected =
             script::char_to_byte(text, selection.start)..script::char_to_byte(text, selection.end);
+        let column_selection = document.editor.column_selection_text(text);
         let mut step_to = None;
-        let (source, start_line) = if !selected.is_empty() {
+        let (source, start_line) = if let Some(source) = column_selection.as_deref() {
+            (source, document.editor.column_selection_line().unwrap_or(1))
+        } else if !selected.is_empty() {
             (
                 &text[selected.clone()],
                 text[..selected.start]
@@ -604,6 +653,13 @@ impl App {
                 self.preferences.settings.halt_on_error = !self.preferences.settings.halt_on_error;
                 self.persist_preferences();
             }
+            Action::ToggleSubstitution => {
+                self.submit(
+                    Task::SetSubstitution(!self.session.substitution),
+                    "Updating substitution settings",
+                );
+            }
+            Action::Editor(command) => self.editor_command(command, context),
             Action::Run | Action::RunFrom | Action::RunStep | Action::Script | Action::Explain => {
                 self.execute_worksheet(action)
             }
@@ -705,12 +761,19 @@ impl App {
             || self.about_open
             || self.help_open
             || self.jump.is_some()
-            || self.cell_view.is_some();
+            || self.cell_view.is_some()
+            || self.substitution.is_some()
+            || self.document().editor.column_dialog_open();
         if modal {
             self.key_prefix = None;
             return;
         }
         if self.keyboard_chord(context) {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        if context.input_mut(|input| input.consume_key(Modifiers::MAC_CMD, Key::W)) {
+            self.action(Action::Close, context);
             return;
         }
         let shortcuts = [
@@ -722,7 +785,51 @@ impl App {
                 Key::S,
                 Action::SaveAs,
             ),
-            (Modifiers::COMMAND, Key::W, Action::Close),
+            (
+                Modifiers::CTRL,
+                Key::W,
+                Action::Editor(EditorCommand::SelectWord),
+            ),
+            (
+                Modifiers::COMMAND,
+                Key::L,
+                Action::Editor(EditorCommand::SelectLine),
+            ),
+            (
+                Modifiers::COMMAND,
+                Key::I,
+                Action::Editor(EditorCommand::Indent),
+            ),
+            (
+                Modifiers::COMMAND,
+                Key::U,
+                Action::Editor(EditorCommand::Unindent),
+            ),
+            (
+                Modifiers::COMMAND,
+                Key::T,
+                Action::Editor(EditorCommand::InsertTimestamp),
+            ),
+            (
+                Modifiers::NONE,
+                Key::F8,
+                Action::Editor(EditorCommand::StreamMode),
+            ),
+            (
+                Modifiers::NONE,
+                Key::F6,
+                Action::Editor(EditorCommand::FocusOtherPane),
+            ),
+            (
+                Modifiers::SHIFT,
+                Key::F6,
+                Action::Editor(EditorCommand::FocusOtherPane),
+            ),
+            (
+                Modifiers::CTRL | Modifiers::SHIFT,
+                Key::F8,
+                Action::Editor(EditorCommand::ToggleColumnMode),
+            ),
             (Modifiers::COMMAND, Key::F, Action::Find),
             (
                 Modifiers::COMMAND | Modifiers::SHIFT,
@@ -801,7 +908,31 @@ impl App {
                     (Key::R, Action::Rollback),
                     (Key::O, Action::ReadOnly),
                 ],
-                KeyPrefix::Editor => &[(Key::Q, Action::Duplicate), (Key::E, Action::Format)],
+                KeyPrefix::Editor => &[
+                    (Key::Q, Action::Duplicate),
+                    (Key::E, Action::Format),
+                    (Key::S, Action::Editor(EditorCommand::SortLines)),
+                    (Key::J, Action::Editor(EditorCommand::JoinLines)),
+                    (Key::G, Action::Editor(EditorCommand::RemoveBlankLines)),
+                    (
+                        Key::H,
+                        Action::Editor(EditorCommand::RemoveExcessBlankLines),
+                    ),
+                    (Key::O, Action::Editor(EditorCommand::TrimLeading)),
+                    (Key::P, Action::Editor(EditorCommand::TrimExcess)),
+                    (Key::R, Action::Editor(EditorCommand::TrimTrailing)),
+                    (Key::B, Action::Editor(EditorCommand::FillColumn)),
+                    (Key::M, Action::Editor(EditorCommand::NumberColumn)),
+                    (Key::Y, Action::Editor(EditorCommand::AlignColumnLeft)),
+                    (Key::V, Action::Editor(EditorCommand::AlignColumnCenter)),
+                    (Key::W, Action::Editor(EditorCommand::AlignColumnRight)),
+                    (Key::U, Action::Editor(EditorCommand::Untabify)),
+                    (Key::T, Action::Editor(EditorCommand::TabifyAll)),
+                    (Key::L, Action::Editor(EditorCommand::TabifyLeading)),
+                    (Key::N, Action::Editor(EditorCommand::NormalizeKeywords)),
+                    (Key::A, Action::Editor(EditorCommand::Capitalize)),
+                    (Key::I, Action::Editor(EditorCommand::InvertCase)),
+                ],
                 KeyPrefix::Files => &[(Key::R, Action::Reload), (Key::S, Action::Settings)],
             };
             for &(key, action) in commands {
@@ -847,11 +978,11 @@ impl eframe::App for App {
             self.file_search = None;
             self.notice(format!("{} matching lines", self.file_matches.len()));
         }
-        if self.dirty_snapshot && self.last_snapshot.elapsed() >= Duration::from_secs(15) {
+        if self.dirty_snapshot && self.last_snapshot.elapsed() >= AUTOSAVE_INTERVAL {
             self.autosave();
         }
         if self.dirty_snapshot {
-            context.request_repaint_after(Duration::from_secs(15));
+            context.request_repaint_after(AUTOSAVE_INTERVAL);
         }
     }
 
@@ -992,6 +1123,22 @@ impl App {
                         }
                     }
                 });
+                ui.menu_button("Recent Workspaces", |ui| {
+                    for path in self.preferences.recent_workspaces.clone() {
+                        let name = path
+                            .file_name()
+                            .unwrap_or(path.as_os_str())
+                            .to_string_lossy();
+                        if ui
+                            .button(name)
+                            .on_hover_text(path.display().to_string())
+                            .clicked()
+                        {
+                            self.request_workspace(path);
+                            ui.close();
+                        }
+                    }
+                });
                 ui.separator();
                 self.menu_entries(ui, &context, &[("Exit", Action::Exit)]);
             });
@@ -1050,7 +1197,8 @@ impl App {
                 self.template_menu(ui);
             });
             ui.menu_button("Text/Format", |ui| {
-                self.menu_entries(ui, &context, &[("Format SQL", Action::Format)])
+                self.menu_entries(ui, &context, &[("Format SQL", Action::Format)]);
+                self.text_format_menu(ui, &context);
             });
             ui.menu_button("Grid", |ui| self.grid_menu(ui));
             ui.menu_button("Session", |ui| {
@@ -1115,6 +1263,14 @@ impl App {
                             },
                             Action::HaltOnError,
                         ),
+                        (
+                            if self.session.substitution {
+                                "✓ Enable Substitution Variables"
+                            } else {
+                                "Enable Substitution Variables"
+                            },
+                            Action::ToggleSubstitution,
+                        ),
                     ],
                 )
             });
@@ -1132,6 +1288,12 @@ impl App {
                 )
             });
             ui.menu_button("Window", |ui| {
+                self.menu_entries(
+                    ui,
+                    &context,
+                    &[("Split", Action::Editor(EditorCommand::SplitEditor))],
+                );
+                ui.separator();
                 let mut active = self.active;
                 for (index, document) in self.documents.iter().enumerate() {
                     if ui
@@ -1170,6 +1332,7 @@ impl App {
 
     fn enabled(&self, action: Action) -> bool {
         match action {
+            Action::ToggleSubstitution => self.job.is_none(),
             Action::Commit
             | Action::Rollback
             | Action::ReadOnly

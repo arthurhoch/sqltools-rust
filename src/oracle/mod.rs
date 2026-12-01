@@ -4,7 +4,7 @@ mod session;
 
 use std::{
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, SyncSender},
     },
@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
-pub use grid::{Cell, Column, Grid};
+pub use grid::{Cell, Column, Grid, GridArea, GridFormat, GridView};
 pub use objects::{OBJECT_TYPES, ObjectDetails, ObjectRef};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -95,6 +95,7 @@ pub struct SessionInfo {
     pub read_only: bool,
     pub pending_transaction: bool,
     pub dbms_output: bool,
+    pub substitution: bool,
     pub cursors: Vec<u64>,
 }
 
@@ -118,6 +119,7 @@ pub enum Task {
     Transaction(Transaction),
     DbmsOutput(bool),
     ReadOnly(bool),
+    SetSubstitution(bool),
     Run {
         source: String,
         start_line: usize,
@@ -142,10 +144,33 @@ pub enum Task {
     RecycleBin,
 }
 
+pub struct PlanNode {
+    pub id: u32,
+    pub parent_id: Option<u32>,
+    pub position: Option<u32>,
+    pub operation: String,
+    pub options: Option<String>,
+    pub object_owner: Option<String>,
+    pub object_name: Option<String>,
+    pub object_type: Option<String>,
+    pub cost: Option<String>,
+    pub cardinality: Option<String>,
+    pub bytes: Option<String>,
+    pub cpu_cost: Option<String>,
+    pub io_cost: Option<String>,
+    pub temp_space: Option<String>,
+    pub access_predicates: Option<String>,
+    pub filter_predicates: Option<String>,
+}
+
 pub enum Event {
     Status(SessionInfo),
     Grid(Grid),
     Plan(Grid),
+    PlanTree {
+        nodes: Vec<PlanNode>,
+        truncated: bool,
+    },
     Statistics(Grid),
     Output(String),
     Error {
@@ -157,6 +182,10 @@ pub enum Event {
         summary: String,
     },
     Bindings(Vec<(String, Bind)>),
+    Substitution {
+        variable: String,
+        line: usize,
+    },
     Objects(Vec<ObjectRef>),
     Schemas(Vec<String>),
     Object(ObjectDetails),
@@ -253,6 +282,7 @@ pub struct Worker {
     pub events: Receiver<(u64, Event)>,
     cancel: Arc<AtomicBool>,
     active: Arc<AtomicBool>,
+    substitution: Arc<Mutex<Option<SyncSender<String>>>>,
 }
 
 impl Worker {
@@ -263,6 +293,8 @@ impl Worker {
         let token = Arc::clone(&cancel);
         let active = Arc::new(AtomicBool::new(false));
         let in_flight = Arc::clone(&active);
+        let substitution = Arc::new(Mutex::new(None));
+        let pending_input = Arc::clone(&substitution);
 
         thread::Builder::new()
             .name("sqltools-oracle".into())
@@ -277,7 +309,24 @@ impl Worker {
                                     wake();
                                 }
                             };
-                            session.run(task, &token, &emit);
+                            let ask = |variable: &str, line| {
+                                let (reply, input) = mpsc::sync_channel(1);
+                                {
+                                    let mut pending = pending_input.lock().map_err(|_| {
+                                        Error::Driver("Substitution input is unavailable.")
+                                    })?;
+                                    check_cancel(&token)?;
+                                    pending.replace(reply);
+                                }
+                                emit(Event::Substitution {
+                                    variable: variable.into(),
+                                    line,
+                                });
+                                let value = input.recv().map_err(|_| Error::Cancelled)?;
+                                check_cancel(&token)?;
+                                Ok(value)
+                            };
+                            session.run(task, &token, &emit, &ask);
                             emit(Event::Status(session.info()));
                             in_flight.store(false, Ordering::Release);
                             emit(Event::Finished);
@@ -290,6 +339,7 @@ impl Worker {
             events,
             cancel,
             active,
+            substitution,
         })
     }
 
@@ -313,8 +363,26 @@ impl Worker {
         self.requests.try_send(Request::SetBind(name, bind)).is_ok()
     }
 
+    pub fn provide_substitution(&self, value: String) -> bool {
+        let reply = self
+            .substitution
+            .lock()
+            .ok()
+            .and_then(|mut pending| pending.take());
+        reply.is_some_and(|reply| reply.try_send(value).is_ok())
+    }
+
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::Relaxed);
+        if let Ok(mut pending) = self.substitution.lock() {
+            pending.take();
+        }
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.cancel();
     }
 }
 

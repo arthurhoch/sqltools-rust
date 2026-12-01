@@ -1,12 +1,13 @@
 use std::{
-    fs,
+    fs::{self, File, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
+    time::SystemTime,
 };
 
 use serde::{Deserialize, Serialize};
 
-use crate::oracle::Profile;
+use crate::oracle::{GridFormat, Profile};
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub enum Encoding {
@@ -27,11 +28,34 @@ pub struct Worksheet {
     #[serde(default)]
     pub caret_line: Option<usize>,
     #[serde(default)]
+    pub caret_column: Option<usize>,
+    #[serde(default)]
     pub encoding: Encoding,
     #[serde(default)]
     pub modified: bool,
     #[serde(default)]
     pub bookmarks: Vec<usize>,
+    #[serde(default)]
+    pub(crate) disk_version: Option<DiskVersion>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) struct DiskVersion {
+    pub(crate) bytes: u64,
+    pub(crate) modified: SystemTime,
+}
+
+impl DiskVersion {
+    pub(crate) fn read(path: &Path) -> io::Result<Self> {
+        Self::from_metadata(&fs::metadata(path)?)
+    }
+
+    fn from_metadata(metadata: &fs::Metadata) -> io::Result<Self> {
+        Ok(Self {
+            bytes: metadata.len(),
+            modified: metadata.modified()?,
+        })
+    }
 }
 
 impl Worksheet {
@@ -42,21 +66,29 @@ impl Worksheet {
             path: None,
             label: None,
             caret_line: None,
+            caret_column: None,
             encoding: Encoding::Utf8,
             bookmarks: Vec::new(),
+            disk_version: None,
         }
     }
 
     pub fn open(path: PathBuf) -> io::Result<Self> {
-        let (text, encoding) = read_sql(&path)?;
+        let mut file = File::open(&path)?;
+        let disk_version = DiskVersion::from_metadata(&file.metadata()?).ok();
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut file, &mut bytes)?;
+        let (text, encoding) = decode_sql(bytes)?;
         Ok(Self {
             text,
             path: Some(path),
             label: None,
             caret_line: None,
+            caret_column: None,
             encoding,
             modified: false,
             bookmarks: Vec::new(),
+            disk_version,
         })
     }
 
@@ -70,6 +102,24 @@ impl Worksheet {
     }
 
     pub fn save(&mut self, path: PathBuf) -> io::Result<()> {
+        if self.path.as_ref() == Some(&path)
+            && let Some(expected) = self.disk_version
+            && DiskVersion::read(&path).ok() != Some(expected)
+        {
+            return Err(io::Error::other(
+                "The file changed on disk. Reload it or save the worksheet under a new name.",
+            ));
+        }
+        self.save_as(path)
+    }
+
+    pub(crate) fn save_as(&mut self, path: PathBuf) -> io::Result<()> {
+        if fs::metadata(&path).is_ok_and(|file| file.permissions().readonly()) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "The destination file is read-only.",
+            ));
+        }
         let text = self.text.as_bytes();
         let encoded = match self.encoding {
             Encoding::Utf8 => std::borrow::Cow::Borrowed(text),
@@ -103,6 +153,7 @@ impl Worksheet {
             }
         };
         write_atomic(&path, &encoded)?;
+        self.disk_version = DiskVersion::read(&path).ok();
         self.path = Some(path);
         self.modified = false;
         Ok(())
@@ -140,6 +191,8 @@ pub struct Settings {
     pub ruler: bool,
     pub column_marker: bool,
     pub line_numbers: bool,
+    pub grid_output_format: GridFormat,
+    pub grid_output_headers: bool,
     pub autosave: bool,
     pub keep_history: bool,
 }
@@ -157,6 +210,8 @@ impl Default for Settings {
             ruler: true,
             column_marker: true,
             line_numbers: true,
+            grid_output_format: GridFormat::default(),
+            grid_output_headers: true,
             autosave: true,
             keep_history: false,
         }
@@ -214,7 +269,85 @@ impl Workspace {
     }
 
     pub fn save(&self, path: &Path) -> io::Result<()> {
-        save_json(path, self)
+        if crate::legacy::legacy_workspace(path) {
+            write_atomic_with(path, |file| {
+                crate::legacy::write_workspace(self, path, file)
+            })
+        } else {
+            save_json(path, self)
+        }
+    }
+}
+
+pub(crate) struct OpenWorkspace {
+    path: PathBuf,
+    _lock: File,
+}
+
+impl OpenWorkspace {
+    pub(crate) fn open(path: PathBuf) -> io::Result<Self> {
+        let path = path.canonicalize().unwrap_or(path);
+        let name = path
+            .file_name()
+            .ok_or_else(|| io::Error::other("Choose a workspace file."))?;
+        let mut lock_name = std::ffi::OsString::from(".");
+        lock_name.push(name);
+        lock_name.push(".lock");
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path.with_file_name(lock_name))?;
+        lock.try_lock().map_err(|error| match error {
+            fs::TryLockError::WouldBlock => io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "This workspace is open in another SQLTools window.",
+            ),
+            fs::TryLockError::Error(error) => error,
+        })?;
+        Ok(Self { path, _lock: lock })
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+pub(crate) fn open_recovery(directory: &Path) -> io::Result<OpenWorkspace> {
+    fs::create_dir_all(directory)?;
+    let primary = directory.join("autosave.json");
+    let mut existing: Vec<_> = fs::read_dir(directory)?
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let name = name.to_str()?;
+            if !(name == "autosave.json"
+                || name.starts_with("autosave-") && name.ends_with(".json"))
+            {
+                return None;
+            }
+            let metadata = entry.metadata().ok()?;
+            metadata
+                .is_file()
+                .then_some((metadata.modified().ok(), entry.path()))
+        })
+        .collect();
+    existing.sort_unstable();
+    for (_, path) in existing.into_iter().rev() {
+        match OpenWorkspace::open(path) {
+            Ok(file) => return Ok(file),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+            Err(error) => return Err(error),
+        }
+    }
+    match OpenWorkspace::open(primary) {
+        Ok(file) => Ok(file),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+            let name = format!("autosave-{}.json", uuid::Uuid::new_v4().simple());
+            OpenWorkspace::open(directory.join(name))
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -230,6 +363,22 @@ pub fn config_directory() -> Option<PathBuf> {
 
 pub fn read_sql(path: &Path) -> io::Result<(String, Encoding)> {
     decode_sql(fs::read(path)?)
+}
+
+pub(crate) fn position_offset(text: &str, line: usize, column: usize) -> usize {
+    let start = if line > 1 {
+        match text.match_indices('\n').nth(line - 2) {
+            Some((offset, _)) => offset + 1,
+            None => return text.len(),
+        }
+    } else {
+        0
+    };
+    let line = text[start..]
+        .split_once('\n')
+        .map_or(&text[start..], |(line, _)| line);
+    let line = line.trim_end_matches('\r');
+    start + crate::script::char_to_byte(line, column.saturating_sub(1))
 }
 
 pub(crate) fn decode_sql(bytes: Vec<u8>) -> io::Result<(String, Encoding)> {
@@ -286,10 +435,21 @@ fn utf8(bytes: Vec<u8>, encoding: Encoding) -> io::Result<(String, Encoding)> {
 }
 
 pub fn save_json(path: &Path, value: &impl Serialize) -> io::Result<()> {
-    write_atomic(path, &serde_json::to_vec_pretty(value)?)
+    write_atomic_with(path, |file| {
+        let mut writer = io::BufWriter::new(file);
+        serde_json::to_writer_pretty(&mut writer, value)?;
+        writer.flush()
+    })
 }
 
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_atomic_with(path, |file| file.write_all(bytes))
+}
+
+fn write_atomic_with(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
     let destination = match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_symlink() => path.canonicalize()?,
         Ok(_) => path.to_owned(),
@@ -301,12 +461,12 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    write(file.as_file_mut())?;
     if let Ok(metadata) = fs::metadata(&destination)
         && metadata.is_file()
     {
         file.as_file().set_permissions(metadata.permissions())?;
     }
-    file.write_all(bytes)?;
     file.as_file().sync_all()?;
     file.persist(destination)?;
     Ok(())
@@ -395,6 +555,57 @@ mod tests {
         assert!(worksheet.move_to(destination.clone()).is_err());
         assert_eq!(worksheet.path.as_ref(), Some(&original));
         assert_eq!(fs::read_to_string(destination)?, "keep me");
+        Ok(())
+    }
+
+    #[test]
+    fn saving_after_an_external_edit_preserves_both_versions() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let original = directory.path().join("original.sql");
+        let copy = directory.path().join("draft.sql");
+        fs::write(&original, "select 1;")?;
+        let mut worksheet = Worksheet::open(original.clone())?;
+        worksheet.text = "select 2;".into();
+        worksheet.modified = true;
+        fs::write(&original, "select 3; -- external edit")?;
+        assert!(worksheet.save(original.clone()).is_err());
+        assert_eq!(fs::read_to_string(&original)?, "select 3; -- external edit");
+        assert!(worksheet.modified);
+        worksheet.save(copy.clone())?;
+        assert_eq!(fs::read_to_string(copy)?, "select 2;");
+        Ok(())
+    }
+
+    #[test]
+    fn active_workspace_lock_survives_an_atomic_save() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("work.oe-workspace");
+        let writer = OpenWorkspace::open(path.clone())?;
+        Workspace::new(0, vec![Worksheet::new(String::new())]).save(&path)?;
+        assert!(
+            matches!(OpenWorkspace::open(path.clone()), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+        );
+        drop(writer);
+        assert!(OpenWorkspace::open(path).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn simultaneous_instances_use_separate_recovery_files() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let first = open_recovery(directory.path())?;
+        let second = open_recovery(directory.path())?;
+        assert_ne!(first.path(), second.path());
+        Workspace::new(0, vec![Worksheet::new("first draft".into())]).save(first.path())?;
+        Workspace::new(0, vec![Worksheet::new("second draft".into())]).save(second.path())?;
+        assert_eq!(
+            Workspace::load(first.path())?.worksheets[0].text,
+            "first draft"
+        );
+        assert_eq!(
+            Workspace::load(second.path())?.worksheets[0].text,
+            "second draft"
+        );
         Ok(())
     }
 }

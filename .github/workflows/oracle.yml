@@ -1,0 +1,53 @@
+name: Oracle integration
+
+on:
+  workflow_call:
+    inputs:
+      source:
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  oracle:
+    name: Oracle Free
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    services:
+      oracle:
+        image: gvenzl/oracle-free:23-slim-faststart
+        env:
+          ORACLE_RANDOM_PASSWORD: "yes"
+          APP_USER: SQLTOOLS_TEST
+          APP_USER_PASSWORD: SqlToolsCiOnly23
+        ports:
+          - 1521/tcp
+        options: >-
+          --health-cmd healthcheck.sh
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 24
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.source || github.sha }}
+          persist-credentials: false
+      - name: Install Linux desktop build support
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgl1-mesa-dev libxkbcommon-dev libwayland-dev libx11-dev pkg-config
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+          key: rust-oracle-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ inputs.source || github.sha }}
+          restore-keys: rust-oracle-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
+      - name: Test against the disposable Oracle service
+        env:
+          SQLTOOLS_TEST_PORT: ${{ job.services.oracle.ports['1521'] }}
+          SQLTOOLS_TEST_PASSWORD: SqlToolsCiOnly23
+        run: cargo test --locked --test oracle_live -- --ignored

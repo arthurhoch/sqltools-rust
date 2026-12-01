@@ -1,14 +1,21 @@
+mod query_grid;
+
+pub(super) struct GridDrop(pub String);
+
 use std::{collections::BTreeSet, ops::RangeInclusive, path::PathBuf};
 
-use eframe::egui::{self, Align, Color32, RichText, Sense, Ui, vec2};
+use eframe::egui::{self, Align, Color32, Id, RichText, Sense, Ui, vec2};
 use egui_extras::{Column as TableColumn, TableBuilder};
 
 use crate::{
-    oracle::{self, Bind, BindType, Cell, Grid, ObjectDetails, ObjectRef, Task},
+    oracle::{
+        self, Bind, BindType, Cell, Grid, GridFormat, GridView, ObjectDetails, ObjectRef, Task,
+    },
     workspace,
 };
 
 use super::{App, Toolbar, bar_frame, theme::grid_font};
+use query_grid::{GridEvent, GridState, OutputOptions, OutputRequest, Transfer};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum SideTab {
@@ -114,12 +121,14 @@ impl ResultTab {
 pub(super) struct Results {
     pub tab: ResultTab,
     pub plan: Option<Grid>,
+    pub(super) plan_tree: Option<super::plan::PlanTree>,
     pub statistics: Option<Grid>,
     output: Vec<(Option<usize>, String)>,
     grids: Vec<Grid>,
     active: usize,
     pivot: bool,
-    grid_selection: Selection,
+    query_grid: GridState,
+    pending_output: Option<OutputRequest>,
     bind_name: String,
     bind_value: String,
     bind_kind: BindType,
@@ -140,7 +149,8 @@ impl Results {
         self.statistics = None;
         self.grids.clear();
         self.active = 0;
-        self.grid_selection = Selection::default();
+        self.query_grid.reset_view();
+        self.pending_output = None;
         self.tab = ResultTab::Output;
     }
 
@@ -155,24 +165,22 @@ impl Results {
         if let Some(index) = fetch
             && let Some(existing) = self.grids.get_mut(index)
         {
-            if existing.rows.len() + grid.rows.len() > 25_000
-                || existing.text_bytes() + grid.text_bytes() > 16 * 1024 * 1024
-            {
-                existing.rows = grid.rows;
-                existing.title = "Query (latest page)".into();
-            } else {
-                existing.rows.append(&mut grid.rows);
-            }
+            existing.rows.append(&mut grid.rows);
             existing.more = grid.more;
-            self.active = index;
+            if self.active != index {
+                self.query_grid.reset_view();
+                self.pending_output = None;
+                self.active = index;
+            }
         } else {
             if self.grids.len() == 8 {
                 self.grids.remove(0);
             }
             self.grids.push(grid);
             self.active = self.grids.len() - 1;
+            self.query_grid.reset_view();
+            self.pending_output = None;
         }
-        self.grid_selection = Selection::default();
         self.tab = ResultTab::Query;
     }
 }
@@ -761,33 +769,50 @@ impl App {
                     empty(ui, "Enable Session Statistics and execute a statement.");
                 }
             }
-            ResultTab::Plan => {
-                if let Some(plan) = self.document().results.plan.as_ref() {
-                    let mut selection = Selection::default();
-                    if let Some(view) = show_grid(ui, "plan", plan, false, &mut selection) {
-                        self.cell_view = Some(view);
-                    }
-                } else {
-                    empty(ui, "Run Explain Plan (F9) to display the execution plan.");
-                }
-            }
+            ResultTab::Plan => self.plan_panel(ui),
             ResultTab::History => self.history_panel(ui),
             ResultTab::Binds => self.bind_panel(ui),
             ResultTab::Find => self.file_search_panel(ui),
         });
     }
 
+    fn plan_panel(&mut self, ui: &mut Ui) {
+        let results = &mut self.documents[self.active].results;
+        if let Some(tree) = &mut results.plan_tree {
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut tree.show_text, false, "Tree");
+                ui.add_enabled_ui(results.plan.is_some(), |ui| {
+                    ui.selectable_value(&mut tree.show_text, true, "Text");
+                });
+            });
+            if !tree.show_text {
+                tree.show(ui);
+                return;
+            }
+        }
+        if let Some(plan) = &results.plan {
+            let mut selection = Selection::default();
+            if let Some(view) = show_grid(ui, "plan", plan, false, &mut selection) {
+                self.cell_view = Some(view);
+            }
+        } else {
+            empty(ui, "Run Explain Plan (F9) to display the execution plan.");
+        }
+    }
+
     fn query_panel(&mut self, ui: &mut Ui) {
         let job_active = self.job.is_some();
         let connected = self.session.connection.is_some();
+        let settings = self.grid_output_options();
         let mut fetch = None;
+        let mut event = None;
         let results = &mut self.documents[self.active].results;
         if results.grids.is_empty() {
             empty(ui, "Execute a query (F10) to show rows here.");
             return;
         }
         bar_frame(ui, 6, 3).show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if results.grids.len() > 1 {
                     egui::ComboBox::from_id_salt("result-set")
                         .selected_text(format!("Result {}", results.active + 1))
@@ -801,7 +826,7 @@ impl App {
                                     )
                                     .changed()
                                 {
-                                    results.grid_selection = Selection::default();
+                                    results.query_grid.reset_view();
                                 }
                             }
                         });
@@ -816,28 +841,53 @@ impl App {
                     fetch = Some((results.active, cursor));
                 }
                 if ui.checkbox(&mut results.pivot, "Pivot").changed() {
-                    results.grid_selection = Selection::default();
+                    results.query_grid.reset_view();
                 }
-                if ui.small_button("Copy").clicked()
-                    && let Ok(data) = grid.text(b'\t')
+                let view = GridView {
+                    grid,
+                    transposed: results.pivot,
+                };
+                for (label, operation) in [("Copy", Transfer::Copy), ("Export…", Transfer::Export)]
                 {
-                    ui.ctx().copy_text(data);
-                }
-                if ui.small_button("Export…").clicked() {
-                    export_grid(grid, b',');
+                    if ui
+                        .small_button(label)
+                        .on_hover_text("Hold Shift to choose a format for this action")
+                        .clicked()
+                    {
+                        event = Some(GridEvent::Output(results.query_grid.request(
+                            view,
+                            operation,
+                            settings.format,
+                            settings.headers,
+                            false,
+                            ui.input(|input| input.modifiers.shift),
+                        )));
+                    }
                 }
             });
         });
-        let grid = &results.grids[results.active];
-        if let Some(view) = show_grid(
-            ui,
-            "query-result",
-            grid,
-            results.pivot,
-            &mut results.grid_selection,
-        ) {
-            self.cell_view = Some(view);
+        let view = GridView {
+            grid: &results.grids[results.active],
+            transposed: results.pivot,
+        };
+        let orientation = if results.pivot {
+            "query-pivot"
+        } else {
+            "query-result"
+        };
+        let grid_event = ui
+            .push_id(results.active, |ui| {
+                query_grid::show(ui, orientation, view, &mut results.query_grid, settings)
+            })
+            .inner;
+        if let Some(event) = grid_event.or(event) {
+            match event {
+                GridEvent::Cell(title, value) => self.cell_view = Some((title, value)),
+                GridEvent::Output(request) => self.perform_grid_output(ui.ctx(), request),
+                GridEvent::Error(error) => self.notice(error),
+            }
         }
+        self.grid_output_dialog(ui.ctx());
         if let Some((index, cursor)) = fetch
             && self.submit(
                 Task::Fetch {
@@ -853,46 +903,139 @@ impl App {
     }
 
     pub(super) fn grid_menu(&mut self, ui: &mut Ui) {
-        let mut insert = None;
+        let mut options = self.grid_output_options();
         let results = &mut self.documents[self.active].results;
-        if let Some(grid) = results.grids.get(results.active) {
-            if ui.button("Copy Tab-Separated").clicked() {
-                if let Ok(text) = grid.text(b'\t') {
-                    ui.ctx().copy_text(text);
-                }
-                ui.close();
+        let Some(grid) = results.grids.get(results.active) else {
+            ui.label("Execute a query to work with the grid.");
+            return;
+        };
+        let view = GridView {
+            grid,
+            transposed: results.pivot,
+        };
+        let request = query_grid::output_menu(ui, view, &results.query_grid, options);
+        if ui.button("Copy Column Header").clicked() {
+            ui.ctx()
+                .copy_text(results.query_grid.selected_headers(view));
+            ui.close();
+        }
+        if ui.button("Copy All Column Headers").clicked() {
+            ui.ctx().copy_text(view.column_list(&view.area()));
+            ui.close();
+        }
+        if ui.button("Select All").clicked() {
+            results.query_grid.select_all(view);
+            ui.close();
+        }
+        ui.separator();
+        if ui.button("Size Columns to Data").clicked() {
+            results.query_grid.fit_columns(ui, view, true);
+            ui.close();
+        }
+        if ui.button("Size Columns to Headers").clicked() {
+            results.query_grid.fit_columns(ui, view, false);
+            ui.close();
+        }
+        if ui.checkbox(&mut results.pivot, "Pivot").changed() {
+            results.query_grid.reset_view();
+        }
+        ui.separator();
+        ui.menu_button("Copy/Export Options", |ui| {
+            grid_options(ui, &mut options);
+        });
+        if options.format != self.preferences.settings.grid_output_format
+            || options.headers != self.preferences.settings.grid_output_headers
+        {
+            self.preferences.settings.grid_output_format = options.format;
+            self.preferences.settings.grid_output_headers = options.headers;
+            self.persist_preferences();
+        }
+        if let Some(request) = request {
+            self.perform_grid_output(ui.ctx(), request);
+        }
+    }
+
+    fn grid_output_options(&self) -> OutputOptions {
+        OutputOptions {
+            format: self.preferences.settings.grid_output_format,
+            headers: self.preferences.settings.grid_output_headers,
+        }
+    }
+
+    fn perform_grid_output(&mut self, context: &egui::Context, mut request: OutputRequest) {
+        if std::mem::take(&mut request.choose_format) {
+            let results = &mut self.documents[self.active].results;
+            results.pending_output = Some(request);
+            results.tab = ResultTab::Query;
+            self.show_results = true;
+            return;
+        }
+        let results = &self.documents[self.active].results;
+        let Some(grid) = results.grids.get(results.active) else {
+            return;
+        };
+        let view = GridView {
+            grid,
+            transposed: results.pivot,
+        };
+        let path = if matches!(request.operation, Transfer::Export) {
+            let ext = request.format.extension();
+            let Some(path) = rfd::FileDialog::new()
+                .add_filter(request.format.label(), &[ext])
+                .set_file_name(format!("results.{ext}"))
+                .save_file()
+            else {
+                return;
+            };
+            Some(path)
+        } else {
+            None
+        };
+        let text = match view.export(&request.area, request.format, request.headers) {
+            Ok(text) => text,
+            Err(error) => {
+                self.notice(error.to_string());
+                return;
             }
-            if ui.button("Export CSV…").clicked() {
-                export_grid(grid, b',');
-                ui.close();
-            }
-            if ui.button("Export TSV…").clicked() {
-                export_grid(grid, b'\t');
-                ui.close();
-            }
-            if ui.button("Open as Worksheet").clicked() {
-                if let Ok(text) = grid.text(b'\t') {
-                    insert = Some((text, "Query Result"));
-                }
-                ui.close();
-            }
-            if ui.button("Open as SQL INSERTs").clicked() {
-                match grid_as_inserts(grid) {
-                    Some(text) => insert = Some((text, "Result INSERTs")),
-                    None => {
-                        self.output_status =
-                            "The selection contains values that cannot be written as SQL literals."
-                                .into()
+        };
+        match request.operation {
+            Transfer::Copy => context.copy_text(text),
+            Transfer::Open => self.new_document(text, Some("Query Result".into())),
+            Transfer::Export => {
+                if let Some(path) = path {
+                    match workspace::write_atomic(&path, text.as_bytes()) {
+                        Ok(()) => self.notice(format!("Saved {}", path.display())),
+                        Err(error) => self.notice(format!("Export failed. {error}")),
                     }
                 }
-                ui.close();
             }
-            ui.checkbox(&mut results.pivot, "Pivot");
-        } else {
-            ui.label("Execute a query to work with the grid.");
         }
-        if let Some((text, title)) = insert {
-            self.new_document(text, Some(title.into()));
+    }
+
+    fn grid_output_dialog(&mut self, context: &egui::Context) {
+        let Some(mut request) = self.documents[self.active].results.pending_output.take() else {
+            return;
+        };
+        let mut options = OutputOptions {
+            format: request.format,
+            headers: request.headers,
+        };
+        let mut accept = false;
+        let mut cancel = false;
+        let modal = egui::Modal::new(Id::unique("query-grid-output")).show(context, |ui| {
+            ui.heading(request.operation.label());
+            grid_options(ui, &mut options);
+            ui.horizontal(|ui| {
+                accept = ui.button(request.operation.label()).clicked();
+                cancel = ui.button("Cancel").clicked();
+            });
+        });
+        request.format = options.format;
+        request.headers = options.headers;
+        if accept {
+            self.perform_grid_output(context, request);
+        } else if !cancel && !modal.should_close() {
+            self.documents[self.active].results.pending_output = Some(request);
         }
     }
 
@@ -1234,51 +1377,42 @@ fn show_grid(
     cell_view
 }
 
-fn export_grid(grid: &Grid, delimiter: u8) {
-    let ext = if delimiter == b',' { "csv" } else { "tsv" };
-    if let Some(path) = rfd::FileDialog::new()
-        .add_filter("Query results", &[ext])
-        .set_file_name(format!("results.{ext}"))
-        .save_file()
-    {
-        let result = grid
-            .text(delimiter)
-            .and_then(|text| workspace::write_atomic(&path, text.as_bytes()));
-        let (title, message) = match result {
-            Ok(()) => ("Export complete", format!("Saved {}", path.display())),
-            Err(error) => ("Export failed", error.to_string()),
-        };
-        rfd::MessageDialog::new()
-            .set_title(title)
-            .set_description(message)
-            .show();
-    }
+fn grid_options(ui: &mut Ui, options: &mut OutputOptions) {
+    egui::ComboBox::from_id_salt("grid-output-format")
+        .selected_text(options.format.label())
+        .show_ui(ui, |ui| {
+            for format in GridFormat::ALL {
+                ui.selectable_value(&mut options.format, format, format.label());
+            }
+        });
+    ui.checkbox(&mut options.headers, "Include Column Headers");
 }
 
-fn grid_as_inserts(grid: &Grid) -> Option<String> {
-    use std::fmt::Write;
-    let columns = grid
-        .columns
-        .iter()
-        .map(|column| {
-            super::oracle::qualified_name("", &column.name)
-                .trim_start_matches("\"\".")
-                .to_owned()
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
-    let mut sql = String::from("-- Replace target_table with the destination table.\n");
-    for row in &grid.rows {
-        let values = row
-            .iter()
-            .map(Cell::sql)
-            .collect::<Option<Vec<_>>>()?
-            .join(", ");
-        writeln!(
-            sql,
-            "INSERT INTO target_table ({columns}) VALUES ({values});"
-        )
-        .ok()?;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fetching_preserves_early_rows_after_large_results() {
+        let page = |start: usize| Grid {
+            title: "Query".into(),
+            columns: vec![oracle::Column {
+                name: "ID".into(),
+                data_type: "NUMBER".into(),
+            }],
+            rows: (start..start + 10_000)
+                .map(|id| vec![Cell::Number(id.to_string())])
+                .collect(),
+            more: (start < 20_000).then_some(1),
+        };
+        let mut results = Results::default();
+        results.add_grid(page(0), None);
+        results.add_grid(page(10_000), Some(0));
+        results.add_grid(page(20_000), Some(0));
+        let grid = &results.grids[0];
+        assert_eq!(grid.rows.len(), 30_000);
+        assert_eq!(grid.rows[0][0].text(), "0");
+        assert_eq!(grid.rows[29_999][0].text(), "29999");
+        assert!(grid.more.is_none());
     }
-    Some(sql)
 }

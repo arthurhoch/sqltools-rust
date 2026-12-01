@@ -1,6 +1,6 @@
 //! Lexical worksheet operations. Oracle remains responsible for SQL parsing.
 
-use std::{collections::BTreeMap, ops::Range};
+use std::{borrow::Cow, collections::BTreeMap, ops::Range};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TokenKind {
@@ -220,28 +220,22 @@ pub enum Command {
 }
 
 impl Command {
-    fn from_line(first: &str, remaining: &str) -> Option<Self> {
-        let second = remaining.split_whitespace().next().unwrap_or_default();
+    fn from_token(first: &str) -> Option<Self> {
         Some(match first {
-            "REM" | "REMARK" => Self::Remark,
-            "PROMPT" => Self::Prompt,
-            "DEF" | "DEFINE" => Self::Define,
-            "UNDEF" | "UNDEFINE" => Self::Undefine,
-            "VAR" | "VARIABLE" => Self::Variable,
-            "PRI" | "PRINT" => Self::Print,
-            "EXEC" | "EXECUTE" => Self::Execute,
-            "CONN" | "CONNECT" => Self::Connect,
-            "DISC" | "DISCONNECT" => Self::Disconnect,
-            "DESC" | "DESCRIBE" => Self::Describe,
-            "SHOW" => Self::Show,
-            "SET"
-                if !matches!(
-                    second.to_ascii_uppercase().as_str(),
-                    "TRANSACTION" | "CONSTRAINT" | "CONSTRAINTS"
-                ) =>
-            {
-                Self::Set
+            "REM" | "REMA" | "REMAR" | "REMARK" => Self::Remark,
+            "PRO" | "PROM" | "PROMP" | "PROMPT" => Self::Prompt,
+            "DEF" | "DEFI" | "DEFIN" | "DEFINE" => Self::Define,
+            "UNDEF" | "UNDEFI" | "UNDEFIN" | "UNDEFINE" => Self::Undefine,
+            "VAR" | "VARI" | "VARIA" | "VARIAB" | "VARIABL" | "VARIABLE" => Self::Variable,
+            "PRI" | "PRIN" | "PRINT" => Self::Print,
+            "EXEC" | "EXECU" | "EXECUT" | "EXECUTE" => Self::Execute,
+            "CONN" | "CONNE" | "CONNEC" | "CONNECT" => Self::Connect,
+            "DISC" | "DISCO" | "DISCON" | "DISCONN" | "DISCONNE" | "DISCONNEC" | "DISCONNECT" => {
+                Self::Disconnect
             }
+            "DESC" | "DESCR" | "DESCRI" | "DESCRIB" | "DESCRIBE" => Self::Describe,
+            "SHO" | "SHOW" => Self::Show,
+            "SET" => Self::Set,
             _ => return None,
         })
     }
@@ -260,136 +254,198 @@ impl Statement {
     }
 
     pub fn arguments<'a>(&self, source: &'a str) -> &'a str {
-        let value = self.text(source);
-        value
-            .find(char::is_whitespace)
-            .map_or("", |offset| value[offset..].trim_start())
+        arguments(self.text(source))
     }
+}
+
+pub(crate) fn arguments(text: &str) -> &str {
+    text.find(char::is_whitespace)
+        .map_or("", |offset| text[offset..].trim_start())
+}
+
+#[derive(Clone, Copy)]
+enum Terminator {
+    Semicolon,
+    Slash,
+    PlSql,
 }
 
 struct Pending {
     start: usize,
     line: usize,
-    header: Vec<String>,
+    terminator: Terminator,
 }
 
 impl Pending {
-    fn plsql(&self) -> bool {
-        let first = self.header.first().map(String::as_str);
-        if matches!(first, Some("DECLARE" | "BEGIN")) {
-            return true;
-        }
-        if first == Some("WITH") {
-            return self
-                .header
-                .get(1)
-                .is_some_and(|word| matches!(word.as_str(), "FUNCTION" | "PROCEDURE"));
-        }
-        if first != Some("CREATE") {
-            return false;
-        }
-        matches!(
-            self.header[1..]
-                .iter()
-                .find(|word| !matches!(
-                    word.as_str(),
-                    "OR" | "REPLACE"
-                        | "EDITIONABLE"
-                        | "NONEDITIONABLE"
-                        | "AND"
-                        | "COMPILE"
-                        | "FORCE"
-                        | "NOFORCE"
-                ))
-                .map(String::as_str),
-            Some("FUNCTION" | "PROCEDURE" | "PACKAGE" | "TRIGGER" | "TYPE" | "JAVA")
-        )
-    }
-
     fn finish(self, source: &str, end: usize) -> Statement {
+        let text = source[self.start..end].trim_end();
+        let text = if matches!(self.terminator, Terminator::Slash) {
+            without_trailing_semicolon(text)
+        } else {
+            text
+        };
         Statement {
             command: Command::Sql,
-            bytes: self.start..self.start + source[self.start..end].trim_end().len(),
+            bytes: self.start..self.start + text.len(),
             line: self.line,
         }
     }
 }
 
+pub(crate) fn significant_tokens(source: &str) -> impl Iterator<Item = &str> {
+    tokens(source)
+        .filter(|token| !matches!(token.kind, TokenKind::Whitespace | TokenKind::Comment))
+        .map(|token| &source[token.bytes])
+}
+
+fn terminator(first: &str, rest: &str) -> Terminator {
+    let is_routine = |value: &str| {
+        value.eq_ignore_ascii_case("function") || value.eq_ignore_ascii_case("procedure")
+    };
+    if first.eq_ignore_ascii_case("begin")
+        || first.eq_ignore_ascii_case("declare")
+        || (first == "<" && rest.starts_with('<'))
+    {
+        Terminator::PlSql
+    } else if first.eq_ignore_ascii_case("with") {
+        if significant_tokens(rest).next().is_some_and(is_routine) {
+            Terminator::Slash
+        } else {
+            Terminator::Semicolon
+        }
+    } else if first.eq_ignore_ascii_case("create") {
+        let kind = significant_tokens(rest).find(|next| {
+            ![
+                "OR",
+                "REPLACE",
+                "EDITIONABLE",
+                "NONEDITIONABLE",
+                "AND",
+                "COMPILE",
+                "FORCE",
+                "NOFORCE",
+            ]
+            .iter()
+            .any(|modifier| next.eq_ignore_ascii_case(modifier))
+        });
+        match kind {
+            Some(kind) if kind.eq_ignore_ascii_case("java") => Terminator::Slash,
+            Some(kind)
+                if is_routine(kind)
+                    || ["PACKAGE", "TYPE", "TRIGGER"]
+                        .iter()
+                        .any(|name| kind.eq_ignore_ascii_case(name)) =>
+            {
+                Terminator::PlSql
+            }
+            _ => Terminator::Semicolon,
+        }
+    } else {
+        Terminator::Semicolon
+    }
+}
+
+fn without_trailing_semicolon(text: &str) -> &str {
+    tokens(text)
+        .filter(|token| !matches!(token.kind, TokenKind::Whitespace | TokenKind::Comment))
+        .last()
+        .filter(|token| &text[token.bytes.clone()] == ";")
+        .map_or(text, |token| text[..token.bytes.start].trim_end())
+}
+
 pub fn split(source: &str) -> Vec<Statement> {
+    statements(source).collect()
+}
+
+pub fn statements(source: &str) -> impl Iterator<Item = Statement> + '_ {
     use TokenKind::*;
 
-    let mut result = Vec::new();
     let mut pending: Option<Pending> = None;
     let mut offset = 0;
     let mut line = 1;
     let mut at_line_start = true;
 
-    while let Some(token) = next_token(source, offset) {
-        let value = &source[token.bytes.clone()];
-        let end = token.bytes.end;
-        let mut consumed = end;
-        let mut handled = matches!(token.kind, Whitespace | Comment);
+    std::iter::from_fn(move || {
+        while let Some(token) = next_token(source, offset) {
+            let value = &source[token.bytes.clone()];
+            let end = token.bytes.end;
+            let mut consumed = end;
+            let mut completed = None;
+            let mut handled = matches!(token.kind, Whitespace | Comment);
 
-        if (value == "/" && at_line_start) || (pending.is_none() && token.kind == Word) {
-            let line_end = source[end..].find('\n').map_or(source.len(), |n| end + n);
-            let rest = &source[end..line_end];
-            if value == "/" && rest.trim().is_empty() {
-                if let Some(statement) = pending.take() {
-                    result.push(statement.finish(source, offset));
+            if value == "/" && at_line_start {
+                let tail = source[end..].trim_start_matches([' ', '\t', '\r']);
+                if tail.is_empty() || tail.starts_with('\n') {
+                    completed = pending
+                        .take()
+                        .map(|statement| statement.finish(source, offset));
+                    handled = true;
                 }
-                consumed = line_end;
-                handled = true;
-            } else if let Some(command) = Command::from_line(&value.to_ascii_uppercase(), rest) {
-                result.push(Statement {
-                    command,
-                    bytes: offset..offset + source[offset..line_end].trim_end().len(),
-                    line,
-                });
-                consumed = line_end;
-                handled = true;
+            } else if pending.is_none()
+                && token.kind == Word
+                && value.len() <= 10
+                && let Some(command) = Command::from_token(&value.to_ascii_uppercase())
+            {
+                let line_end = source[end..].find('\n').map_or(source.len(), |n| end + n);
+                let server_sql = command == Command::Set
+                    && significant_tokens(&source[end..])
+                        .next()
+                        .is_some_and(|word| {
+                            ["TRANSACTION", "CONSTRAINT", "CONSTRAINTS", "ROLE"]
+                                .iter()
+                                .any(|key| word.eq_ignore_ascii_case(key))
+                        });
+                if !server_sql {
+                    completed = Some(Statement {
+                        command,
+                        bytes: offset..offset + source[offset..line_end].trim_end().len(),
+                        line,
+                    });
+                    consumed = line_end;
+                    handled = true;
+                }
             }
-        }
 
-        if !handled {
-            if value == ";" && !pending.as_ref().is_some_and(Pending::plsql) {
-                if let Some(statement) = pending.take() {
-                    result.push(statement.finish(source, offset));
-                }
-            } else {
-                let statement = pending.get_or_insert_with(|| Pending {
-                    start: offset,
-                    line,
-                    header: Vec::with_capacity(7),
-                });
-                if statement.header.len() < 7 {
-                    statement.header.push(if value.len() < 25 {
-                        value.to_ascii_uppercase()
-                    } else {
-                        String::new()
+            if !handled {
+                if value == ";"
+                    && pending.as_ref().is_none_or(|statement| {
+                        matches!(statement.terminator, Terminator::Semicolon)
+                    })
+                {
+                    completed = pending
+                        .take()
+                        .map(|statement| statement.finish(source, offset));
+                } else {
+                    pending.get_or_insert_with(|| Pending {
+                        start: offset,
+                        line,
+                        terminator: terminator(value, &source[end..]),
                     });
                 }
             }
+
+            let slice = &source[offset..consumed];
+            line += slice.bytes().filter(|&byte| byte == b'\n').count();
+            if let Some((_, tail)) = slice.rsplit_once('\n') {
+                at_line_start = tail.trim().is_empty();
+            } else {
+                at_line_start &= token.kind == Whitespace;
+            }
+            offset = consumed;
+            if completed.is_some() {
+                return completed;
+            }
         }
 
-        let slice = &source[offset..consumed];
-        line += slice.bytes().filter(|&byte| byte == b'\n').count();
-        if let Some((_, tail)) = slice.rsplit_once('\n') {
-            at_line_start = tail.trim().is_empty();
-        } else {
-            at_line_start &= token.kind == Whitespace;
-        }
-        offset = consumed;
-    }
-
-    if let Some(statement) = pending {
-        result.push(statement.finish(source, source.len()));
-    }
-    result
+        pending
+            .take()
+            .map(|statement| statement.finish(source, source.len()))
+    })
 }
 
 pub fn at_cursor(source: &str, byte: usize) -> Option<Statement> {
     let mut previous = None;
-    for statement in split(source) {
+    for statement in statements(source) {
         if statement.bytes.start > byte {
             return previous.or(Some(statement));
         }
@@ -416,11 +472,21 @@ pub fn bind_name(token: &str) -> String {
     }
 }
 
-pub fn substitute(text: &str, defines: &BTreeMap<String, String>) -> Result<String, String> {
+pub(crate) fn substitute<'a, E>(
+    text: &'a str,
+    defines: &mut BTreeMap<String, String>,
+    mut ask: impl FnMut(&str, usize) -> Result<String, E>,
+) -> Result<Cow<'a, str>, E> {
+    if !text.contains('&') {
+        return Ok(Cow::Borrowed(text));
+    }
     let mut expanded = String::with_capacity(text.len());
     let mut remaining = text;
+    let mut line = 0;
     while let Some(index) = remaining.find('&') {
-        expanded.push_str(&remaining[..index]);
+        let prefix = &remaining[..index];
+        expanded.push_str(prefix);
+        line += prefix.bytes().filter(|&byte| byte == b'\n').count();
         let after = &remaining[index + 1..];
         let variable = after.strip_prefix('&').unwrap_or(after);
         let len = prefix_len(variable, word_char);
@@ -430,16 +496,21 @@ pub fn substitute(text: &str, defines: &BTreeMap<String, String>) -> Result<Stri
             continue;
         }
         let name = variable[..len].to_ascii_uppercase();
-        let value = defines
-            .get(&name)
-            .ok_or_else(|| format!("Define &{name} before running the script."))?;
-        expanded.push_str(value);
+        if let Some(value) = defines.get(&name) {
+            expanded.push_str(value);
+        } else {
+            let value = ask(&name, line)?;
+            expanded.push_str(&value);
+            if after.starts_with('&') {
+                defines.insert(name, value);
+            }
+        }
         remaining = variable[len..]
             .strip_prefix('.')
             .unwrap_or(&variable[len..]);
     }
     expanded.push_str(remaining);
-    Ok(expanded)
+    Ok(Cow::Owned(expanded))
 }
 
 pub fn outline(text: &str) -> Vec<(usize, &str)> {
@@ -487,12 +558,45 @@ mod tests {
     }
 
     #[test]
-    fn substitutes_explicit_defines_without_recursive_expansion() {
-        let defines = BTreeMap::from([("OWNER".into(), "SCOTT".into()), ("X".into(), "&X".into())]);
+    fn substitutes_explicit_defines_without_recursive_expansion() -> Result<(), String> {
+        let mut defines =
+            BTreeMap::from([("OWNER".into(), "SCOTT".into()), ("X".into(), "&X".into())]);
+        let unexpected = |name: &str, _| Err(format!("Unexpected prompt for {name}."));
         assert_eq!(
-            substitute("&owner..EMP &&x", &defines).as_deref(),
-            Ok("SCOTT.EMP &X")
+            substitute("&owner..EMP &&x", &mut defines, unexpected)?,
+            "SCOTT.EMP &X"
         );
-        assert!(substitute("&missing", &defines).is_err());
+        assert!(substitute("&missing", &mut defines, unexpected).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn preserves_client_abbreviations_and_server_set_statements() {
+        let source = "set /* explanation\n continued */ transaction read only;\nset role none;\npro continue\nconnec credentials";
+        let statements = split(source);
+        assert_eq!(
+            statements
+                .iter()
+                .map(|statement| statement.command)
+                .collect::<Vec<_>>(),
+            [
+                Command::Sql,
+                Command::Sql,
+                Command::Prompt,
+                Command::Connect
+            ]
+        );
+        assert_eq!(statements[1].line, 3);
+        assert_eq!(statements[2].arguments(source), "continue");
+    }
+
+    #[test]
+    fn keeps_labelled_blocks_and_strips_with_query_terminators() {
+        let source = "<<outer_block>>\nBEGIN\n NULL;\nEND;\n/\nWITH FUNCTION f RETURN NUMBER IS\nBEGIN RETURN 1; END;\nSELECT f() FROM dual;\n/\nSELECT 2;";
+        let statements = split(source);
+        assert_eq!(statements.len(), 3);
+        assert!(statements[0].text(source).ends_with("END;"));
+        assert!(statements[1].text(source).ends_with("SELECT f() FROM dual"));
+        assert_eq!(statements[2].line, 10);
     }
 }
