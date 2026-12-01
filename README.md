@@ -21,6 +21,7 @@ Em **Session → Connect**, informe usuário, senha e destino. O diálogo aceita
 - **F9** abre o plano de execução. **F11** executa uma consulta rápida e **F12** abre o visualizador do objeto sob o cursor ou selecionado. **Esc** solicita cancelamento. O cancelamento é observado entre chamadas ao driver e durante a leitura dos resultados. A chamada em curso continua sujeita ao timeout.
 - **Commit** e **Rollback** operam na sessão interativa. Os scripts também aceitam `COMMIT` e `ROLLBACK`. O Oracle aplica suas próprias regras de commit implícito para DDL.
 - A lista de objetos oferece filtros por schema, nome e tipo. O visualizador exibe metadados, dependências, código-fonte e erros de compilação. Use **Load DDL** para abrir o script de um objeto.
+- **Table Transformation Helper** gera uma worksheet com a reconstrução e cópia de dados de uma tabela heap, com o nome da tabela de backup e verificações de contagem. Revise o DDL gerado antes de executar.
 - A grade pagina sem executar a consulta novamente. O menu **Grid** oferece cópia, exportação CSV/TSV, visualização transposta e geração de INSERTs. Valores longos têm uma prévia limitada.
 - Use **File → Workspace** para salvar abas e textos como um workspace. **Snapshot** oferece salvamento rápido e cópia entre instâncias. O aplicativo abre arquivos legados .oe-workspace e .oe-snapshot, com texto autosalvo e marcadores. O histórico persistente é opcional. O autosave local pode conter o texto das worksheets abertas. Em scripts com senhas literais, mantenha o autosave desabilitado ou conecte pelo diálogo.
 

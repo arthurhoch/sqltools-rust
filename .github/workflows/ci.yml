@@ -49,6 +49,7 @@ jobs:
           mkdir -p 'dist/SQLTools.app/Contents/MacOS' 'dist/SQLTools.app/Contents/Resources'
           cp target/release/sqltools-rust 'dist/SQLTools.app/Contents/MacOS/'
           cp packaging/macos/Info.plist 'dist/SQLTools.app/Contents/'
+          cp assets/SQLTools.icns 'dist/SQLTools.app/Contents/Resources/'
           cp LICENSE 'dist/SQLTools.app/Contents/Resources/'
           codesign --force --sign - 'dist/SQLTools.app'
           ditto -c -k --keepParent 'dist/SQLTools.app' "dist/sqltools-${{ matrix.package }}.zip"

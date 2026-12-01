@@ -206,10 +206,34 @@ enum ObjectAction {
     Describe(ObjectRef),
     Query(ObjectRef, bool),
     Ddl(ObjectRef),
+    Transform(ObjectRef),
     Draft(String, String),
 }
 
 impl App {
+    pub(super) fn transform_selected_table(&mut self) {
+        let table = self
+            .browser
+            .objects
+            .iter()
+            .find(|object| object.kind == "TABLE" && self.browser.selected.contains(&object.name))
+            .or_else(|| {
+                self.browser
+                    .details
+                    .as_ref()
+                    .map(|details| &details.object)
+                    .filter(|object| object.kind == "TABLE")
+            })
+            .cloned();
+        if let Some(table) = table {
+            self.object_action(ObjectAction::Transform(table));
+        } else {
+            self.browser.tab = SideTab::Objects;
+            self.show_browser = true;
+            self.notice("Select a table in the Object List.");
+        }
+    }
+
     pub(super) fn jump_to_error(&mut self, forward: bool) {
         let document = self.document_mut();
         let current = document.editor.line_column.0;
@@ -479,6 +503,10 @@ impl App {
                                 }
                                 if object.kind == "TABLE" {
                                     ui.separator();
+                                    if ui.button("Create Transformation Script").clicked() {
+                                        action = Some(ObjectAction::Transform(object.clone()));
+                                        ui.close();
+                                    }
                                     for (label, sql) in [
                                         (
                                             "Draft DROP",
@@ -525,6 +553,12 @@ impl App {
             }
             ObjectAction::Ddl(object) => {
                 self.submit(Task::Ddl(vec![object]), "Loading DDL");
+            }
+            ObjectAction::Transform(object) => {
+                self.submit(
+                    Task::TransformTable(object),
+                    "Preparing transformation script",
+                );
             }
             ObjectAction::Query(object, count) => {
                 let sql = if count {

@@ -186,6 +186,13 @@ impl Session {
                 cancel,
             )?)),
             Task::Ddl(objects) => self.extract_ddl(&objects, cancel, emit)?,
+            Task::TransformTable(object) => {
+                let text = objects::transformation_script(self.connection()?, &object, cancel)?;
+                emit(Event::Ddl {
+                    title: format!("Transform {}", object.name),
+                    text,
+                });
+            }
         }
         Ok(())
     }

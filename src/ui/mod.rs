@@ -95,6 +95,7 @@ enum Action {
     Cancel,
     Refresh,
     Extract,
+    TransformTable,
     RecycleBin,
     Format,
     Comment,
@@ -122,10 +123,19 @@ enum Action {
     GoTo,
     FindFiles,
     Complete,
+    Autocomplete,
     ShowSide(SideTab),
     ShowResults(ResultTab),
     Settings,
     About,
+    Help,
+}
+
+#[derive(Clone, Copy)]
+enum KeyPrefix {
+    Session,
+    Editor,
+    Files,
 }
 
 pub(super) struct App {
@@ -150,6 +160,7 @@ pub(super) struct App {
     show_results: bool,
     settings_open: bool,
     about_open: bool,
+    help_open: bool,
     find: FindDialog,
     jump: Option<usize>,
     pub(super) binds: Vec<(String, Bind)>,
@@ -159,6 +170,7 @@ pub(super) struct App {
     refresh_after_connect: bool,
     paste_pending: bool,
     icons: Icons,
+    key_prefix: Option<(KeyPrefix, Instant)>,
 }
 
 impl App {
@@ -199,6 +211,7 @@ impl App {
             show_results: true,
             settings_open: false,
             about_open: false,
+            help_open: false,
             find: FindDialog::default(),
             jump: None,
             binds: Vec::new(),
@@ -208,6 +221,7 @@ impl App {
             refresh_after_connect: false,
             paste_pending: false,
             icons: Icons::new(&context.egui_ctx),
+            key_prefix: None,
         };
         if paths.is_empty()
             && app.preferences.settings.autosave
@@ -603,6 +617,7 @@ impl App {
             }
             Action::Refresh => self.refresh_objects(),
             Action::Extract => self.extract_schema(),
+            Action::TransformTable => self.transform_selected_table(),
             Action::RecycleBin => {
                 self.show_results = true;
                 self.submit(Task::RecycleBin, "Loading recycle bin");
@@ -638,6 +653,9 @@ impl App {
             Action::About => {
                 self.about_open = true;
             }
+            Action::Help => {
+                self.help_open = true;
+            }
             Action::Format
             | Action::Comment
             | Action::Duplicate
@@ -652,7 +670,8 @@ impl App {
             | Action::Paste
             | Action::Undo
             | Action::Redo
-            | Action::Complete => self.editor_action(action, context),
+            | Action::Complete
+            | Action::Autocomplete => self.editor_action(action, context),
         }
     }
 
@@ -684,9 +703,14 @@ impl App {
             || self.confirm.is_some()
             || self.settings_open
             || self.about_open
+            || self.help_open
             || self.jump.is_some()
             || self.cell_view.is_some();
         if modal {
+            self.key_prefix = None;
+            return;
+        }
+        if self.keyboard_chord(context) {
             return;
         }
         let shortcuts = [
@@ -713,6 +737,11 @@ impl App {
             (Modifiers::SHIFT, Key::F3, Action::FindPrevious),
             (Modifiers::COMMAND, Key::R, Action::Redo),
             (Modifiers::COMMAND, Key::Space, Action::Complete),
+            (
+                Modifiers::COMMAND | Modifiers::SHIFT,
+                Key::Space,
+                Action::Autocomplete,
+            ),
             (Modifiers::CTRL, Key::Enter, Action::Run),
             (Modifiers::NONE, Key::F10, Action::Run),
             (Modifiers::ALT, Key::F10, Action::Run),
@@ -730,6 +759,7 @@ impl App {
             (Modifiers::NONE, Key::Escape, Action::Cancel),
             (Modifiers::CTRL, Key::F2, Action::ToggleBookmark),
             (Modifiers::NONE, Key::F2, Action::NextBookmark),
+            (Modifiers::NONE, Key::F1, Action::Help),
             (Modifiers::SHIFT, Key::F2, Action::PreviousBookmark),
             (
                 Modifiers::CTRL | Modifiers::SHIFT,
@@ -752,6 +782,56 @@ impl App {
                 self.action(action, context);
             }
         }
+    }
+}
+
+impl App {
+    fn keyboard_chord(&mut self, context: &Context) -> bool {
+        let prefix = self
+            .key_prefix
+            .filter(|(_, started)| started.elapsed() < Duration::from_secs(2));
+        if let Some((prefix, _)) = prefix {
+            let commands: &[(Key, Action)] = match prefix {
+                KeyPrefix::Session => &[
+                    (Key::C, Action::Connect),
+                    (Key::D, Action::Disconnect),
+                    (Key::E, Action::Ping),
+                    (Key::A, Action::Cancel),
+                    (Key::T, Action::Commit),
+                    (Key::R, Action::Rollback),
+                    (Key::O, Action::ReadOnly),
+                ],
+                KeyPrefix::Editor => &[(Key::Q, Action::Duplicate), (Key::E, Action::Format)],
+                KeyPrefix::Files => &[(Key::R, Action::Reload), (Key::S, Action::Settings)],
+            };
+            for &(key, action) in commands {
+                let pressed = context.input_mut(|input| {
+                    input.consume_key(Modifiers::NONE, key)
+                        || input.consume_key(Modifiers::CTRL, key)
+                });
+                if pressed {
+                    self.key_prefix = None;
+                    if self.enabled(action) {
+                        self.action(action, context);
+                    }
+                    return true;
+                }
+            }
+        } else {
+            self.key_prefix = None;
+        }
+        for (key, prefix) in [
+            (Key::D, KeyPrefix::Session),
+            (Key::K, KeyPrefix::Editor),
+            (Key::Q, KeyPrefix::Files),
+        ] {
+            if context.input_mut(|input| input.consume_key(Modifiers::CTRL, key)) {
+                self.key_prefix = Some((prefix, Instant::now()));
+                context.request_repaint_after(Duration::from_secs(2));
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -1045,6 +1125,7 @@ impl App {
                     &[
                         ("Refresh Objects", Action::Refresh),
                         ("Extract Schema DDL", Action::Extract),
+                        ("Table Transformation Helper…", Action::TransformTable),
                         ("Recycle Bin", Action::RecycleBin),
                         ("Settings…", Action::Settings),
                     ],
@@ -1063,7 +1144,14 @@ impl App {
                 self.active = active;
             });
             ui.menu_button("Help", |ui| {
-                self.menu_entries(ui, &context, &[("About SQLTools", Action::About)])
+                self.menu_entries(
+                    ui,
+                    &context,
+                    &[
+                        ("Help Topics      F1", Action::Help),
+                        ("About SQLTools", Action::About),
+                    ],
+                )
             });
         });
     }
@@ -1091,6 +1179,7 @@ impl App {
             | Action::Refresh
             | Action::Explain
             | Action::Extract
+            | Action::TransformTable
             | Action::QuickQuery
             | Action::QuickCount
             | Action::FindObject

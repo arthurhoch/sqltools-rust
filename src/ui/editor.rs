@@ -472,6 +472,10 @@ impl App {
     }
 
     pub(super) fn editor_action(&mut self, action: Action, context: &Context) {
+        if matches!(action, Action::Autocomplete) {
+            self.complete();
+            return;
+        }
         if matches!(action, Action::Complete) {
             let document = self.document();
             let range = completion_range(&document.sheet.text, document.editor.caret);

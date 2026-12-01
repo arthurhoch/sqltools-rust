@@ -40,6 +40,7 @@ impl App {
         self.find_dialog(context);
         self.find_files_dialog(context);
         self.goto_dialog(context);
+        self.help_dialog(context);
         if let Some((title, value)) = &self.cell_view {
             let mut open = true;
             egui::Window::new(title)
@@ -68,6 +69,43 @@ impl App {
                 ui.label("Based on SQLTools by Aleksey Kochetov and contributors.");
                 ui.label("Oracle thin driver shared with DB MCP.");
                 ui.label("GNU General Public License v3");
+            });
+    }
+
+    fn help_dialog(&mut self, context: &Context) {
+        egui::Window::new("SQLTools Help")
+            .open(&mut self.help_open)
+            .default_width(480.0)
+            .show(context, |ui| {
+                egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+                    ui.heading("Worksheet");
+                    egui::Grid::new("help-worksheet-shortcuts").striped(true).show(ui, |ui| {
+                        for (shortcut, action) in [
+                            ("F10 / Ctrl+Enter", "Execute the current statement"),
+                            ("F5", "Execute the worksheet or selection"),
+                            ("Ctrl+F5", "Execute from the cursor"),
+                            ("Ctrl+F10", "Execute and step"),
+                            ("F9", "Explain plan"),
+                            ("Esc", "Request cancellation"),
+                            ("F4 / Shift+F4", "Next / previous worksheet error"),
+                            ("F11 / Ctrl+F11", "Quick query / quick count"),
+                            ("F12 / Ctrl+F12", "Find object / load DDL"),
+                            ("F3 / Shift+F3", "Find next / previous"),
+                            ("Alt+3 / Alt+4", "Object List / Code Outline"),
+                        ] {
+                            ui.monospace(shortcut);
+                            ui.label(action);
+                            ui.end_row();
+                        }
+                    });
+                    ui.separator();
+                    ui.heading("SQL*Plus commands");
+                    ui.label("End an anonymous or stored PL/SQL block with a slash on its own line. Use Bind Variables to enter values for :name.");
+                    ui.label("REM, PROMPT, DEFINE, UNDEFINE, VAR, PRINT, EXEC, CONNECT, DISCONNECT, SET DEFINE, SET SERVEROUTPUT, SHOW USER");
+                    ui.separator();
+                    ui.heading("Workspaces");
+                    ui.label("Open .oe-workspace and .oe-snapshot files from File → Workspace. Save sessions with the current worksheet text using Workspace or Snapshot.");
+                });
             });
     }
 
@@ -413,26 +451,26 @@ impl App {
             Confirm::Reload => ("Reload worksheet", "Discard the editor changes and reload the file from disk?".into(), "Reload", false),
         };
         let mut choice = None;
-        egui::Window::new(title)
-            .collapsible(false)
-            .resizable(false)
-            .default_width(330.0)
-            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-            .show(context, |ui| {
-                ui.label(message);
-                ui.separator();
-                ui.horizontal(|ui| {
-                    if save && ui.button("Save").clicked() {
-                        choice = Some(1);
-                    }
-                    if ui.button(accept).clicked() {
-                        choice = Some(2);
-                    }
-                    if ui.button("Cancel").clicked() {
-                        choice = Some(0);
-                    }
-                });
+        let modal = egui::Modal::new(egui::Id::unique("confirm-sqltools")).show(context, |ui| {
+            ui.set_max_width(390.0);
+            ui.heading(title);
+            ui.label(message);
+            ui.separator();
+            ui.horizontal(|ui| {
+                if save && ui.button("Save").clicked() {
+                    choice = Some(1);
+                }
+                if ui.button(accept).clicked() {
+                    choice = Some(2);
+                }
+                if ui.button("Cancel").clicked() {
+                    choice = Some(0);
+                }
             });
+        });
+        if modal.should_close() {
+            choice = Some(0);
+        }
         let Some(choice) = choice else {
             return;
         };

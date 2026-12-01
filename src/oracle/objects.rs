@@ -270,3 +270,211 @@ pub(super) fn ddl(
         ))
     }
 }
+
+/// Draft a rebuild while leaving every change to the worksheet operator.
+pub(super) fn transformation_script(
+    connection: &Connection,
+    object: &ObjectRef,
+    cancel: &AtomicBool,
+) -> Result<String> {
+    use super::quote_identifier;
+    use std::fmt::Write;
+
+    if object.kind != "TABLE" {
+        return Err(Error::Input(
+            "Select a table to generate a transformation script.".into(),
+        ));
+    }
+    let owner = &object.owner;
+    let table = &object.name;
+    let binds: &[&dyn ToDbValue] = &[owner, table];
+    let supported: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM all_tables t
+         WHERE t.owner = :1 AND t.table_name = :2
+           AND t.iot_type IS NULL AND t.cluster_name IS NULL
+           AND t.nested = 'NO' AND t.temporary = 'N'
+           AND NOT EXISTS (SELECT 1 FROM all_external_tables e
+                          WHERE e.owner = t.owner AND e.table_name = t.table_name)
+           AND NOT EXISTS (SELECT 1 FROM all_tab_identity_cols i
+                          WHERE i.owner = t.owner AND i.table_name = t.table_name)",
+            binds,
+        )?
+        .get(0)?;
+    if supported != 1 {
+        return Err(Error::Input(
+            "The helper requires a permanent heap table without identity columns.".into(),
+        ));
+    }
+
+    let mut columns = Vec::new();
+    for row in connection.query(
+        "SELECT column_name FROM all_tab_cols WHERE owner = :1 AND table_name = :2
+         AND user_generated = 'YES' AND virtual_column = 'NO' ORDER BY internal_column_id",
+        binds,
+    )? {
+        check_cancel(cancel)?;
+        columns.push(quote_identifier(&row?.get::<String>(0)?));
+    }
+    if columns.is_empty() {
+        return Err(Error::Input("The table has no copyable columns.".into()));
+    }
+    let columns = columns.join(", ");
+
+    let original = object.identifier();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let backup = format!("SQLTOOLS_BAK_{}", &suffix[..14]).to_ascii_uppercase();
+    let backup_qualified = qualified_name(owner, &backup);
+    let mut script = String::new();
+    writeln!(script, "-- SQLTools Table Transformation Helper\n-- Review and edit the CREATE TABLE statement before running the steps.\n-- Pause writes to the table during the transformation.\n-- The original data remains in {backup_qualified}.\n")
+        .map_err(|_| Error::Driver("Could not assemble the transformation script."))?;
+    let mut rename = format!(
+        "LOCK TABLE {original} IN EXCLUSIVE MODE NOWAIT;\nALTER TABLE {original} RENAME TO {};\n",
+        quote_identifier(&backup)
+    );
+    let mut dependencies = String::new();
+
+    for row in connection.query(
+        "SELECT fk.owner, fk.table_name, fk.constraint_name
+         FROM all_constraints fk JOIN all_constraints parent
+         ON fk.r_owner = parent.owner AND fk.r_constraint_name = parent.constraint_name
+         WHERE parent.owner = :1 AND parent.table_name = :2
+         AND fk.constraint_type = 'R'
+         AND (fk.owner <> parent.owner OR fk.table_name <> parent.table_name)
+         ORDER BY fk.owner, fk.table_name, fk.constraint_name",
+        binds,
+    )? {
+        check_cancel(cancel)?;
+        let row = row?;
+        let fk = ObjectRef {
+            owner: row.get(0)?,
+            name: row.get(2)?,
+            kind: "REF_CONSTRAINT".into(),
+            status: String::new(),
+        };
+        let child = qualified_name(&fk.owner, &row.get::<String>(1)?);
+        rename.push_str(&format!(
+            "ALTER TABLE {child} DROP CONSTRAINT {};\n",
+            quote_identifier(&fk.name)
+        ));
+        dependencies.push_str(&ddl(connection, &fk, cancel)?);
+    }
+
+    for row in connection.query(
+        "SELECT constraint_name FROM all_constraints WHERE owner = :1 AND table_name = :2
+         AND constraint_type IN ('C', 'P', 'U', 'R') AND generated = 'USER NAME'
+         ORDER BY CASE constraint_type WHEN 'R' THEN 0 ELSE 1 END, constraint_name",
+        binds,
+    )? {
+        check_cancel(cancel)?;
+        let constraint = quote_identifier(&row?.get::<String>(0)?);
+        rename.push_str(&format!(
+            "ALTER TABLE {backup_qualified} DROP CONSTRAINT {constraint};\n"
+        ));
+    }
+
+    for row in connection.query(
+        "SELECT i.owner, i.index_name,
+                (SELECT COUNT(*) FROM all_constraints c
+                 WHERE c.owner = i.table_owner AND c.table_name = i.table_name
+                   AND c.index_owner = i.owner AND c.index_name = i.index_name) AS is_constraint
+         FROM all_indexes i WHERE i.table_owner = :1 AND i.table_name = :2
+           AND i.index_type <> 'LOB' AND i.generated = 'N'
+         ORDER BY i.owner, i.index_name",
+        binds,
+    )? {
+        check_cancel(cancel)?;
+        let row = row?;
+        let index = ObjectRef {
+            owner: row.get(0)?,
+            name: row.get(1)?,
+            kind: "INDEX".into(),
+            status: String::new(),
+        };
+        if row.get::<i64>(2)? == 0 {
+            rename.push_str(&format!("DROP INDEX {};\n", index.identifier()));
+            dependencies.push_str(&ddl(connection, &index, cancel)?);
+        }
+    }
+
+    for row in connection.query(
+        "SELECT owner, trigger_name FROM all_triggers WHERE table_owner = :1 AND table_name = :2 ORDER BY owner, trigger_name",
+        binds,
+    )? {
+        check_cancel(cancel)?;
+        let row = row?;
+        let trigger = ObjectRef { owner: row.get(0)?, name: row.get(1)?, kind: "TRIGGER".into(), status: String::new() };
+        rename.push_str(&format!("DROP TRIGGER {};\n", trigger.identifier()));
+        dependencies.push_str(&ddl(connection, &trigger, cancel)?);
+    }
+
+    let definition = ddl(connection, object, cancel)?;
+    script.push_str("PROMPT Rename the original table\n");
+    script.push_str(&rename);
+    script.push_str("\nPROMPT Create the new table\n");
+    script.push_str(&definition);
+    script.push_str(&format!("\nPROMPT Copy rows from the original table\nINSERT INTO {original} ({columns})\nSELECT {columns}\nFROM {backup_qualified};\nCOMMIT;\n\nPROMPT Restore dependent objects\n"));
+    script.push_str(&dependencies);
+    append_comments_and_grants(connection, object, cancel, &mut script)?;
+    script.push_str(&format!("\nPROMPT Verify source and destination row counts\nSELECT COUNT(*) AS backup_rows FROM {backup_qualified};\nSELECT COUNT(*) AS copied_rows FROM {original};\n"));
+    Ok(script)
+}
+
+fn append_comments_and_grants(
+    connection: &Connection,
+    object: &ObjectRef,
+    cancel: &AtomicBool,
+    script: &mut String,
+) -> Result<()> {
+    let binds: &[&dyn ToDbValue] = &[&object.owner, &object.name];
+    let name = object.identifier();
+    for (label, query) in [
+        (
+            "TABLE",
+            "SELECT NULL, comments FROM all_tab_comments WHERE owner = :1 AND table_name = :2 AND comments IS NOT NULL",
+        ),
+        (
+            "COLUMN",
+            "SELECT column_name, comments FROM all_col_comments WHERE owner = :1 AND table_name = :2 AND comments IS NOT NULL",
+        ),
+    ] {
+        for row in connection.query(query, binds)? {
+            check_cancel(cancel)?;
+            let row = row?;
+            let suffix = row
+                .get::<Option<String>>(0)?
+                .map_or_else(String::new, |column| {
+                    format!(".{}", super::quote_identifier(&column))
+                });
+            let comment = oracledb::enquote_literal(&row.get::<String>(1)?);
+            script.push_str(&format!(
+                "COMMENT ON {label} {name}{suffix} IS {comment};\n"
+            ));
+        }
+    }
+    for row in connection.query(
+        "SELECT DISTINCT grantee, privilege, grantable FROM all_tab_privs
+         WHERE table_schema = :1 AND table_name = :2 ORDER BY grantee, privilege",
+        binds,
+    )? {
+        check_cancel(cancel)?;
+        let row = row?;
+        let grantee: String = row.get(0)?;
+        let grantee = if grantee == "PUBLIC" {
+            grantee
+        } else {
+            super::quote_identifier(&grantee)
+        };
+        let privilege: String = row.get(1)?;
+        let grantable: String = row.get(2)?;
+        let option = if grantable == "YES" {
+            " WITH GRANT OPTION"
+        } else {
+            ""
+        };
+        script.push_str(&format!(
+            "GRANT {privilege} ON {name} TO {grantee}{option};\n"
+        ));
+    }
+    Ok(())
+}

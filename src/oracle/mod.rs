@@ -138,6 +138,7 @@ pub enum Task {
     Schemas,
     Describe(ObjectRef),
     Ddl(Vec<ObjectRef>),
+    TransformTable(ObjectRef),
     RecycleBin,
 }
 
@@ -329,6 +330,6 @@ pub fn qualified_name(owner: &str, name: &str) -> String {
     format!("{}.{}", quote_identifier(owner), quote_identifier(name))
 }
 
-fn quote_identifier(value: &str) -> String {
+pub(crate) fn quote_identifier(value: &str) -> String {
     format!("\"{}\"", value.replace('"', "\"\""))
 }

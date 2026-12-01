@@ -164,7 +164,7 @@ fn worksheet_session() -> Result<(), Box<dyn Error>> {
         .ok_or("Test table was absent from the object list")?;
     let details = invoke(&worker, Task::Describe(object.clone()))?;
     assert!(details.iter().any(|event| matches!(event, Event::Object(details) if details.sections.iter().any(|section| section.title == "Columns" && section.rows.len() == 2))));
-    let ddl = invoke(&worker, Task::Ddl(vec![object]))?;
+    let ddl = invoke(&worker, Task::Ddl(vec![object.clone()]))?;
     assert!(
         ddl.iter()
             .any(|event| matches!(event, Event::Ddl { text, .. } if text.contains(&name)))
@@ -173,6 +173,14 @@ fn worksheet_session() -> Result<(), Box<dyn Error>> {
     assert!(
         plan.iter()
             .any(|event| matches!(event, Event::Plan(plan) if !plan.rows.is_empty()))
+    );
+    let transformation = invoke(&worker, Task::TransformTable(object))?;
+    assert!(
+        transformation
+            .iter()
+            .any(|event| matches!(event, Event::Ddl { text, .. }
+        if text.contains("RENAME TO \"SQLTOOLS_BAK_") && text.contains("INSERT INTO")
+        && text.contains(&name)))
     );
 
     run(&worker, &format!("DROP TABLE {name} PURGE;"), 5)?;
