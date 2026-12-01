@@ -43,6 +43,6 @@ CI runs the integration test against a disposable Oracle Free service. For a loc
 cargo test --locked --test oracle_live -- --ignored
 ```
 
-See the [compatibility report](https://github.com/arthurhoch/sqltools-rust/blob/main/docs/compatibility.md) for the differences from SQLTools 2.0 and [release instructions](https://github.com/arthurhoch/sqltools-rust/blob/main/docs/releases.md) for publishing packages. The five [project skills](https://github.com/arthurhoch/sqltools-rust/tree/main/.agents/skills) come from DB MCP.
+The [compatibility report](https://github.com/arthurhoch/sqltools-rust/blob/main/docs/compatibility.md) covers differences from SQLTools 2.0. The [original TODO review](https://github.com/arthurhoch/sqltools-rust/blob/main/docs/original-todo.md) tracks items from the build 41 source archive. The [release instructions](https://github.com/arthurhoch/sqltools-rust/blob/main/docs/releases.md) describe publishing. The five [project skills](https://github.com/arthurhoch/sqltools-rust/tree/main/.agents/skills) come from DB MCP.
 
 SQLTools Rust is licensed under [GPLv3](LICENSE). The [original SQLTools](https://www.sqltools.net/sqltools.html) was written by Aleksey Kochetov and contributors.

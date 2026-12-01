@@ -1,20 +1,22 @@
 use std::{error::Error, time::Duration};
 
 use sqltools_rust::oracle::{
-    Bind, BindType, Cell, Credentials, Event, Grid, Profile, SessionInfo, Task, Transaction, Worker,
+    Bind, BindType, Cell, Credentials, Event, Grid, ObjectRef, Profile, SessionInfo, Task,
+    Transaction, Worker,
 };
 use zeroize::Zeroizing;
 
 fn invoke(worker: &Worker, task: Task) -> Result<Vec<Event>, Box<dyn Error>> {
     assert!(worker.submit(task, 1));
     let mut events = Vec::new();
+    let mut error = None;
     loop {
         let (id, event) = worker.events.recv_timeout(Duration::from_secs(60))?;
         assert_eq!(id, 1);
         match event {
-            Event::Finished => return Ok(events),
+            Event::Finished => return error.map_or(Ok(events), Err),
             Event::Error { line, message } => {
-                return Err(format!("Worksheet line {line:?}: {message}").into());
+                error.get_or_insert_with(|| format!("Worksheet line {line:?}: {message}").into());
             }
             event => events.push(event),
         }
@@ -335,5 +337,83 @@ fn worksheet_session() -> Result<(), Box<dyn Error>> {
 
     invoke(&worker, Task::Transaction(Transaction::Rollback))?;
     run(&worker, &format!("DROP TABLE {name} PURGE;"), 5)?;
+    nested_table_ddl(&worker)
+}
+
+fn nested_table_ddl(worker: &Worker) -> Result<(), Box<dyn Error>> {
+    let suffix = uuid::Uuid::new_v4().simple().to_string()[..12].to_ascii_uppercase();
+    let address = format!("ST_ADDRESS_{suffix}");
+    let collection = format!("ST_ADDRESSES_{suffix}");
+    let companies = format!("ST_COMPANIES_{suffix}");
+    let storage = format!("ST_OFFICES_{suffix}");
+    let fixtures = [
+        (
+            format!(
+                "CREATE TYPE {address} AS OBJECT (street VARCHAR2(100), city VARCHAR2(50), zip_code NUMBER);\n/"
+            ),
+            format!("DROP TYPE {address};"),
+        ),
+        (
+            format!("CREATE TYPE {collection} AS TABLE OF {address};\n/"),
+            format!("DROP TYPE {collection};"),
+        ),
+        (
+            format!(
+                "CREATE TABLE {companies} (id NUMBER, company_name VARCHAR2(50), offices {collection})\nNESTED TABLE offices STORE AS {storage};"
+            ),
+            format!("DROP TABLE {companies} PURGE;"),
+        ),
+    ];
+    let object = |name: &str, kind: &str| ObjectRef {
+        owner: "SQLTOOLS_TEST".into(),
+        name: name.into(),
+        kind: kind.into(),
+        status: "VALID".into(),
+    };
+    let mut cleanup = Vec::new();
+    let result = (|| -> Result<_, Box<dyn Error>> {
+        for (create, drop) in &fixtures {
+            run(worker, create, 5)
+                .map_err(|error| format!("Create nested table fixture: {error}"))?;
+            cleanup.push(drop);
+        }
+        let table = object(&companies, "TABLE");
+        let details = invoke(worker, Task::Describe(table.clone()))
+            .map_err(|error| format!("Describe nested table fixture: {error}"))?;
+        let ddl = invoke(
+            worker,
+            Task::Ddl(vec![object(&address, "TYPE"), table.clone()]),
+        )
+        .map_err(|error| format!("Extract nested table DDL: {error}"))?;
+        let refused = invoke(worker, Task::TransformTable(table))
+            .is_err_and(|error| error.to_string().contains("nested table columns"));
+        Ok((details, ddl, refused))
+    })();
+    let mut cleanup_result = Ok(());
+    for drop in cleanup.into_iter().rev() {
+        let result = run(worker, drop, 5)
+            .map(|_| ())
+            .map_err(|error| format!("Remove nested table fixture: {error}"));
+        cleanup_result = cleanup_result.and(result);
+    }
+    let (details, ddl, refused) = result?;
+    cleanup_result?;
+    assert!(details.iter().any(|event| matches!(
+        event,
+        Event::Object(details) if details.sections.iter().any(|section| {
+            section.title == "Nested Table Storage" && section.rows.first().is_some_and(|row| {
+                row[0].text() == "OFFICES" && row[1].text() == storage && row[3].text() == collection
+            })
+        })
+    )));
+    assert!(ddl.iter().any(|event| matches!(
+        event,
+        Event::Ddl { text, .. } if text.contains("NESTED TABLE") && text.contains("STORE AS")
+            && text.contains(&storage) && text.contains(&companies) && text.contains(&address)
+    )));
+    assert!(
+        refused,
+        "Rebuild draft accepted a table with nested storage"
+    );
     Ok(())
 }

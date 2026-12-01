@@ -261,17 +261,35 @@ impl Workspace {
 
     pub fn load(path: &Path) -> io::Result<Self> {
         let data = fs::read(path)?;
-        if data.starts_with(crate::legacy::WORKSPACE_SIGNATURE) {
-            return crate::legacy::read_workspace(path, &data);
+        Self::decode(path, &data)
+    }
+
+    pub(crate) fn clipboard_text(&self) -> io::Result<String> {
+        let mut records = Vec::new();
+        crate::legacy::write_workspace(self, None, &mut records)?;
+        if records.contains(&0) {
+            // Windows clipboard text is terminated by NUL.
+            return serde_json::to_string(self).map_err(io::Error::other);
         }
-        let json = std::str::from_utf8(&data).map_err(io::Error::other)?;
+        String::from_utf8(records).map_err(io::Error::other)
+    }
+
+    pub(crate) fn from_clipboard(text: &str) -> io::Result<Self> {
+        Self::decode(Path::new(""), text.as_bytes())
+    }
+
+    fn decode(path: &Path, data: &[u8]) -> io::Result<Self> {
+        if data.starts_with(crate::legacy::WORKSPACE_SIGNATURE) {
+            return crate::legacy::read_workspace(path, data);
+        }
+        let json = std::str::from_utf8(data).map_err(io::Error::other)?;
         Self::from_json(json)
     }
 
     pub fn save(&self, path: &Path) -> io::Result<()> {
         if crate::legacy::legacy_workspace(path) {
             write_atomic_with(path, |file| {
-                crate::legacy::write_workspace(self, path, file)
+                crate::legacy::write_workspace(self, Some(path), file)
             })
         } else {
             save_json(path, self)
@@ -541,6 +559,51 @@ mod tests {
         let restored = Workspace::load(&snapshot)?;
         assert!(restored.worksheets[0].modified);
         assert!(restored.worksheets[0].text.ends_with("-- unsaved"));
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_clipboard_round_trips_legacy_records_and_previous_json() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().canonicalize()?;
+        let saved = path.join("saved.sql");
+        let deleted = path.join("deleted.sql");
+        fs::write(&saved, "SELECT 1 FROM dual;\n")?;
+        fs::write(&deleted, "-- only editor copy\n")?;
+        let opened = Worksheet::open(saved.clone())?;
+        let orphan = Worksheet::open(deleted.clone())?;
+        fs::remove_file(deleted)?;
+        let mut draft = Worksheet::new("PROMPT Café\r\n".into());
+        draft.caret_line = Some(1);
+        draft.caret_column = Some(7);
+        let workspace = Workspace::new(2, vec![opened, orphan, draft]);
+
+        let copied = workspace.clipboard_text()?;
+        assert!(
+            copied
+                .as_bytes()
+                .starts_with(crate::legacy::WORKSPACE_SIGNATURE)
+        );
+        assert_eq!(copied.matches("{DAT}").count(), 2);
+        let pasted = Workspace::from_clipboard(&copied)?;
+        assert_eq!(pasted.active, 2);
+        assert_eq!(pasted.worksheets[0].path.as_deref(), Some(saved.as_path()));
+        assert_eq!(pasted.worksheets[0].text, "SELECT 1 FROM dual;\n");
+        assert!(pasted.worksheets[1].modified);
+        assert!(pasted.worksheets[1].path.is_none());
+        assert_eq!(pasted.worksheets[1].text, "-- only editor copy\n");
+        assert_eq!(pasted.worksheets[2].text, "PROMPT Café\r\n");
+        assert_eq!(pasted.worksheets[2].caret_column, Some(7));
+
+        let old = serde_json::to_string(&workspace)?;
+        assert_eq!(Workspace::from_clipboard(&old)?.active, 2);
+        let workspace = Workspace::new(0, vec![Worksheet::new("a\0b".into())]);
+        let copied = workspace.clipboard_text()?;
+        assert!(!copied.contains('\0'));
+        assert_eq!(
+            Workspace::from_clipboard(&copied)?.worksheets[0].text,
+            "a\0b"
+        );
         Ok(())
     }
 

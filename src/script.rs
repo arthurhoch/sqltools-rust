@@ -1,6 +1,10 @@
 //! Lexical worksheet operations. Oracle remains responsible for SQL parsing.
 
+mod outline;
+
 use std::{borrow::Cow, collections::BTreeMap, ops::Range};
+
+pub(crate) use outline::{OutlineItem, outline_items};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TokenKind {
@@ -314,20 +318,7 @@ fn terminator(first: &str, rest: &str) -> Terminator {
             Terminator::Semicolon
         }
     } else if first.eq_ignore_ascii_case("create") {
-        let kind = significant_tokens(rest).find(|next| {
-            ![
-                "OR",
-                "REPLACE",
-                "EDITIONABLE",
-                "NONEDITIONABLE",
-                "AND",
-                "COMPILE",
-                "FORCE",
-                "NOFORCE",
-            ]
-            .iter()
-            .any(|modifier| next.eq_ignore_ascii_case(modifier))
-        });
+        let kind = significant_tokens(rest).find(|next| !is_create_modifier(next));
         match kind {
             Some(kind) if kind.eq_ignore_ascii_case("java") => Terminator::Slash,
             Some(kind)
@@ -343,6 +334,21 @@ fn terminator(first: &str, rest: &str) -> Terminator {
     } else {
         Terminator::Semicolon
     }
+}
+
+fn is_create_modifier(word: &str) -> bool {
+    [
+        "OR",
+        "REPLACE",
+        "EDITIONABLE",
+        "NONEDITIONABLE",
+        "AND",
+        "COMPILE",
+        "FORCE",
+        "NOFORCE",
+    ]
+    .iter()
+    .any(|modifier| word.eq_ignore_ascii_case(modifier))
 }
 
 fn without_trailing_semicolon(text: &str) -> &str {
@@ -514,16 +520,11 @@ pub(crate) fn substitute<'a, E>(
 }
 
 pub fn outline(text: &str) -> Vec<(usize, &str)> {
-    text.lines()
-        .enumerate()
-        .filter_map(|(index, line)| {
-            let trimmed = line.trim();
-            let first = trimmed.split_whitespace().next()?.to_ascii_uppercase();
-            matches!(
-                first.as_str(),
-                "CREATE" | "PROCEDURE" | "FUNCTION" | "CURSOR" | "TYPE"
-            )
-            .then_some((index + 1, trimmed))
+    outline_items(text)
+        .into_iter()
+        .map(|item| {
+            let line = text[item.bytes].lines().next().unwrap_or_default();
+            (item.line, line.trim())
         })
         .collect()
 }

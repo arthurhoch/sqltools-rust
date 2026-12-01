@@ -1,0 +1,323 @@
+use std::{iter::Peekable, ops::Range};
+
+use super::{Command, Statement, TokenKind, is_create_modifier, statements, tokens};
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct OutlineItem {
+    pub line: usize,
+    pub bytes: Range<usize>,
+    pub depth: usize,
+    pub label: String,
+}
+
+pub(crate) fn outline_items(source: &str) -> Vec<OutlineItem> {
+    let mut items = Vec::new();
+    for statement in statements(source).filter(|statement| statement.command == Command::Sql) {
+        let mut header = outline_tokens(source, &statement).peekable();
+        let Some(first) = header.next().filter(|token| token.kind == TokenKind::Word) else {
+            continue;
+        };
+        let keyword = first.text.to_ascii_uppercase();
+        match keyword.as_str() {
+            "SELECT" | "WITH" | "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "CREATE" => {}
+            _ => continue,
+        }
+        let unit = if keyword == "CREATE" {
+            named_unit(&mut header)
+        } else {
+            None
+        };
+        let label = unit.as_ref().map_or_else(
+            || statement_excerpt(statement.text(source)),
+            |(kind, name)| format!("{kind} {name}"),
+        );
+        items.push(OutlineItem {
+            line: statement.line,
+            bytes: statement.bytes.clone(),
+            depth: 0,
+            label,
+        });
+        if unit.is_some() {
+            append_members(&mut header, &mut items);
+        }
+    }
+    items
+}
+
+fn statement_excerpt(source: &str) -> String {
+    let first_line = source.lines().next().unwrap_or_default().trim();
+    let mut excerpt: String = first_line.chars().take(120).collect();
+    if excerpt.len() < first_line.len() {
+        excerpt.push('…');
+    }
+    excerpt
+}
+
+struct OutlineToken<'a> {
+    text: &'a str,
+    kind: TokenKind,
+    line: usize,
+    bytes: Range<usize>,
+}
+
+impl OutlineToken<'_> {
+    fn word(&self, word: &str) -> bool {
+        self.kind == TokenKind::Word && self.text.eq_ignore_ascii_case(word)
+    }
+}
+
+fn outline_tokens<'a>(
+    source: &'a str,
+    statement: &Statement,
+) -> impl Iterator<Item = OutlineToken<'a>> {
+    let text = statement.text(source);
+    let start = statement.bytes.start;
+    let mut line = statement.line;
+    tokens(text).filter_map(move |token| {
+        let text = &text[token.bytes.clone()];
+        let token_line = line;
+        line += text.bytes().filter(|&byte| byte == b'\n').count();
+        (!matches!(token.kind, TokenKind::Comment | TokenKind::Whitespace)).then_some(
+            OutlineToken {
+                text,
+                kind: token.kind,
+                line: token_line,
+                bytes: start + token.bytes.start..start + token.bytes.end,
+            },
+        )
+    })
+}
+
+fn named_unit<'a>(
+    tokens: &mut Peekable<impl Iterator<Item = OutlineToken<'a>>>,
+) -> Option<(&'static str, String)> {
+    let object = tokens.find(|token| !is_create_modifier(token.text))?;
+    let kind = match object.text.to_ascii_uppercase().as_str() {
+        "PACKAGE" if tokens.next_if(|token| token.word("BODY")).is_some() => "PACKAGE BODY",
+        "TYPE" if tokens.next_if(|token| token.word("BODY")).is_some() => "TYPE BODY",
+        "PACKAGE" => "PACKAGE",
+        "TYPE" => "TYPE",
+        "PROCEDURE" => "PROCEDURE",
+        "FUNCTION" => "FUNCTION",
+        "TRIGGER" => "TRIGGER",
+        _ => return None,
+    };
+
+    if tokens.next_if(|token| token.word("IF")).is_some() {
+        tokens.next_if(|token| token.word("NOT"))?;
+        tokens.next_if(|token| token.word("EXISTS"))?;
+    }
+    let (name, _) = object_name(tokens)?;
+    Some((kind, name))
+}
+
+fn object_name<'a>(
+    tokens: &mut Peekable<impl Iterator<Item = OutlineToken<'a>>>,
+) -> Option<(String, usize)> {
+    let is_name =
+        |token: &OutlineToken<'_>| matches!(token.kind, TokenKind::Word | TokenKind::Identifier);
+    let first = tokens.next_if(is_name)?;
+    if tokens.next_if(|token| token.text == ".").is_some() {
+        let next = tokens.next_if(is_name)?;
+        Some((format!("{}.{}", first.text, next.text), next.bytes.end))
+    } else {
+        Some((first.text.to_owned(), first.bytes.end))
+    }
+}
+
+enum Scope {
+    RoutineDeclaration,
+    AnonymousDeclaration,
+    Executable,
+    Case,
+}
+
+fn append_members<'a>(
+    tokens: &mut Peekable<impl Iterator<Item = OutlineToken<'a>>>,
+    items: &mut Vec<OutlineItem>,
+) {
+    let mut scopes = Vec::new();
+    let mut declaration_boundary = false;
+    while let Some(token) = tokens.next() {
+        if declaration_boundary && token.kind == TokenKind::Word {
+            let keyword = token.text.to_ascii_uppercase();
+            if matches!(
+                keyword.as_str(),
+                "PROCEDURE" | "FUNCTION" | "CURSOR" | "TYPE"
+            ) && let Some((name, name_end)) = object_name(tokens)
+            {
+                let is_routine = matches!(keyword.as_str(), "PROCEDURE" | "FUNCTION");
+                let (header_end, has_body) = if is_routine {
+                    read_routine_header(tokens, name_end)
+                } else {
+                    (name_end, false)
+                };
+                if scopes
+                    .iter()
+                    .all(|scope| matches!(scope, Scope::RoutineDeclaration))
+                {
+                    items.push(OutlineItem {
+                        line: token.line,
+                        bytes: token.bytes.start..header_end,
+                        depth: scopes.len() + 1,
+                        label: format!("{keyword} {name}"),
+                    });
+                }
+                if has_body {
+                    scopes.push(Scope::RoutineDeclaration);
+                }
+                declaration_boundary = is_routine;
+                continue;
+            }
+        }
+
+        if token.word("DECLARE") {
+            scopes.push(Scope::AnonymousDeclaration);
+        } else if token.word("BEGIN") {
+            match scopes.last_mut() {
+                Some(scope @ (Scope::RoutineDeclaration | Scope::AnonymousDeclaration)) => {
+                    *scope = Scope::Executable;
+                }
+                _ => scopes.push(Scope::Executable),
+            }
+        } else if token.word("CASE") {
+            scopes.push(Scope::Case);
+        } else if token.word("END")
+            && tokens
+                .next_if(|next| next.word("IF") || next.word("LOOP"))
+                .is_none()
+        {
+            tokens.next_if(|next| next.word("CASE"));
+            scopes.pop();
+        }
+
+        declaration_boundary = matches!(token.text, ";" | "(" | ",")
+            || ["DECLARE", "IS", "AS", "MEMBER", "STATIC", "CONSTRUCTOR"]
+                .iter()
+                .any(|keyword| token.word(keyword));
+    }
+}
+
+fn read_routine_header<'a>(
+    tokens: &mut Peekable<impl Iterator<Item = OutlineToken<'a>>>,
+    mut end: usize,
+) -> (usize, bool) {
+    let mut parentheses = 0_usize;
+    while let Some(token) = tokens.next() {
+        end = token.bytes.end;
+        match token.text {
+            "(" => parentheses += 1,
+            ")" => parentheses = parentheses.saturating_sub(1),
+            ";" if parentheses == 0 => break,
+            _ if parentheses == 0 && (token.word("IS") || token.word("AS")) => {
+                let has_body = tokens
+                    .peek()
+                    .is_some_and(|next| !next.word("LANGUAGE") && !next.word("EXTERNAL"));
+                return (end, has_body);
+            }
+            _ => {}
+        }
+    }
+    (end, false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lists_top_level_dml_and_ignores_keywords_in_comments_and_q_quotes() {
+        let source = concat!(
+            "-- delete from ignored;\r\n",
+            "/*\r\nmerge into ignored;\r\n*/\r\n",
+            "select q'[\r\nprocedure fake; begin null; end;\r\n]' from dual;\r\n",
+            "with c as (select 1 from dual) select * from c;\r\n",
+            "insert into t values (1); update t set n = 2;\r\n",
+            "delete from t;\r\n",
+            "merge into t using dual on (t.n = 1) when matched then update set t.n = 2;",
+        );
+        let items = outline_items(source);
+        let starts: Vec<_> = items
+            .iter()
+            .map(|item| {
+                (
+                    item.line,
+                    source[item.bytes.clone()].split_whitespace().next(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            starts,
+            [
+                (5, Some("select")),
+                (8, Some("with")),
+                (9, Some("insert")),
+                (9, Some("update")),
+                (10, Some("delete")),
+                (11, Some("merge")),
+            ]
+        );
+        assert!(items.iter().all(|item| item.depth == 0));
+    }
+
+    #[test]
+    fn distinguishes_package_and_type_specifications_from_bodies() {
+        let source = concat!(
+            "create or replace\nnoneditionable /* modifier */ package\n",
+            "  \"Example Schema\".demo authid current_user as\n",
+            "  procedure write_value(p_amount number default 1);\nend;\n/\n",
+            "create or replace editionable package /* comment */ body demo as\n",
+            "  procedure write_value(p_amount number) is begin null; end;\nend;\n/\n",
+            "create type thing force as object (id number, member function detail return number);\n/\n",
+            "create or replace editionable type body thing as\n",
+            "  member function detail return number is begin return id; end;\nend;\n/\n",
+        );
+        let items = outline_items(source);
+        let headings: Vec<_> = items
+            .iter()
+            .map(|item| (item.depth, item.label.as_str()))
+            .collect();
+        assert_eq!(
+            headings,
+            [
+                (0, "PACKAGE \"Example Schema\".demo"),
+                (1, "PROCEDURE write_value"),
+                (0, "PACKAGE BODY demo"),
+                (1, "PROCEDURE write_value"),
+                (0, "TYPE thing"),
+                (1, "FUNCTION detail"),
+                (0, "TYPE BODY thing"),
+                (1, "FUNCTION detail"),
+            ]
+        );
+    }
+
+    #[test]
+    fn skips_anonymous_scopes_and_clears_for_an_empty_worksheet() {
+        let source = concat!(
+            "<<batch>>\ndeclare\n  procedure hidden is begin null; end;\n",
+            "begin delete from t; end;\n/\n",
+            "create package body p as\n",
+            "  procedure visible as\n    procedure helper is begin null; end;\n",
+            "  begin\n    declare\n      procedure hidden_inside is begin null; end;\n",
+            "    begin hidden_inside; end;\n  end;\n",
+            "  function other return number is begin return 1; end;\nend;\n/\n",
+            "select 1 from dual;",
+        );
+        let items = outline_items(source);
+        let labels: Vec<_> = items.iter().map(|item| item.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            [
+                "PACKAGE BODY p",
+                "PROCEDURE visible",
+                "PROCEDURE helper",
+                "FUNCTION other",
+                "select 1 from dual",
+            ]
+        );
+        assert_eq!(items[2].depth, 2);
+        assert!(outline_items("").is_empty());
+        assert!(outline_items("/* SELECT 1; */\n-- CREATE TYPE fake;").is_empty());
+    }
+}

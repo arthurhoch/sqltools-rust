@@ -66,15 +66,13 @@ impl Selection {
     }
 
     fn set(&mut self, area: &GridArea) {
-        if !area.rows.is_empty() && !area.columns.is_empty() {
-            self.anchor = Point {
-                row: area.rows.start,
-                column: area.columns.start,
-            };
-            self.focus = Point {
-                row: area.rows.end - 1,
-                column: area.columns.end - 1,
-            };
+        if !area.rows.is_empty() {
+            self.anchor.row = area.rows.start;
+            self.focus.row = area.rows.end - 1;
+        }
+        if !area.columns.is_empty() {
+            self.anchor.column = area.columns.start;
+            self.focus.column = area.columns.end - 1;
         }
     }
 
@@ -370,7 +368,7 @@ pub(super) fn show(
                 rows: 0..rows,
                 columns: column..column + 1,
             };
-            if hit.clicked() {
+            if hit.clicked() || (!view.transposed && hit.secondary_clicked()) {
                 ui.memory_mut(|memory| memory.request_focus(id));
                 state.selection.set(&area);
                 state.selection_explicit = true;
@@ -383,6 +381,7 @@ pub(super) fn show(
                 }
             }
             if !view.transposed {
+                hit.context_menu(|ui| headers_menu(ui, view, state));
                 hit.on_hover_text(&view.grid.columns[column].data_type);
             }
             let handle = Rect::from_min_max(pos2(rect.right() - 3.0, rect.top()), rect.max);
@@ -428,10 +427,13 @@ pub(super) fn show(
                 rows: row..row + 1,
                 columns: 0..columns,
             };
-            if hit.clicked() {
+            if hit.clicked() || (view.transposed && hit.secondary_clicked()) {
                 ui.memory_mut(|memory| memory.request_focus(id));
                 state.selection.set(&area);
                 state.selection_explicit = true;
+            }
+            if view.transposed {
+                hit.context_menu(|ui| headers_menu(ui, view, state));
             }
             if hit.drag_started() {
                 if view.transposed {
@@ -626,15 +628,19 @@ fn handle_cell(
             state.select_all(view);
             ui.close();
         }
-        if ui.button("Copy Headers").clicked() {
-            ui.ctx().copy_text(state.selected_headers(view));
-            ui.close();
-        }
-        if ui.button("Copy All Headers").clicked() {
-            ui.ctx().copy_text(view.column_list(&view.area()));
-            ui.close();
-        }
+        headers_menu(ui, view, state);
     });
+}
+
+fn headers_menu(ui: &mut Ui, view: GridView<'_>, state: &GridState) {
+    if ui.button("Copy Headers").clicked() {
+        ui.ctx().copy_text(state.selected_headers(view));
+        ui.close();
+    }
+    if ui.button("Copy All Headers").clicked() {
+        ui.ctx().copy_text(view.column_list(&view.area()));
+        ui.close();
+    }
 }
 
 fn preview_value(cell: &Cell) -> String {
@@ -857,6 +863,58 @@ mod tests {
         egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(640.0, 320.0))),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn copies_selected_and_all_headers_without_query_rows() {
+        let grid = result(0);
+        for transposed in [false, true] {
+            let context = ui_test_context();
+            let view = GridView {
+                grid: &grid,
+                transposed,
+            };
+            let mut state = GridState::default();
+            let options = OutputOptions {
+                format: GridFormat::PlainText,
+                headers: true,
+            };
+            let axis = if transposed { "row" } else { "column" };
+            let mut frame = |events| {
+                let mut header = None;
+                let input = egui::RawInput {
+                    events,
+                    ..frame_input()
+                };
+                let mut output = context.run_ui(input, |ui| {
+                    show(ui, "empty-grid", view, &mut state, options);
+                    let id = ui.make_persistent_id("empty-grid").with((axis, 1_usize));
+                    header = context.read_response(id);
+                });
+                output.textures_delta.clear();
+                header.expect("second header is visible")
+            };
+            let pos = frame(Vec::new()).rect.center();
+            frame(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Secondary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ]);
+            let header = frame(vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Secondary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }]);
+            assert!(header.context_menu_opened());
+            assert_eq!(state.selected_headers(view), "\"NAME\"");
+            state.select_all(view);
+            assert_eq!(state.selected_headers(view), "\"ID\", \"NAME\"");
         }
     }
 

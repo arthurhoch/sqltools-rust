@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     io::{self, Write},
     path::{Path, PathBuf},
     time::{Duration, UNIX_EPOCH},
@@ -192,21 +193,22 @@ fn decode_legacy_text(node: Node<'_, '_>, bytes: &[u8]) -> io::Result<(String, E
 
 pub(crate) fn write_workspace(
     workspace: &Workspace,
-    destination: &Path,
+    destination: Option<&Path>,
     output: &mut impl Write,
 ) -> io::Result<()> {
     use std::fmt::Write as _;
-    let base = destination.parent().unwrap_or_else(|| Path::new("."));
+    let base = destination.map(|path| path.parent().unwrap_or_else(|| Path::new(".")));
     for (index, sheet) in workspace.worksheets.iter().enumerate() {
-        let path = sheet
-            .path
-            .as_deref()
-            .map(|path| path.strip_prefix(base).unwrap_or(path))
-            .map_or_else(String::new, |path| path.to_string_lossy().into_owned());
+        let path = match (sheet.path.as_deref(), base) {
+            (None, _) => Cow::Borrowed(Path::new("")),
+            (Some(path), Some(base)) => Cow::Borrowed(path.strip_prefix(base).unwrap_or(path)),
+            (Some(path), None) if path.is_absolute() => Cow::Borrowed(path),
+            (Some(path), None) => Cow::Owned(std::path::absolute(path)?),
+        };
         let mut description = format!(
             "<File title=\"{}\" path=\"{}\" modified=\"{}\" active=\"{}\"",
             xml_attribute(sheet.title())?,
-            xml_attribute(&path)?,
+            xml_attribute(&path.to_string_lossy())?,
             u8::from(sheet.modified),
             u8::from(index == workspace.active),
         );
@@ -257,7 +259,7 @@ pub(crate) fn write_workspace(
         }
         description.push_str("</File>");
         write_record(output, "{DSC}", description.as_bytes())?;
-        if sheet.modified || sheet.path.is_none() {
+        if sheet.modified || sheet.path.is_none() || (destination.is_none() && !path.is_file()) {
             write_record(output, "{DAT}", sheet.text.as_bytes())?;
         }
     }
@@ -298,7 +300,11 @@ fn legacy_path(base: &Path, value: &str) -> Option<PathBuf> {
     if value.is_empty() {
         return None;
     }
-    let path = PathBuf::from(value.replace('\\', "/"));
+    let path = if cfg!(windows) {
+        PathBuf::from(value)
+    } else {
+        PathBuf::from(value.replace('\\', "/"))
+    };
     if path.is_absolute() {
         return Some(path);
     }

@@ -47,6 +47,7 @@ pub(super) struct Browser {
     pub selected: BTreeSet<String>,
     pub details: Option<ObjectDetails>,
     pub details_tab: usize,
+    outline: OutlineCache,
     folder: Option<PathBuf>,
     entries: Vec<PathBuf>,
 }
@@ -63,8 +64,26 @@ impl Default for Browser {
             selected: BTreeSet::new(),
             details: None,
             details_tab: 0,
+            outline: OutlineCache::default(),
             folder: None,
             entries: Vec::new(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct OutlineCache {
+    document: Option<u64>,
+    source: String,
+    items: Vec<crate::script::OutlineItem>,
+}
+
+impl OutlineCache {
+    fn update(&mut self, document: u64, source: &str) {
+        if self.document != Some(document) || self.source != source {
+            self.document = Some(document);
+            source.clone_into(&mut self.source);
+            self.items = crate::script::outline_items(source);
         }
     }
 }
@@ -640,24 +659,42 @@ impl App {
     }
 
     fn outline(&mut self, ui: &mut Ui) {
-        let mut goto = None;
-        let document = self.document();
-        let outline = crate::script::outline(&document.sheet.text);
-        if outline.is_empty() {
-            ui.label("No declarations in this worksheet.");
+        let document = &mut self.documents[self.active];
+        let text = &document.sheet.text;
+        self.browser.outline.update(document.id, text);
+        let items = &self.browser.outline.items;
+        if items.is_empty() {
+            ui.label("No statements or declarations in this outline.");
+            return;
         }
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            for (line, name) in outline {
-                if ui
-                    .selectable_label(false, format!("{line:>4}  {name}"))
-                    .clicked()
-                {
-                    goto = Some(line);
+        let row_height = ui.spacing().interact_size.y;
+        let mut target = None;
+        ui.push_id(document.id, |ui| {
+            egui::ScrollArea::vertical().show_rows(ui, row_height, items.len(), |ui, rows| {
+                for item in &items[rows] {
+                    let indent = "  ".repeat(item.depth);
+                    let label = format!("{:>4}  {indent}{}", item.line, item.label);
+                    let response = ui.add(egui::Button::selectable(false, label).truncate());
+                    if response
+                        .on_hover_ui(|ui| {
+                            ui.set_max_width(420.0);
+                            let source = text[item.bytes.clone()].trim_end();
+                            let mut excerpt: String = source.chars().take(600).collect();
+                            if excerpt.len() < source.len() {
+                                excerpt.push('…');
+                            }
+                            ui.monospace(excerpt);
+                        })
+                        .clicked()
+                    {
+                        target = Some((item.line, item.bytes.start));
+                    }
                 }
-            }
+            });
         });
-        if goto.is_some() {
-            self.document_mut().editor.goto = goto;
+        if let Some((line, offset)) = target {
+            document.editor.select_bytes(text, offset..offset);
+            document.editor.goto = Some(line);
         }
     }
 
@@ -1391,6 +1428,21 @@ fn grid_options(ui: &mut Ui, options: &mut OutputOptions) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn outline_cache_replaces_ranges_after_edits_and_tab_changes() {
+        let mut outline = OutlineCache::default();
+        outline.update(1, "select 1 from dual;");
+        assert_eq!(outline.items[0].bytes.start, 0);
+
+        outline.update(1, "-- ñ\nselect 1 from dual;");
+        assert_eq!(outline.items[0].bytes.start, "-- ñ\n".len());
+
+        outline.update(2, "delete from demo;");
+        assert_eq!(outline.items[0].label, "delete from demo");
+        outline.update(2, "");
+        assert!(outline.items.is_empty());
+    }
 
     #[test]
     fn fetching_preserves_early_rows_after_large_results() {

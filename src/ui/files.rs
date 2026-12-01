@@ -375,9 +375,9 @@ impl App {
     }
 
     pub(super) fn copy_workspace(&mut self, context: &Context) {
-        match serde_json::to_string(&self.snapshot()) {
-            Ok(json) => {
-                context.copy_text(json);
+        match self.snapshot().clipboard_text() {
+            Ok(text) => {
+                context.copy_text(text);
                 self.notice("Workspace copied.");
             }
             Err(error) => self.notice(format!("Could not copy workspace: {error}")),
@@ -406,7 +406,7 @@ impl App {
         });
         if let Some(text) = clipboard {
             self.paste_pending = false;
-            match Workspace::from_json(&text) {
+            match Workspace::from_clipboard(&text) {
                 Ok(workspace) => self.append_snapshot(workspace),
                 Err(error) => {
                     self.notice(format!("Clipboard does not contain a workspace: {error}"))

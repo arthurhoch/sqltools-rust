@@ -1,0 +1,20 @@
+# SQLTools 2.0 TODO review
+
+The reference is `SQLTools/ToDoNotes.txt` from the build 41 source archive. The table records the behavior of the 0.2.0 beta port and the work needed to close each group of items.
+
+| Area | Current behavior | Remaining work |
+| --- | --- | --- |
+| Outline | The visible panel caches the active worksheet's outline. It shows top-level SQL and package/type declarations, skips anonymous block internals, and jumps to the selected item. Tooltips show its source, and clearing the text clears the outline. | Retain the last valid outline during incomplete edits, add expandable package trees, and use source ranges for folding. |
+| SQL and PL/SQL formatting | Basic DML formatting and verbatim preservation of unsupported statement types. The lexer recognizes Oracle Q and NQ quotes. | Handle compound triggers, partial PL/SQL selections, resynchronization after unknown syntax, concatenation, and MERGE INSERT formatting. Add Shift access to format settings and options for SELECT continuation indentation and alias casing. The request to start PL/SQL comments on new lines differs from the inline comment examples in the original help. |
+| Editor | Shift+Tab unindents a regular selection, triple-click selects a line, Ctrl+K starts key chords, and F12 opens Object Viewer. | Add rectangular unindent, automatic bracket and quote closing and surrounding, Alt+Click Describe, Ctrl+K then Ctrl+F, template previews, SQL and text command help, and diff. |
+| Files and clipboard | Workspaces, snapshots, and clipboard transfers use the classic records. The clipboard accepts previous JSON, and Files lists directory contents. | Add an Open Files list that keeps unsaved edits available after external deletion, settings menus on panel backgrounds, a clipboard ring, and a drag payload preview. The Windows clipboard needs the original registered format for direct interop. |
+| Grid and cell viewer | Rectangular cell selection, row and column selection, and copying individual or all headers from empty results. The cell viewer shows selectable text. | Add search, sorting, disjoint selection, and a native preview for supported HTML and XML content. |
+| Object List and Viewer | The browser displays `ALL_*` metadata, including nested table storage. | Add full dictionary records in Properties, use `DBA_*` views when accessible, show table and index subpartitions, package signatures, named type members, CLOB options, and external tables. Show remote synonym targets from the local dictionary and make object names easy to copy. Extend help for Object List. |
+| DDL and object actions | Single-object DDL uses Oracle's `DBMS_METADATA`; object selection clears on refresh. | Check type declarations with `AUTHID CURRENT_USER`, Java comments and grants, database link DDL, CLOB `CACHE` and external table clauses, and local indexes without redundant partition lists. Export dependencies in creation order. Name commands for selected objects and refresh selection after successful drops. |
+| Session and recycle bin | One worker owns the Oracle session. Session statistics have a toggle, and cancellation stops at driver boundaries. | Share descriptor resolution across the viewer and completion within that session, add configurable statistics, and aggregate recycle bin partition space in blocks. Immediate abandonment of an active Oracle call requires cancellation support in the driver. |
+
+## Original test material
+
+- `SQLTools/TestScripts` contains SQL and expected `.good` output for SELECT, INSERT, UPDATE, DELETE, MERGE, and PL/SQL. The PL/SQL formatter help describes selecting a fragment, including when to preserve the original indentation and text.
+- `SQLTools/TestScripts/NAMED_TYPES_TEST.sql` contains the `ADDRESS_TYPE`, `ADDRESS_TABLE`, and `COMPANIES` example for nested tables. The original TODO references a `NESTED_TABLE_TEST` workspace.
+- The archive lacks the referenced `outlining.sql` and the numbered resynchronization specification for §15. The original syntax and formatter source and the bundled help provide other test material.

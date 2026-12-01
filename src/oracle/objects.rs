@@ -157,6 +157,21 @@ pub(super) fn describe(
         }
     }
 
+    if object.kind == "TABLE" {
+        let storage = query_grid(
+            connection,
+            "Nested Table Storage",
+            "SELECT parent_table_column, table_name, table_type_owner, table_type_name, storage_spec, return_type
+             FROM all_nested_tables WHERE owner = :1 AND parent_table_name = :2
+             ORDER BY parent_table_column, table_name",
+            args,
+            cancel,
+        )?;
+        if !storage.rows.is_empty() {
+            sections.push(storage);
+        }
+    }
+
     if object.kind == "SYNONYM" {
         sections.push(query_grid(
             connection, "Target",
@@ -229,7 +244,26 @@ pub(super) fn ddl(
     cancel: &AtomicBool,
 ) -> Result<String> {
     check_cancel(cancel)?;
-    let kind = object.kind.replace(' ', "_");
+    let kind = match object.kind.as_str() {
+        "DATABASE LINK" => "DB_LINK".to_owned(),
+        "PACKAGE" => "PACKAGE_SPEC".to_owned(),
+        "TYPE" => "TYPE_SPEC".to_owned(),
+        "CONSTRAINT" => {
+            let constraint_type: String = connection
+                .query_row(
+                    "SELECT constraint_type FROM all_constraints WHERE owner = :1 AND constraint_name = :2",
+                    &[&object.owner, &object.name],
+                )?
+                .get(0)?;
+            check_cancel(cancel)?;
+            if constraint_type == "R" {
+                "REF_CONSTRAINT".into()
+            } else {
+                "CONSTRAINT".into()
+            }
+        }
+        other => other.replace(' ', "_"),
+    };
     let query = "SELECT DBMS_METADATA.GET_DDL(:1, :2, :3) FROM dual";
     let mut row = connection
         .statement(query)?
@@ -296,6 +330,8 @@ pub(super) fn transformation_script(
            AND t.nested = 'NO' AND t.temporary = 'N'
            AND NOT EXISTS (SELECT 1 FROM all_external_tables e
                           WHERE e.owner = t.owner AND e.table_name = t.table_name)
+           AND NOT EXISTS (SELECT 1 FROM all_nested_tables n
+                          WHERE n.owner = t.owner AND n.parent_table_name = t.table_name)
            AND NOT EXISTS (SELECT 1 FROM all_tab_identity_cols i
                           WHERE i.owner = t.owner AND i.table_name = t.table_name)",
             binds,
@@ -303,7 +339,8 @@ pub(super) fn transformation_script(
         .get(0)?;
     if supported != 1 {
         return Err(Error::Input(
-            "The helper requires a permanent heap table without identity columns.".into(),
+            "The helper requires a permanent heap table without identity or nested table columns."
+                .into(),
         ));
     }
 
