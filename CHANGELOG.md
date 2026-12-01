@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Restored Cascade, horizontal and vertical tiling, Open Files, worksheet switching, and workbook tab context menus.
+- Added search, stable sorting, and disjoint record selection to query results. Copy and export follow the displayed order. The Cell Viewer previews text-oriented HTML and XML locally.
+- Added a token-aware formatter for common SQL and PL/SQL constructs, including compound triggers and complete statements selected inside a PL/SQL unit. Formatting preferences are available through Text/Format.
+- Added the Properties panel, package members and overloads, table and index partition metadata, type attributes, and LOB storage details to Object Viewer.
+
 ## 0.2.0-beta.1
 
 - Added rectangular worksheet selections and editing, a split worksheet view, and the corresponding classic key bindings.

@@ -1,3 +1,5 @@
+mod cell_preview;
+
 use std::{path::PathBuf, sync::mpsc, thread};
 
 use eframe::egui::{self, Context, Key, RichText, Ui};
@@ -9,7 +11,7 @@ use crate::{
     workspace,
 };
 
-use super::{App, Confirm, ResultTab, apply_style, editor};
+use super::{Action, App, Confirm, ResultTab, apply_style, editor};
 
 #[derive(Default)]
 pub(super) struct ConnectDialog {
@@ -40,26 +42,15 @@ impl App {
         }
         self.confirm_dialog(context);
         self.settings_dialog(context);
+        self.format_settings_dialog(context);
         self.find_dialog(context);
         self.find_files_dialog(context);
         self.goto_dialog(context);
         self.help_dialog(context);
-        if let Some((title, value)) = &self.cell_view {
-            let mut open = true;
-            egui::Window::new(title)
-                .open(&mut open)
-                .default_width(560.0)
-                .show(context, |ui| {
-                    if ui.button("Copy").clicked() {
-                        context.copy_text(value.clone());
-                    }
-                    egui::ScrollArea::both().max_height(350.0).show(ui, |ui| {
-                        ui.add(egui::Label::new(RichText::new(value).monospace()).selectable(true));
-                    });
-                });
-            if !open {
-                self.cell_view = None;
-            }
+        if let Some((title, value)) = &self.cell_view
+            && !cell_preview::show(context, title, value)
+        {
+            self.cell_view = None;
         }
         egui::Window::new("About SQLTools")
             .open(&mut self.about_open)
@@ -73,6 +64,56 @@ impl App {
                 ui.label("Oracle thin driver shared with DB MCP.");
                 ui.label("GNU General Public License v3");
             });
+    }
+
+    fn format_settings_dialog(&mut self, context: &Context) {
+        let Some(options) = &mut self.format_options else {
+            return;
+        };
+        let mut apply = None;
+        let mut cancel = false;
+        let modal = egui::Modal::new(egui::Id::unique("sql-format-settings")).show(context, |ui| {
+            ui.heading("SQL and PL/SQL Format Settings");
+            ui.add(egui::Slider::new(&mut options.indent_width, 1..=8).text("Indent width"));
+            ui.add(egui::Slider::new(&mut options.line_width, 40..=240).text("Line width"));
+            ui.add(
+                egui::Slider::new(&mut options.items_per_row, 1..=16).text("List items per line"),
+            );
+            ui.checkbox(
+                &mut options.linked_merge_lists,
+                "Align MERGE INSERT column and value lists",
+            );
+            ui.checkbox(
+                &mut options.keep_first_projection_inline,
+                "Keep the first SELECT item on the first line",
+            );
+            ui.checkbox(
+                &mut options.lowercase_aliases,
+                "Lowercase explicit unquoted aliases",
+            );
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button("Format").clicked() {
+                    apply = Some(true);
+                }
+                if ui.button("Save Settings").clicked() {
+                    apply = Some(false);
+                }
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+        if let Some(format) = apply {
+            self.preferences.settings.formatting = *options;
+            self.format_options = None;
+            self.persist_preferences();
+            if format {
+                self.editor_action(Action::Format, context);
+            }
+        } else if cancel || modal.should_close() {
+            self.format_options = None;
+        }
     }
 
     fn substitution_dialog(&mut self, context: &Context) {
@@ -487,6 +528,12 @@ impl App {
         };
         let (title, message, accept, save) = match confirm {
             Confirm::Close(index) => ("Close worksheet", format!("Save changes to {}?", self.documents[index].name()), "Discard", true),
+            Confirm::CloseWorksheets(keep) => (
+                if keep.is_some() { "Close other worksheets" } else { "Close all worksheets" },
+                "Save changes to the worksheets being closed?".into(),
+                "Discard",
+                true,
+            ),
             Confirm::Exit if self.job.is_some() => ("Exit SQLTools", "An Oracle call is still running. Its outcome may be unknown.".into(), "Exit", false),
             Confirm::Exit if self.session.pending_transaction => ("Exit SQLTools", "The open Oracle transaction will be rolled back on disconnect.".into(), "Exit", false),
             Confirm::Exit => ("Exit SQLTools", "Save modified worksheets before exiting?".into(), "Exit", true),
@@ -529,6 +576,7 @@ impl App {
         if choice == 1 {
             let saved = match confirm {
                 Confirm::Close(index) => self.save_file(index, false),
+                Confirm::CloseWorksheets(keep) => self.save_worksheets(keep),
                 _ => self.save_all(),
             };
             if !saved {
@@ -537,6 +585,7 @@ impl App {
         }
         match confirm {
             Confirm::Close(index) => self.close_document(index),
+            Confirm::CloseWorksheets(keep) => self.close_worksheets(keep),
             Confirm::Exit => self.exit(context),
             Confirm::Disconnect => {
                 self.submit(Task::Disconnect, "Disconnecting");

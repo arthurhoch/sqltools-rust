@@ -1,8 +1,8 @@
 use std::{error::Error, time::Duration};
 
 use sqltools_rust::oracle::{
-    Bind, BindType, Cell, Credentials, Event, Grid, ObjectRef, Profile, SessionInfo, Task,
-    Transaction, Worker,
+    Bind, BindType, Cell, Credentials, Event, Grid, ObjectDetails, ObjectRef, Profile, SessionInfo,
+    Task, Transaction, Worker,
 };
 use sqltools_rust::script::{TokenKind, tokens};
 use zeroize::Zeroizing;
@@ -158,9 +158,7 @@ fn substitution_resumes_same_script_and_cancellation_releases_the_worker()
     Ok(())
 }
 
-#[test]
-#[ignore = "requires the disposable Oracle Free service configured in GitHub Actions"]
-fn worksheet_session() -> Result<(), Box<dyn Error>> {
+fn connected_worker() -> Result<Worker, Box<dyn Error>> {
     let port = std::env::var("SQLTOOLS_TEST_PORT")?.parse()?;
     let password = Zeroizing::new(std::env::var("SQLTOOLS_TEST_PASSWORD")?);
     let profile = Profile {
@@ -179,6 +177,72 @@ fn worksheet_session() -> Result<(), Box<dyn Error>> {
         },
     )?;
     assert_eq!(status(&session)?.schema, "SQLTOOLS_TEST");
+    Ok(worker)
+}
+
+fn test_object(name: &str, kind: &str) -> ObjectRef {
+    ObjectRef {
+        owner: "SQLTOOLS_TEST".into(),
+        name: name.into(),
+        kind: kind.into(),
+        status: "VALID".into(),
+    }
+}
+
+fn describe(worker: &Worker, object: ObjectRef) -> Result<ObjectDetails, Box<dyn Error>> {
+    invoke(worker, Task::Describe(object))?
+        .into_iter()
+        .find_map(|event| match event {
+            Event::Object(details) => Some(details),
+            _ => None,
+        })
+        .ok_or_else(|| "Object details were absent".into())
+}
+
+fn section<'a>(details: &'a ObjectDetails, title: &str) -> Result<&'a Grid, Box<dyn Error>> {
+    details
+        .sections
+        .iter()
+        .find(|section| section.title == title)
+        .ok_or_else(|| format!("Object section {title} was absent").into())
+}
+
+fn column(grid: &Grid, name: &str) -> Result<usize, Box<dyn Error>> {
+    grid.columns
+        .iter()
+        .position(|column| column.name == name)
+        .ok_or_else(|| format!("Catalog field {name} was absent").into())
+}
+
+fn with_fixtures<T>(
+    worker: &Worker,
+    fixtures: &[(String, String)],
+    inspect: impl FnOnce() -> Result<T, Box<dyn Error>>,
+) -> Result<T, Box<dyn Error>> {
+    let mut cleanup = Vec::new();
+    let result = (|| {
+        for (create, drop) in fixtures {
+            run(worker, create, 5).map_err(|error| format!("Create Oracle fixture: {error}"))?;
+            cleanup.push(drop);
+        }
+        inspect()
+    })();
+    let mut cleanup_result = Ok(());
+    for drop in cleanup.into_iter().rev() {
+        let result = run(worker, drop, 5)
+            .map(|_| ())
+            .map_err(|error| format!("Remove Oracle fixture: {error}"));
+        cleanup_result = cleanup_result.and(result);
+    }
+    let value = result?;
+    cleanup_result?;
+    Ok(value)
+}
+
+#[test]
+#[ignore = "requires the disposable Oracle Free service configured in GitHub Actions"]
+fn worksheet_session() -> Result<(), Box<dyn Error>> {
+    let worker = connected_worker()?;
     let context = run(
         &worker,
         "SET DEFINE ON\nSELECT '&_USER', '&_CONNECT_IDENTIFIER', SYS_CONTEXT('USERENV', 'INSTANCE_NAME') FROM dual;\nSET DEFINE OFF",
@@ -356,6 +420,241 @@ fn worksheet_session() -> Result<(), Box<dyn Error>> {
     nested_table_ddl(&worker)
 }
 
+#[test]
+#[ignore = "requires the disposable Oracle Free service configured in GitHub Actions"]
+fn browser_lists_table_and_index_partitions() -> Result<(), Box<dyn Error>> {
+    let worker = connected_worker()?;
+    let suffix = uuid::Uuid::new_v4().simple().to_string()[..12].to_ascii_uppercase();
+    let table_name = format!("ST_PART_{suffix}");
+    let index_name = format!("ST_PART_IDX_{suffix}");
+    let fixtures = [
+        (
+            format!(
+                "CREATE TABLE {table_name} (id NUMBER, region VARCHAR2(8))
+                 PARTITION BY RANGE (id) SUBPARTITION BY LIST (region)
+                 (PARTITION P_LOW VALUES LESS THAN (100)
+                    (SUBPARTITION P_LOW_N VALUES ('N'), SUBPARTITION P_LOW_OTHER VALUES (DEFAULT)),
+                  PARTITION P_HIGH VALUES LESS THAN (MAXVALUE)
+                    (SUBPARTITION P_HIGH_N VALUES ('N'), SUBPARTITION P_HIGH_OTHER VALUES (DEFAULT)));"
+            ),
+            format!("DROP TABLE {table_name} PURGE;"),
+        ),
+        (
+            format!("CREATE INDEX {index_name} ON {table_name}(id) LOCAL;"),
+            format!("DROP INDEX {index_name};"),
+        ),
+    ];
+    let (table, index) = with_fixtures(&worker, &fixtures, || {
+        let table = describe(&worker, test_object(&table_name, "TABLE"))
+            .map_err(|error| format!("Describe partitioned table: {error}"))?;
+        let index = describe(&worker, test_object(&index_name, "INDEX"))
+            .map_err(|error| format!("Describe partitioned index: {error}"))?;
+        Ok((table, index))
+    })?;
+
+    assert!(
+        table
+            .properties
+            .iter()
+            .any(|(field, value)| { field == "TABLE_NAME" && value.text() == table_name })
+    );
+    for property in ["TABLESPACE_NAME", "PCT_FREE", "NESTED", "PARTITIONED"] {
+        assert!(table.properties.iter().any(|(field, _)| field == property));
+    }
+    assert!(
+        index
+            .properties
+            .iter()
+            .any(|(field, value)| { field == "INDEX_NAME" && value.text() == index_name })
+    );
+
+    let partitioning = section(&table, "Partitioning")?;
+    assert!(partitioning.rows[0][column(partitioning, "PARTITIONING_TYPE")?].text() == "RANGE");
+    assert!(partitioning.rows[0][column(partitioning, "SUBPARTITIONING_TYPE")?].text() == "LIST");
+    let partitioning = section(&index, "Partitioning")?;
+    assert!(partitioning.rows[0][column(partitioning, "LOCALITY")?].text() == "LOCAL");
+
+    for details in [&table, &index] {
+        let partitions = section(details, "Partitions")?;
+        let child = section(details, "Subpartitions")?;
+        let parent_name = column(partitions, "PARTITION_NAME")?;
+        let child_parent = column(child, "PARTITION_NAME")?;
+        let child_name = column(child, "SUBPARTITION_NAME")?;
+        assert_eq!(partitions.rows.len(), 2);
+        assert_eq!(child.rows.len(), 4);
+        for parent in &partitions.rows {
+            assert_eq!(
+                child
+                    .rows
+                    .iter()
+                    .filter(|row| row[child_parent] == parent[parent_name]
+                        && row[child_name] != Cell::Null)
+                    .count(),
+                2
+            );
+        }
+    }
+    let partitions = section(&table, "Partitions")?;
+    let high_value = column(partitions, "HIGH_VALUE")?;
+    assert!(
+        partitions
+            .rows
+            .iter()
+            .any(|row| row[high_value].text().contains("MAXVALUE"))
+    );
+    for (title, expected) in [("Partition Key", "ID"), ("Subpartition Key", "REGION")] {
+        let key = section(&table, title)?;
+        let name = column(key, "COLUMN_NAME")?;
+        assert!(
+            key.rows
+                .first()
+                .is_some_and(|row| row[name].text() == expected)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the disposable Oracle Free service configured in GitHub Actions"]
+fn browser_resolves_remote_synonym_from_local_catalog() -> Result<(), Box<dyn Error>> {
+    let worker = connected_worker()?;
+    let suffix = uuid::Uuid::new_v4().simple().to_string()[..12].to_ascii_uppercase();
+    let synonym = format!("ST_SYN_{suffix}");
+    let link = format!("ST_HIDDEN_{suffix}.INVALID");
+    let fixtures = [(
+        format!("CREATE SYNONYM {synonym} FOR REMOTE_OWNER.REMOTE_TABLE@{link};"),
+        format!("DROP SYNONYM {synonym};"),
+    )];
+    let details = with_fixtures(&worker, &fixtures, || {
+        describe(&worker, test_object(&synonym, "SYNONYM"))
+            .map_err(|error| format!("Describe remote synonym: {error}").into())
+    })?;
+    let target = section(&details, "Target")?;
+    assert_eq!(target.rows.len(), 1);
+    assert!(target.rows[0][column(target, "DB_LINK")?].text() == link);
+    let dependencies = section(&details, "Dependencies")?;
+    let owner = column(dependencies, "REFERENCED_OWNER")?;
+    let name = column(dependencies, "REFERENCED_NAME")?;
+    let link_column = column(dependencies, "REFERENCED_LINK_NAME")?;
+    assert_eq!(
+        dependencies
+            .rows
+            .iter()
+            .filter(|row| row[owner].text() == "REMOTE_OWNER"
+                && row[name].text() == "REMOTE_TABLE"
+                && row[link_column].text() == link)
+            .count(),
+        1
+    );
+    assert!(section(&details, "References")?.rows.is_empty());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the disposable Oracle Free service configured in GitHub Actions"]
+fn browser_keeps_package_overloads_and_argument_metadata() -> Result<(), Box<dyn Error>> {
+    let worker = connected_worker()?;
+    let suffix = uuid::Uuid::new_v4().simple().to_string()[..12].to_ascii_uppercase();
+    let package = format!("ST_PKG_{suffix}");
+    let fixtures = [(
+        format!(
+            "CREATE PACKAGE {package} AUTHID CURRENT_USER AS
+               PROCEDURE ping;
+               FUNCTION pick(value NUMBER, step NUMBER DEFAULT 1) RETURN NUMBER;
+               FUNCTION pick(value VARCHAR2) RETURN VARCHAR2;
+               PROCEDURE fill(value OUT NUMBER);
+             END;\n/"
+        ),
+        format!("DROP PACKAGE {package};"),
+    )];
+    let details = with_fixtures(&worker, &fixtures, || {
+        describe(&worker, test_object(&package, "PACKAGE"))
+            .map_err(|error| format!("Describe overloaded package: {error}").into())
+    })?;
+    assert!(
+        details
+            .properties
+            .iter()
+            .any(|(field, value)| { field == "AUTHID" && value.text() == "CURRENT_USER" })
+    );
+    assert!(
+        details
+            .package_members
+            .iter()
+            .any(|member| member.name == "PING" && member.arguments.is_empty())
+    );
+    let overloads: Vec<_> = details
+        .package_members
+        .iter()
+        .filter(|member| member.name == "PICK")
+        .collect();
+    assert_eq!(overloads.len(), 2);
+    assert_ne!(overloads[0].subprogram_id, overloads[1].subprogram_id);
+    assert!(overloads.iter().all(|member| member.overload.is_some()));
+    for data_type in ["NUMBER", "VARCHAR2"] {
+        assert!(
+            overloads
+                .iter()
+                .any(|member| member.arguments.iter().any(|argument| {
+                    argument.position == 0
+                        && argument.name.is_none()
+                        && argument.data_type == data_type
+                }))
+        );
+    }
+    assert!(overloads.iter().any(|member| {
+        member
+            .arguments
+            .iter()
+            .any(|argument| argument.name.as_deref() == Some("STEP") && argument.defaulted)
+    }));
+    assert!(details.package_members.iter().any(|member| {
+        member.name == "FILL"
+            && member
+                .arguments
+                .iter()
+                .any(|argument| argument.direction == "OUT")
+    }));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the disposable Oracle Free service configured in GitHub Actions"]
+fn browser_and_ddl_preserve_clob_cache_storage() -> Result<(), Box<dyn Error>> {
+    let worker = connected_worker()?;
+    let suffix = uuid::Uuid::new_v4().simple().to_string()[..12].to_ascii_uppercase();
+    let table_name = format!("ST_CLOB_{suffix}");
+    let fixtures = [(
+        format!("CREATE TABLE {table_name} (id NUMBER, notes CLOB) LOB (notes) STORE AS (CACHE);"),
+        format!("DROP TABLE {table_name} PURGE;"),
+    )];
+    let (details, ddl) = with_fixtures(&worker, &fixtures, || {
+        let table = test_object(&table_name, "TABLE");
+        Ok((
+            describe(&worker, table.clone())?,
+            ddl_tokens(&worker, table)?,
+        ))
+    })?;
+    let storage = section(&details, "LOB Storage")?;
+    let name = column(storage, "COLUMN_NAME")?;
+    let cache = column(storage, "CACHE")?;
+    assert!(
+        storage
+            .rows
+            .iter()
+            .any(|row| row[name].text() == "NOTES" && row[cache].text() == "YES")
+    );
+    let clause = ddl
+        .windows(4)
+        .position(|clause| clause == ["LOB", "(", "NOTES", ")"])
+        .ok_or("LOB storage clause for NOTES was absent")?;
+    assert!(
+        ddl[clause + 4..].iter().any(|token| token == "CACHE"),
+        "LOB CACHE clause was absent"
+    );
+    Ok(())
+}
+
 fn nested_table_ddl(worker: &Worker) -> Result<(), Box<dyn Error>> {
     let suffix = uuid::Uuid::new_v4().simple().to_string()[..12].to_ascii_uppercase();
     let address = format!("ST_ADDRESS_{suffix}");
@@ -380,47 +679,52 @@ fn nested_table_ddl(worker: &Worker) -> Result<(), Box<dyn Error>> {
             format!("DROP TABLE {companies} PURGE;"),
         ),
     ];
-    let object = |name: &str, kind: &str| ObjectRef {
-        owner: "SQLTOOLS_TEST".into(),
-        name: name.into(),
-        kind: kind.into(),
-        status: "VALID".into(),
-    };
-    let mut cleanup = Vec::new();
-    let result = (|| -> Result<_, Box<dyn Error>> {
-        for (create, drop) in &fixtures {
-            run(worker, create, 5)
-                .map_err(|error| format!("Create nested table fixture: {error}"))?;
-            cleanup.push(drop);
-        }
-        let table = object(&companies, "TABLE");
-        let details = invoke(worker, Task::Describe(table.clone()))
-            .map_err(|error| format!("Describe nested table fixture: {error}"))?;
-        let address_ddl = ddl_tokens(worker, object(&address, "TYPE"))
-            .map_err(|error| format!("Extract address type specification: {error}"))?;
-        let table_ddl = ddl_tokens(worker, table.clone())
-            .map_err(|error| format!("Extract nested table DDL: {error}"))?;
-        let refused = invoke(worker, Task::TransformTable(table))
-            .is_err_and(|error| error.to_string().contains("nested table columns"));
-        Ok((details, address_ddl, table_ddl, refused))
-    })();
-    let mut cleanup_result = Ok(());
-    for drop in cleanup.into_iter().rev() {
-        let result = run(worker, drop, 5)
-            .map(|_| ())
-            .map_err(|error| format!("Remove nested table fixture: {error}"));
-        cleanup_result = cleanup_result.and(result);
-    }
-    let (details, address_ddl, table_ddl, refused) = result?;
-    cleanup_result?;
-    assert!(details.iter().any(|event| matches!(
-        event,
-        Event::Object(details) if details.sections.iter().any(|section| {
-            section.title == "Nested Table Storage" && section.rows.first().is_some_and(|row| {
-                row[0].text() == "OFFICES" && row[1].text() == storage && row[3].text() == collection
-            })
-        })
-    )));
+    let (details, address_details, collection_details, address_ddl, table_ddl, refused) =
+        with_fixtures(worker, &fixtures, || {
+            let table = test_object(&companies, "TABLE");
+            let address_type = test_object(&address, "TYPE");
+            let details = describe(worker, table.clone())
+                .map_err(|error| format!("Describe nested table fixture: {error}"))?;
+            let address_details = describe(worker, address_type.clone())
+                .map_err(|error| format!("Describe address object type: {error}"))?;
+            let collection_details = describe(worker, test_object(&collection, "TYPE"))
+                .map_err(|error| format!("Describe address collection type: {error}"))?;
+            let address_ddl = ddl_tokens(worker, address_type)
+                .map_err(|error| format!("Extract address type specification: {error}"))?;
+            let table_ddl = ddl_tokens(worker, table.clone())
+                .map_err(|error| format!("Extract nested table DDL: {error}"))?;
+            let refused = invoke(worker, Task::TransformTable(table))
+                .is_err_and(|error| error.to_string().contains("nested table columns"));
+            Ok((
+                details,
+                address_details,
+                collection_details,
+                address_ddl,
+                table_ddl,
+                refused,
+            ))
+        })?;
+    let nested_storage = section(&details, "Nested Table Storage")?;
+    assert!(nested_storage.rows.first().is_some_and(|row| {
+        row[0].text() == "OFFICES" && row[1].text() == storage && row[3].text() == collection
+    }));
+    let attributes = section(&address_details, "Type Attributes")?;
+    let attribute_name = column(attributes, "ATTR_NAME")?;
+    assert_eq!(attributes.rows.len(), 3);
+    assert!(
+        attributes
+            .rows
+            .iter()
+            .any(|row| row[attribute_name].text() == "STREET")
+    );
+    let collection_element = section(&collection_details, "Collection Element")?;
+    let element = column(collection_element, "ELEM_TYPE_NAME")?;
+    assert!(
+        collection_element
+            .rows
+            .first()
+            .is_some_and(|row| row[element].text() == address)
+    );
     assert!(
         address_ddl.contains(&address),
         "Address type name was absent"

@@ -54,7 +54,7 @@ impl App {
             .iter()
             .position(|doc| doc.sheet.path.as_ref() == Some(&path))
         {
-            self.active = existing;
+            self.activate_document(existing);
         } else {
             match Worksheet::open(path.clone()) {
                 Ok(sheet) => self.add_document(sheet, None),
@@ -122,8 +122,14 @@ impl App {
     }
 
     pub(super) fn save_all(&mut self) -> bool {
+        self.save_worksheets(None)
+    }
+
+    pub(super) fn save_worksheets(&mut self, keep: Option<u64>) -> bool {
         for index in 0..self.documents.len() {
-            if self.documents[index].sheet.modified && !self.save_file(index, false) {
+            let document = &self.documents[index];
+            if Some(document.id) != keep && document.sheet.modified && !self.save_file(index, false)
+            {
                 return false;
             }
         }
@@ -173,8 +179,31 @@ impl App {
         }
     }
 
+    pub(super) fn ask_close_worksheets(&mut self, keep: Option<u64>) {
+        if self
+            .documents
+            .iter()
+            .any(|doc| Some(doc.id) != keep && doc.sheet.modified)
+        {
+            self.confirm = Some(Confirm::CloseWorksheets(keep));
+        } else {
+            self.close_worksheets(keep);
+        }
+    }
+
+    pub(super) fn close_worksheets(&mut self, keep: Option<u64>) {
+        self.documents.retain(|doc| Some(doc.id) == keep);
+        self.workbook.clear_positions();
+        self.active = 0;
+        if self.documents.is_empty() {
+            self.new_document(String::new(), None);
+        }
+        self.dirty_snapshot = true;
+    }
+
     pub(super) fn close_document(&mut self, index: usize) {
-        self.documents.remove(index);
+        let document = self.documents.remove(index);
+        self.workbook.forget(document.id);
         if self.documents.is_empty() {
             self.new_document(String::new(), None);
         } else {
@@ -220,6 +249,8 @@ impl App {
 
     pub(super) fn restore(&mut self, workspace: Workspace) {
         self.documents.clear();
+        self.workbook.clear_positions();
+        self.active = 0;
         for sheet in workspace.worksheets {
             self.add_document(sheet, None);
         }
@@ -485,5 +516,41 @@ impl App {
                 Err(error) => self.notice(format!("Could not open a recovery file: {error}")),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn close_others_saves_only_the_worksheets_being_closed() -> std::io::Result<()> {
+        let files = tempfile::tempdir()?;
+        let kept_path = files.path().join("kept.sql");
+        let closed_path = files.path().join("closed.sql");
+        fs::write(&kept_path, "-- kept original")?;
+        fs::write(&closed_path, "-- closed original")?;
+        let mut kept = Worksheet::open(kept_path.clone())?;
+        let mut closed = Worksheet::open(closed_path.clone())?;
+        kept.text = "-- kept draft".into();
+        kept.modified = true;
+        closed.text = "-- closed draft".into();
+        closed.modified = true;
+
+        let mut app = App::initialize(&Context::default(), None, Vec::new());
+        app.restore(Workspace::new(0, vec![kept, closed]));
+        let id = app.document().id;
+        app.ask_close_worksheets(Some(id));
+        assert!(matches!(app.confirm, Some(Confirm::CloseWorksheets(Some(kept))) if kept == id));
+        assert_eq!(app.documents.len(), 2);
+
+        assert!(app.save_worksheets(Some(id)));
+        app.close_worksheets(Some(id));
+        assert_eq!(app.documents.len(), 1);
+        assert_eq!(app.document().sheet.text, "-- kept draft");
+        assert!(app.document().sheet.modified);
+        assert_eq!(fs::read_to_string(&kept_path)?, "-- kept original");
+        assert_eq!(fs::read_to_string(&closed_path)?, "-- closed draft");
+        Ok(())
     }
 }

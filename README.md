@@ -26,6 +26,12 @@ A text or column selection limits what is executed. Put a slash on its own line 
 
 Use **File → Workspace** to open or save classic `.oe-workspace` files. **Snapshot → Quick Save** writes a dated `.oe-snapshot` with the current tabs and edits. Use the **Grid** menu to copy or export query data. The object browser shows metadata, dependencies, source, and compiler errors, and can open Oracle-generated DDL in a new worksheet.
 
+**View → Open Files** (**Alt+9**) lists worksheets by name. Its context menu can save, close, or copy the location of each worksheet. Use **Window** to cascade or tile worksheets and **Ctrl+Tab** to return to the previous worksheet. In a focused query result, **Ctrl+F** (**Cmd+F** on macOS) searches loaded rows, and **F3** and **Shift+F3** move between matches. Open a column heading's menu to sort the result.
+
+Double-click an object in Object List to open its dictionary properties, or use **Alt+2**. Object Viewer includes package members and their overloads, partition keys, partitions and subpartitions, type attributes, and LOB storage when applicable.
+
+Use **Text/Format → Format SQL** to format a worksheet or selection. Hold **Shift** when choosing the command to open formatting settings. The Cell Viewer offers a native preview for supported HTML and XML values and copies the original cell text.
+
 ## Build and test
 
 Install Rust with rustup. The repository pins its toolchain. Linux build packages are listed in the [build workflow](https://github.com/arthurhoch/sqltools-rust/blob/main/.github/workflows/build.yml).

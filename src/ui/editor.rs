@@ -16,7 +16,7 @@ use eframe::egui::{
 
 use crate::script::{self, TokenKind};
 
-use super::{Action, App, accent, bar_frame};
+use super::{Action, App, Document, accent, bar_frame, workbook::WindowLayout};
 use column_ui::ColumnDialog;
 use columns::{Align, NumberOptions, Position, Selection};
 use text_ops::{
@@ -659,6 +659,7 @@ fn layout_tabs(job: &mut LayoutJob) {
 impl App {
     pub(super) fn editor_panel(&mut self, ui: &mut Ui) {
         let mut close = None;
+        let mut file_action = None;
         bar_frame(ui, 4, 3).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             egui::ScrollArea::horizontal()
@@ -688,7 +689,7 @@ impl App {
                                             .stroke(Stroke::new(1.0, Color32::from_gray(159))),
                                     )
                                 };
-                                if response.clicked() {
+                                if response.clicked() || response.secondary_clicked() {
                                     active = index;
                                 }
                                 if response.middle_clicked()
@@ -699,14 +700,23 @@ impl App {
                                 {
                                     close = Some(index);
                                 }
+                                response.context_menu(|ui| {
+                                    if let Some(action) = super::open_files::file_menu(
+                                        ui,
+                                        document,
+                                        self.documents.len() > 1,
+                                    ) {
+                                        file_action = Some((index, action));
+                                    }
+                                });
                                 if let Some(path) = &document.sheet.path {
                                     response.on_hover_text(path.display().to_string());
                                 }
                             });
                         }
                         if self.active != active {
-                            self.active = active;
-                            self.dirty_snapshot = true;
+                            self.activate_document(active);
+                            self.document().focus_editor(ui.ctx());
                         }
                         ui.separator();
                         if ui
@@ -719,7 +729,10 @@ impl App {
                     });
                 });
         });
-        if let Some(index) = close {
+        if let Some((index, action)) = file_action {
+            self.activate_document(index);
+            self.action(action, &ui.ctx().clone());
+        } else if let Some(index) = close {
             self.ask_close(index);
         }
 
@@ -749,62 +762,11 @@ impl App {
                 self.dirty_snapshot = true;
             }
         }
-        let settings = &self.preferences.settings;
-        let document = &mut self.documents[self.active];
-        let mut highlights = document.editor.highlights.take();
-        let edited = if let Some(inactive) = &mut document.split_editor {
-            let (upper, lower) = if document.editor.pane == Pane::Top {
-                (&mut document.editor, &mut *inactive)
-            } else {
-                (&mut *inactive, &mut document.editor)
-            };
-            let height = ui.available_height().max(0.0);
-            let lower_bound = 65.0_f32.min(height * 0.33);
-            let upper_edited = egui::Panel::top(("worksheet-split", document.id))
-                .resizable(true)
-                .size_range(lower_bound..=(height - lower_bound).max(lower_bound))
-                .default_size(height * 0.5)
-                .frame(egui::Frame::NONE)
-                .show(ui, |ui| {
-                    upper.show_pane(
-                        ui,
-                        document.id,
-                        &mut document.sheet,
-                        settings,
-                        &mut highlights,
-                    )
-                })
-                .inner;
-            let lower_edited = lower.show_pane(
-                ui,
-                document.id,
-                &mut document.sheet,
-                settings,
-                &mut highlights,
-            );
-            if ui.memory(|memory| memory.has_focus(inactive.widget_id(document.id))) {
-                std::mem::swap(&mut document.editor, inactive);
-            }
-            upper_edited || lower_edited
+        if self.workbook.layout == WindowLayout::Tabbed {
+            self.dirty_snapshot |=
+                self.documents[self.active].show_editor(ui, &self.preferences.settings, true);
         } else {
-            document.editor.show_pane(
-                ui,
-                document.id,
-                &mut document.sheet,
-                settings,
-                &mut highlights,
-            )
-        };
-        document.editor.highlights = highlights;
-        let column_edited = document
-            .editor
-            .show_column_dialog(ui.ctx(), &mut document.sheet.text);
-        if edited || column_edited {
-            document.sheet.modified |= column_edited;
-            self.dirty_snapshot = true;
-            if document.split_editor.is_some() {
-                ui.ctx().request_repaint();
-            }
+            self.arranged_editor(ui);
         }
     }
 
@@ -1083,6 +1045,7 @@ impl App {
             }
             return;
         }
+        let format_options = self.preferences.settings.formatting;
         let document = self.document_mut();
         let command = match action {
             Action::Cut => Some(ViewportCommand::RequestCut),
@@ -1146,7 +1109,7 @@ impl App {
             Action::Format => {
                 if let Some(columns) = &mut document.editor.columns {
                     if let Some(source) = columns.copy(text) {
-                        let formatted = format_sql(&source);
+                        let formatted = script::format_sql_with_options(&source, format_options);
                         if formatted != source {
                             let mut rows = formatted.lines().collect::<Vec<_>>();
                             let available = columns.rows().count();
@@ -1169,7 +1132,11 @@ impl App {
                     } else {
                         selection
                     };
-                    let formatted = format_sql(&text[range.clone()]);
+                    let formatted = script::format_sql_selection_with_options(
+                        text,
+                        range.clone(),
+                        format_options,
+                    );
                     if formatted != text[range.clone()] {
                         replace_range(document, range, &formatted);
                     }
@@ -1300,6 +1267,62 @@ impl App {
     }
 }
 
+impl Document {
+    pub(super) fn focus_editor(&self, context: &Context) {
+        context.memory_mut(|memory| memory.request_focus(self.editor.widget_id(self.id)));
+    }
+
+    pub(super) fn editor_focused(&self, context: &Context) -> bool {
+        context.memory(|memory| memory.has_focus(self.editor.widget_id(self.id)))
+    }
+
+    pub(super) fn show_editor(
+        &mut self,
+        ui: &mut Ui,
+        settings: &crate::workspace::Settings,
+        show_dialog: bool,
+    ) -> bool {
+        let mut highlights = self.editor.highlights.take();
+        let edited = if let Some(inactive) = &mut self.split_editor {
+            let (upper, lower) = if self.editor.pane == Pane::Top {
+                (&mut self.editor, &mut *inactive)
+            } else {
+                (&mut *inactive, &mut self.editor)
+            };
+            let height = ui.available_height().max(0.0);
+            let lower_bound = 65.0_f32.min(height * 0.33);
+            let upper_edited = egui::Panel::top(("worksheet-split", self.id))
+                .resizable(true)
+                .size_range(lower_bound..=(height - lower_bound).max(lower_bound))
+                .default_size(height * 0.5)
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| {
+                    upper.show_pane(ui, self.id, &mut self.sheet, settings, &mut highlights)
+                })
+                .inner;
+            let lower_edited =
+                lower.show_pane(ui, self.id, &mut self.sheet, settings, &mut highlights);
+            if ui.memory(|memory| memory.has_focus(inactive.widget_id(self.id))) {
+                std::mem::swap(&mut self.editor, inactive);
+            }
+            upper_edited || lower_edited
+        } else {
+            self.editor
+                .show_pane(ui, self.id, &mut self.sheet, settings, &mut highlights)
+        };
+        self.editor.highlights = highlights;
+        let column_edited = show_dialog
+            && self
+                .editor
+                .show_column_dialog(ui.ctx(), &mut self.sheet.text);
+        self.sheet.modified |= column_edited;
+        if self.split_editor.is_some() && (edited || column_edited) {
+            ui.ctx().request_repaint();
+        }
+        edited || column_edited
+    }
+}
+
 impl super::Document {
     fn toggle_split(&mut self, context: &Context) {
         let active_id = self.editor.widget_id(self.id);
@@ -1378,41 +1401,6 @@ pub(super) fn replace_range(document: &mut super::Document, range: Range<usize>,
     document
         .editor
         .select_bytes(&document.sheet.text, start..start + value.len());
-}
-
-fn format_sql(text: &str) -> String {
-    let mut output = String::new();
-    let mut offset = 0;
-    for statement in script::split(text) {
-        let sql = statement.text(text);
-        let keyword = sql
-            .split_whitespace()
-            .next()
-            .unwrap_or_default()
-            .to_ascii_uppercase();
-        if statement.command == script::Command::Sql
-            && matches!(
-                keyword.as_str(),
-                "SELECT" | "UPDATE" | "INSERT" | "DELETE" | "MERGE"
-            )
-            && !sql.contains("q'")
-            && !sql.contains("Q'")
-        {
-            output.push_str(&text[offset..statement.bytes.start]);
-            let config = sqlformat::FormatOptions {
-                uppercase: Some(true),
-                ..Default::default()
-            };
-            output.push_str(&sqlformat::format(
-                sql,
-                &sqlformat::QueryParams::None,
-                &config,
-            ));
-            offset = statement.bytes.end;
-        }
-    }
-    output.push_str(&text[offset..]);
-    output
 }
 
 #[cfg(test)]

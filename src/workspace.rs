@@ -193,6 +193,7 @@ pub struct Settings {
     pub line_numbers: bool,
     pub grid_output_format: GridFormat,
     pub grid_output_headers: bool,
+    pub formatting: crate::script::FormatOptions,
     pub autosave: bool,
     pub keep_history: bool,
 }
@@ -212,6 +213,7 @@ impl Default for Settings {
             line_numbers: true,
             grid_output_format: GridFormat::default(),
             grid_output_headers: true,
+            formatting: crate::script::FormatOptions::default(),
             autosave: true,
             keep_history: false,
         }

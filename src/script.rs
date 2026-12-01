@@ -1,9 +1,11 @@
 //! Lexical worksheet operations. Oracle remains responsible for SQL parsing.
 
+mod format;
 mod outline;
 
 use std::{borrow::Cow, collections::BTreeMap, ops::Range};
 
+pub use format::{FormatOptions, format_sql_selection_with_options, format_sql_with_options};
 pub(crate) use outline::{OutlineItem, outline_items};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

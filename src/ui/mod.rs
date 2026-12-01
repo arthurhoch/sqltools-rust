@@ -1,9 +1,11 @@
 mod dialogs;
 mod editor;
 mod files;
+mod open_files;
 mod panels;
 mod plan;
 mod theme;
+mod workbook;
 
 use std::{
     fs,
@@ -24,8 +26,9 @@ use crate::{
 
 use dialogs::{ConnectDialog, FindDialog};
 use editor::{Editor, EditorCommand};
-use panels::{Browser, ResultTab, Results, SideTab};
+use panels::{Browser, ObjectPage, ResultTab, Results, SideTab};
 use theme::{Icons, Toolbar, apply_style};
+use workbook::{WindowLayout, WindowSwitch, Workbook};
 
 pub(crate) use theme::window_icon;
 
@@ -62,6 +65,7 @@ struct SubstitutionPrompt {
 #[derive(Clone, Copy)]
 enum Confirm {
     Close(usize),
+    CloseWorksheets(Option<u64>),
     Exit,
     Disconnect,
     ReplaceConnection,
@@ -79,6 +83,11 @@ enum Action {
     SaveAs,
     SaveAll,
     Close,
+    CloseOthers,
+    CloseAll,
+    ArrangeWindows(WindowLayout),
+    ArrangeIcons,
+    SwitchWindow(WindowSwitch),
     Reload,
     Move,
     OpenWorkspace,
@@ -111,6 +120,7 @@ enum Action {
     TransformTable,
     RecycleBin,
     Format,
+    FormatSettings,
     Editor(EditorCommand),
     Comment,
     Duplicate,
@@ -149,6 +159,7 @@ enum Action {
 enum KeyPrefix {
     Session,
     Editor,
+    Format,
     Files,
 }
 
@@ -158,6 +169,7 @@ pub(super) struct App {
     recovery_file: Option<OpenWorkspace>,
     pub(super) documents: Vec<Document>,
     active: usize,
+    workbook: Workbook,
     next_id: u64,
     workspace_file: Option<OpenWorkspace>,
     pending_workspace: Option<PathBuf>,
@@ -175,6 +187,7 @@ pub(super) struct App {
     show_browser: bool,
     show_results: bool,
     settings_open: bool,
+    format_options: Option<script::FormatOptions>,
     about_open: bool,
     help_open: bool,
     find: FindDialog,
@@ -192,15 +205,18 @@ pub(super) struct App {
 
 impl App {
     pub fn new(context: &eframe::CreationContext<'_>, paths: Vec<PathBuf>) -> Self {
-        let storage = workspace::config_directory();
+        Self::initialize(&context.egui_ctx, workspace::config_directory(), paths)
+    }
+
+    fn initialize(context: &Context, storage: Option<PathBuf>, paths: Vec<PathBuf>) -> Self {
         let preferences = storage
             .as_ref()
             .and_then(|path| fs::read(path.join("preferences.json")).ok())
             .and_then(|bytes| serde_json::from_slice::<Preferences>(&bytes).ok())
             .unwrap_or_default();
-        theme::load_fonts(&context.egui_ctx);
-        apply_style(&context.egui_ctx, preferences.settings.dark_mode);
-        let wake = context.egui_ctx.clone();
+        theme::load_fonts(context);
+        apply_style(context, preferences.settings.dark_mode);
+        let wake = context.clone();
         let worker = Worker::start(move || wake.request_repaint());
         let (worker, status) = match worker {
             Ok(worker) => (Some(worker), "Ready".into()),
@@ -212,6 +228,7 @@ impl App {
             recovery_file: None,
             documents: Vec::new(),
             active: 0,
+            workbook: Workbook::default(),
             next_id: 1,
             workspace_file: None,
             pending_workspace: None,
@@ -229,6 +246,7 @@ impl App {
             show_browser: true,
             show_results: true,
             settings_open: false,
+            format_options: None,
             about_open: false,
             help_open: false,
             find: FindDialog::default(),
@@ -239,7 +257,7 @@ impl App {
             cell_view: None,
             refresh_after_connect: false,
             paste_pending: false,
-            icons: Icons::new(&context.egui_ctx),
+            icons: Icons::new(context),
             key_prefix: None,
             substitution: None,
         };
@@ -273,6 +291,15 @@ impl App {
         &mut self.documents[self.active]
     }
 
+    fn activate_document(&mut self, index: usize) {
+        self.workbook.restore(self.documents[index].id);
+        if self.active != index {
+            self.workbook.previous = self.documents.get(self.active).map(|doc| doc.id);
+            self.active = index;
+            self.dirty_snapshot = true;
+        }
+    }
+
     pub(super) fn new_document(&mut self, text: String, title: Option<String>) {
         self.add_document(Worksheet::new(text), title);
     }
@@ -296,7 +323,7 @@ impl App {
             split_editor: None,
             results: Results::default(),
         });
-        self.active = self.documents.len() - 1;
+        self.activate_document(self.documents.len() - 1);
         self.dirty_snapshot = true;
     }
 
@@ -441,9 +468,15 @@ impl App {
                 }
                 Event::Schemas(schemas) => self.browser.schemas = schemas,
                 Event::Object(details) => {
+                    self.browser.details_tab = if !details.package_members.is_empty() {
+                        ObjectPage::Members
+                    } else if !details.sections.is_empty() {
+                        ObjectPage::Section(0)
+                    } else {
+                        ObjectPage::Source
+                    };
                     self.browser.details = Some(details);
-                    self.browser.tab = SideTab::Viewer;
-                    self.browser.details_tab = 0;
+                    self.browser.tab = self.browser.description_destination;
                     self.show_browser = true;
                 }
                 Event::Ddl { title, text } => self.new_document(text, Some(title)),
@@ -576,6 +609,11 @@ impl App {
                 self.save_all();
             }
             Action::Close => self.ask_close(self.active),
+            Action::CloseOthers => self.ask_close_worksheets(Some(self.document().id)),
+            Action::CloseAll => self.ask_close_worksheets(None),
+            Action::ArrangeWindows(layout) => self.workbook.layout = layout,
+            Action::ArrangeIcons => self.workbook.arrange_icons(&self.documents),
+            Action::SwitchWindow(direction) => self.switch_window(direction, context),
             Action::Reload => {
                 if self.document().sheet.modified {
                     self.confirm = Some(Confirm::Reload);
@@ -697,7 +735,13 @@ impl App {
             }
             Action::ShowSide(tab) => {
                 self.show_browser = true;
+                if tab == SideTab::Properties && self.browser.tab == SideTab::Objects {
+                    self.describe_selected_properties();
+                }
                 self.browser.tab = tab;
+                if tab == SideTab::OpenFiles {
+                    open_files::focus(context);
+                }
             }
             Action::ShowResults(tab) => {
                 self.show_results = true;
@@ -711,6 +755,12 @@ impl App {
             }
             Action::Help => {
                 self.help_open = true;
+            }
+            Action::FormatSettings => {
+                self.format_options = Some(self.preferences.settings.formatting)
+            }
+            Action::Format if context.input(|input| input.modifiers.shift) => {
+                self.format_options = Some(self.preferences.settings.formatting);
             }
             Action::Format
             | Action::Comment
@@ -736,14 +786,15 @@ impl App {
             .browser
             .objects
             .iter()
-            .filter(|object| {
-                (self.browser.selected.is_empty() || self.browser.selected.contains(&object.name))
+            .enumerate()
+            .filter(|(index, object)| {
+                (self.browser.selected.is_empty() || self.browser.selected.contains(index))
                     && !matches!(
                         object.kind.as_str(),
                         "CONSTRAINT" | "LOB" | "TABLE PARTITION" | "INDEX PARTITION"
                     )
             })
-            .cloned()
+            .map(|(_, object)| object.clone())
             .collect();
         if objects.is_empty() {
             self.notice("Load and select objects from the Object List.");
@@ -758,6 +809,7 @@ impl App {
             || self.find.files_open
             || self.confirm.is_some()
             || self.settings_open
+            || self.format_options.is_some()
             || self.about_open
             || self.help_open
             || self.jump.is_some()
@@ -769,6 +821,9 @@ impl App {
             return;
         }
         if self.keyboard_chord(context) {
+            return;
+        }
+        if self.handle_grid_find(context) {
             return;
         }
         #[cfg(target_os = "macos")]
@@ -839,6 +894,22 @@ impl App {
             (Modifiers::COMMAND, Key::G, Action::GoTo),
             (Modifiers::COMMAND, Key::Slash, Action::Comment),
             (Modifiers::CTRL, Key::F4, Action::Close),
+            (Modifiers::ALT | Modifiers::SHIFT, Key::F4, Action::CloseAll),
+            (
+                Modifiers::CTRL,
+                Key::Tab,
+                Action::SwitchWindow(WindowSwitch::Last),
+            ),
+            (
+                Modifiers::CTRL,
+                Key::PageDown,
+                Action::SwitchWindow(WindowSwitch::Next),
+            ),
+            (
+                Modifiers::CTRL,
+                Key::PageUp,
+                Action::SwitchWindow(WindowSwitch::Previous),
+            ),
             (Modifiers::COMMAND, Key::H, Action::Find),
             (Modifiers::NONE, Key::F3, Action::FindNext),
             (Modifiers::SHIFT, Key::F3, Action::FindPrevious),
@@ -880,8 +951,18 @@ impl App {
             ),
             (
                 Modifiers::ALT,
+                Key::Num2,
+                Action::ShowSide(SideTab::Properties),
+            ),
+            (
+                Modifiers::ALT,
                 Key::Num4,
                 Action::ShowSide(SideTab::Outline),
+            ),
+            (
+                Modifiers::ALT,
+                Key::Num9,
+                Action::ShowSide(SideTab::OpenFiles),
             ),
         ];
         for (modifiers, key, action) in shortcuts {
@@ -934,11 +1015,19 @@ impl App {
                     (Key::I, Action::Editor(EditorCommand::InvertCase)),
                 ],
                 KeyPrefix::Files => &[(Key::R, Action::Reload), (Key::S, Action::Settings)],
+                KeyPrefix::Format => &[(Key::E, Action::FormatSettings)],
             };
             for &(key, action) in commands {
                 let pressed = context.input_mut(|input| {
-                    input.consume_key(Modifiers::NONE, key)
-                        || input.consume_key(Modifiers::CTRL, key)
+                    editor::consume_exact_key(input, Modifiers::NONE, key)
+                        || editor::consume_exact_key(input, Modifiers::CTRL, key)
+                        || (matches!(prefix, KeyPrefix::Format)
+                            && (editor::consume_exact_key(input, Modifiers::SHIFT, key)
+                                || editor::consume_exact_key(
+                                    input,
+                                    Modifiers::CTRL | Modifiers::SHIFT,
+                                    key,
+                                )))
                 });
                 if pressed {
                     self.key_prefix = None;
@@ -951,12 +1040,17 @@ impl App {
         } else {
             self.key_prefix = None;
         }
-        for (key, prefix) in [
-            (Key::D, KeyPrefix::Session),
-            (Key::K, KeyPrefix::Editor),
-            (Key::Q, KeyPrefix::Files),
+        for (key, modifiers, prefix) in [
+            (Key::D, Modifiers::CTRL, KeyPrefix::Session),
+            (Key::K, Modifiers::CTRL, KeyPrefix::Editor),
+            (
+                Key::K,
+                Modifiers::CTRL | Modifiers::SHIFT,
+                KeyPrefix::Format,
+            ),
+            (Key::Q, Modifiers::CTRL, KeyPrefix::Files),
         ] {
-            if context.input_mut(|input| input.consume_key(Modifiers::CTRL, key)) {
+            if context.input_mut(|input| editor::consume_exact_key(input, modifiers, key)) {
                 self.key_prefix = Some((prefix, Instant::now()));
                 context.request_repaint_after(Duration::from_secs(2));
                 return true;
@@ -987,6 +1081,12 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+        self.desktop(ui);
+    }
+}
+
+impl App {
+    fn desktop(&mut self, ui: &mut Ui) {
         let context = ui.ctx().clone();
         ui.painter()
             .rect_filled(ui.max_rect(), 0.0, ui.visuals().extreme_bg_color);
@@ -1162,8 +1262,16 @@ impl App {
                     &[
                         ("Object List", Action::ShowSide(SideTab::Objects)),
                         ("Object Viewer", Action::ShowSide(SideTab::Viewer)),
+                        (
+                            "Properties      Alt+2",
+                            Action::ShowSide(SideTab::Properties),
+                        ),
                         ("Code Outline", Action::ShowSide(SideTab::Outline)),
-                        ("Files", Action::ShowSide(SideTab::Files)),
+                        ("File Panel", Action::ShowSide(SideTab::Files)),
+                        (
+                            "Open Files      Alt+9",
+                            Action::ShowSide(SideTab::OpenFiles),
+                        ),
                         ("History", Action::ShowResults(ResultTab::History)),
                         ("Bind Variables", Action::ShowResults(ResultTab::Binds)),
                     ],
@@ -1197,7 +1305,14 @@ impl App {
                 self.template_menu(ui);
             });
             ui.menu_button("Text/Format", |ui| {
-                self.menu_entries(ui, &context, &[("Format SQL", Action::Format)]);
+                self.menu_entries(
+                    ui,
+                    &context,
+                    &[
+                        ("Format SQL", Action::Format),
+                        ("Format Settings…", Action::FormatSettings),
+                    ],
+                );
                 self.text_format_menu(ui, &context);
             });
             ui.menu_button("Grid", |ui| self.grid_menu(ui));
@@ -1291,7 +1406,23 @@ impl App {
                 self.menu_entries(
                     ui,
                     &context,
-                    &[("Split", Action::Editor(EditorCommand::SplitEditor))],
+                    &[
+                        ("Cascade", Action::ArrangeWindows(WindowLayout::Cascade)),
+                        (
+                            "Tile Horizontally",
+                            Action::ArrangeWindows(WindowLayout::Horizontal),
+                        ),
+                        (
+                            "Tile Vertically",
+                            Action::ArrangeWindows(WindowLayout::Vertical),
+                        ),
+                        ("Arrange Icons", Action::ArrangeIcons),
+                        (
+                            "Maximize Worksheet",
+                            Action::ArrangeWindows(WindowLayout::Tabbed),
+                        ),
+                        ("Split", Action::Editor(EditorCommand::SplitEditor)),
+                    ],
                 );
                 ui.separator();
                 let mut active = self.active;
@@ -1303,7 +1434,10 @@ impl App {
                         ui.close();
                     }
                 }
-                self.active = active;
+                if self.active != active {
+                    self.activate_document(active);
+                    self.document().focus_editor(&context);
+                }
             });
             ui.menu_button("Help", |ui| {
                 self.menu_entries(
@@ -1353,6 +1487,9 @@ impl App {
             }
             Action::Cancel => self.job.is_some(),
             Action::Reload | Action::Move => self.document().sheet.path.is_some(),
+            Action::CloseOthers => self.documents.len() > 1,
+            Action::ArrangeIcons => self.workbook.has_minimized(),
+            Action::SwitchWindow(_) => self.documents.len() > 1,
             _ => true,
         }
     }
@@ -1525,5 +1662,53 @@ impl App {
                 ui.label("Oracle");
             });
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shift_format_chord_opens_settings_and_plain_chord_formats_the_worksheet() {
+        let context = Context::default();
+        let mut app = App::initialize(&context, None, Vec::new());
+        let original = "select id from demo;";
+        app.document_mut().sheet.text = original.into();
+        let control = Modifiers {
+            ctrl: true,
+            command: !cfg!(target_os = "macos"),
+            ..Modifiers::NONE
+        };
+        let press = |app: &mut App, key, modifiers| {
+            let raw = egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key,
+                    physical_key: Some(key),
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                }],
+                ..Default::default()
+            };
+            context
+                .run_ui(raw, |ui| app.shortcuts(ui.ctx()))
+                .textures_delta
+                .clear();
+        };
+
+        press(&mut app, Key::K, control | Modifiers::SHIFT);
+        press(&mut app, Key::E, Modifiers::NONE);
+        assert_eq!(
+            app.format_options,
+            Some(app.preferences.settings.formatting)
+        );
+        assert_eq!(app.document().sheet.text, original);
+
+        app.format_options = None;
+        press(&mut app, Key::K, control);
+        press(&mut app, Key::E, Modifiers::NONE);
+        assert_eq!(app.document().sheet.text, "select id\nfrom demo;");
+        assert!(app.format_options.is_none());
     }
 }

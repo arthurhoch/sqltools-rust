@@ -16,7 +16,7 @@ use thiserror::Error;
 use zeroize::Zeroizing;
 
 pub use grid::{Cell, Column, Grid, GridArea, GridFormat, GridView};
-pub use objects::{OBJECT_TYPES, ObjectDetails, ObjectRef};
+pub use objects::{OBJECT_TYPES, ObjectDetails, ObjectRef, PackageArgument, PackageMember};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub enum Target {

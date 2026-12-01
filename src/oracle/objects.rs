@@ -2,7 +2,7 @@ use std::{io::Read, sync::atomic::AtomicBool};
 
 use oracledb::{Connection, ToDbValue};
 
-use super::{Error, Grid, Result, check_cancel, grid::Fetch, qualified_name};
+use super::{Cell, Error, Grid, Result, check_cancel, grid::Fetch, qualified_name};
 
 pub const OBJECT_TYPES: &[&str] = &[
     "All",
@@ -60,8 +60,25 @@ impl ObjectRef {
 
 pub struct ObjectDetails {
     pub object: ObjectRef,
+    pub properties: Vec<(String, Cell)>,
+    pub package_members: Vec<PackageMember>,
     pub sections: Vec<Grid>,
     pub source: String,
+}
+
+pub struct PackageMember {
+    pub name: String,
+    pub subprogram_id: u32,
+    pub overload: Option<String>,
+    pub arguments: Vec<PackageArgument>,
+}
+
+pub struct PackageArgument {
+    pub name: Option<String>,
+    pub position: u32,
+    pub data_type: String,
+    pub direction: String,
+    pub defaulted: bool,
 }
 
 pub(super) fn list(
@@ -138,11 +155,13 @@ pub(super) fn describe(
     let owner = &object.owner;
     let name = &object.name;
     let args: &[&dyn ToDbValue] = &[owner, name];
+    let typed: &[&dyn ToDbValue] = &[owner, name, &object.kind];
+    let properties = properties(connection, &object, cancel)?;
     let mut sections = Vec::new();
 
     if object.has_rows() && object.kind != "SYNONYM" {
         for (title, query) in [
-            ("Columns", "SELECT column_id, column_name, data_type, data_length, data_precision, data_scale, nullable, data_default
+            ("Columns", "SELECT column_id, column_name, data_type, data_type_owner, data_length, data_precision, data_scale, nullable, data_default
                         FROM all_tab_columns WHERE owner = :1 AND table_name = :2 ORDER BY column_id"),
             ("Constraints", "SELECT constraint_name, constraint_type, status, r_owner, r_constraint_name
                             FROM all_constraints WHERE owner = :1 AND table_name = :2 ORDER BY constraint_name"),
@@ -158,37 +177,94 @@ pub(super) fn describe(
     }
 
     if object.kind == "TABLE" {
-        let storage = query_grid(
-            connection,
-            "Nested Table Storage",
-            "SELECT parent_table_column, table_name, table_type_owner, table_type_name, storage_spec, return_type
-             FROM all_nested_tables WHERE owner = :1 AND parent_table_name = :2
-             ORDER BY parent_table_column, table_name",
-            args,
-            cancel,
-        )?;
-        if !storage.rows.is_empty() {
-            sections.push(storage);
+        for (title, query) in [
+            (
+                "Nested Table Storage",
+                "SELECT parent_table_column, table_name, table_type_owner, table_type_name, storage_spec, return_type
+                 FROM SYS.ALL_NESTED_TABLES WHERE owner = :1 AND parent_table_name = :2
+                 ORDER BY parent_table_column, table_name",
+            ),
+            (
+                "LOB Storage",
+                "SELECT * FROM SYS.ALL_LOBS WHERE owner = :1 AND table_name = :2 ORDER BY column_name",
+            ),
+        ] {
+            let grid = query_grid(connection, title, query, args, cancel)?;
+            if !grid.rows.is_empty() {
+                sections.push(grid);
+            }
         }
     }
 
-    if object.kind == "SYNONYM" {
-        sections.push(query_grid(
-            connection, "Target",
-            "SELECT table_owner, table_name, db_link FROM all_synonyms WHERE owner = :1 AND synonym_name = :2",
-            args, cancel
-        )?);
+    if properties
+        .iter()
+        .any(|(name, value)| name == "PARTITIONED" && value.text() == "YES")
+    {
+        sections.extend(partition_sections(connection, &object, cancel)?);
     }
 
-    for (title, query) in [
-        ("Dependencies", "SELECT referenced_owner, referenced_name, referenced_type, dependency_type
-                          FROM all_dependencies WHERE owner = :1 AND name = :2 ORDER BY referenced_owner, referenced_name"),
-        ("References", "SELECT owner, name, type, dependency_type
-                        FROM all_dependencies WHERE referenced_owner = :1 AND referenced_name = :2 ORDER BY owner, name"),
-    ] {
-        sections.push(query_grid(connection, title, query, args, cancel)?);
+    if matches!(object.kind.as_str(), "TYPE" | "TYPE BODY") {
+        for (title, query) in [
+            (
+                "Type Attributes",
+                "SELECT * FROM SYS.ALL_TYPE_ATTRS WHERE owner = :1 AND type_name = :2 ORDER BY attr_no",
+            ),
+            (
+                "Collection Element",
+                "SELECT * FROM SYS.ALL_COLL_TYPES WHERE owner = :1 AND type_name = :2",
+            ),
+        ] {
+            let grid = query_grid(connection, title, query, args, cancel)?;
+            if !grid.rows.is_empty() {
+                sections.push(grid);
+            }
+        }
     }
-    let typed: &[&dyn ToDbValue] = &[owner, name, &object.kind];
+
+    let mut dependencies = query_grid(
+        connection,
+        "Dependencies",
+        "SELECT referenced_owner, referenced_name, referenced_type, dependency_type, referenced_link_name
+         FROM SYS.ALL_DEPENDENCIES WHERE owner = :1 AND name = :2 AND type = :3
+         ORDER BY referenced_owner, referenced_name, referenced_link_name",
+        typed,
+        cancel,
+    )?;
+    if object.kind == "SYNONYM" {
+        let target = query_grid(
+            connection,
+            "Target",
+            "SELECT table_owner, table_name, db_link FROM SYS.ALL_SYNONYMS WHERE owner = :1 AND synonym_name = :2",
+            args,
+            cancel,
+        )?;
+        if let Some([owner, name, link]) = target.rows.first().map(Vec::as_slice)
+            && *link != Cell::Null
+            && !dependencies
+                .rows
+                .iter()
+                .any(|row| row[0] == *owner && row[1] == *name && row[4] == *link)
+        {
+            dependencies.rows.push(vec![
+                owner.clone(),
+                name.clone(),
+                Cell::Text("REMOTE".into()),
+                Cell::Text("SYNONYM TARGET".into()),
+                link.clone(),
+            ]);
+        }
+        sections.push(target);
+    }
+    sections.push(dependencies);
+    sections.push(query_grid(
+        connection,
+        "References",
+        "SELECT owner, name, type, dependency_type FROM SYS.ALL_DEPENDENCIES
+         WHERE referenced_owner = :1 AND referenced_name = :2 AND referenced_type = :3
+           AND referenced_link_name IS NULL ORDER BY owner, name",
+        typed,
+        cancel,
+    )?);
     sections.push(query_grid(connection, "Errors",
         "SELECT line, position, attribute, text FROM all_errors WHERE owner = :1 AND name = :2 AND type = :3 ORDER BY sequence",
         typed, cancel)?);
@@ -210,11 +286,194 @@ pub(super) fn describe(
         }
     }
 
+    let package_members = if matches!(object.kind.as_str(), "PACKAGE" | "PACKAGE BODY") {
+        package_members(connection, args, cancel)?
+    } else {
+        Vec::new()
+    };
     Ok(ObjectDetails {
         object,
+        properties,
+        package_members,
         sections,
         source,
     })
+}
+
+fn properties(
+    connection: &Connection,
+    object: &ObjectRef,
+    cancel: &AtomicBool,
+) -> Result<Vec<(String, Cell)>> {
+    let args: &[&dyn ToDbValue] = &[&object.owner, &object.name];
+    let typed: &[&dyn ToDbValue] = &[&object.owner, &object.name, &object.kind];
+    let (sql, binds) = match object.kind.as_str() {
+        "TABLE" => (
+            "SELECT * FROM SYS.ALL_TABLES WHERE owner = :1 AND table_name = :2",
+            args,
+        ),
+        "VIEW" => (
+            "SELECT * FROM SYS.ALL_VIEWS WHERE owner = :1 AND view_name = :2",
+            args,
+        ),
+        "MATERIALIZED VIEW" => (
+            "SELECT * FROM SYS.ALL_MVIEWS WHERE owner = :1 AND mview_name = :2",
+            args,
+        ),
+        "SEQUENCE" => (
+            "SELECT * FROM SYS.ALL_SEQUENCES WHERE sequence_owner = :1 AND sequence_name = :2",
+            args,
+        ),
+        "SYNONYM" => (
+            "SELECT * FROM SYS.ALL_SYNONYMS WHERE owner = :1 AND synonym_name = :2",
+            args,
+        ),
+        "PACKAGE" | "FUNCTION" | "PROCEDURE" => (
+            "SELECT * FROM SYS.ALL_PROCEDURES WHERE owner = :1 AND object_name = :2
+             AND object_type = :3 AND procedure_name IS NULL",
+            typed,
+        ),
+        "TYPE" => (
+            "SELECT * FROM SYS.ALL_TYPES WHERE owner = :1 AND type_name = :2",
+            args,
+        ),
+        "TRIGGER" => (
+            "SELECT * FROM SYS.ALL_TRIGGERS WHERE owner = :1 AND trigger_name = :2",
+            args,
+        ),
+        "INDEX" => (
+            "SELECT * FROM SYS.ALL_INDEXES WHERE owner = :1 AND index_name = :2",
+            args,
+        ),
+        "CONSTRAINT" => (
+            "SELECT * FROM SYS.ALL_CONSTRAINTS WHERE owner = :1 AND constraint_name = :2",
+            args,
+        ),
+        "CLUSTER" => (
+            "SELECT * FROM SYS.ALL_CLUSTERS WHERE owner = :1 AND cluster_name = :2",
+            args,
+        ),
+        "DATABASE LINK" => (
+            "SELECT * FROM SYS.ALL_DB_LINKS WHERE owner = :1 AND db_link = :2",
+            args,
+        ),
+        _ => (
+            "SELECT * FROM SYS.ALL_OBJECTS WHERE owner = :1 AND object_name = :2
+             AND object_type = :3 AND subobject_name IS NULL",
+            typed,
+        ),
+    };
+    let grid = query_grid(connection, "Properties", sql, binds, cancel)?;
+    Ok(grid.rows.into_iter().next().map_or_else(Vec::new, |row| {
+        grid.columns
+            .into_iter()
+            .map(|column| column.name)
+            .zip(row)
+            .collect()
+    }))
+}
+
+fn partition_sections(
+    connection: &Connection,
+    object: &ObjectRef,
+    cancel: &AtomicBool,
+) -> Result<Vec<Grid>> {
+    let queries = match object.kind.as_str() {
+        "TABLE" => [
+            "SELECT * FROM SYS.ALL_PART_TABLES WHERE owner = :1 AND table_name = :2",
+            "SELECT * FROM SYS.ALL_TAB_PARTITIONS WHERE table_owner = :1 AND table_name = :2 ORDER BY partition_position",
+            "SELECT * FROM SYS.ALL_TAB_SUBPARTITIONS WHERE table_owner = :1 AND table_name = :2
+             ORDER BY partition_name, subpartition_position",
+        ],
+        "INDEX" => [
+            "SELECT * FROM SYS.ALL_PART_INDEXES WHERE owner = :1 AND index_name = :2",
+            "SELECT * FROM SYS.ALL_IND_PARTITIONS WHERE index_owner = :1 AND index_name = :2 ORDER BY partition_position",
+            "SELECT * FROM SYS.ALL_IND_SUBPARTITIONS WHERE index_owner = :1 AND index_name = :2
+             ORDER BY partition_name, subpartition_position",
+        ],
+        _ => return Ok(Vec::new()),
+    };
+    let args: &[&dyn ToDbValue] = &[&object.owner, &object.name];
+    let mut sections = Vec::new();
+    for (title, sql) in ["Partitioning", "Partitions", "Subpartitions"]
+        .into_iter()
+        .zip(queries)
+    {
+        let grid = query_grid(connection, title, sql, args, cancel)?;
+        if !grid.rows.is_empty() {
+            sections.push(grid);
+        }
+    }
+    let key_args: &[&dyn ToDbValue] = &[&object.owner, &object.name, &object.kind];
+    for (title, sql) in [
+        (
+            "Partition Key",
+            "SELECT column_position, column_name FROM SYS.ALL_PART_KEY_COLUMNS
+             WHERE owner = :1 AND name = :2 AND object_type = :3 ORDER BY column_position",
+        ),
+        (
+            "Subpartition Key",
+            "SELECT column_position, column_name FROM SYS.ALL_SUBPART_KEY_COLUMNS
+             WHERE owner = :1 AND name = :2 AND object_type = :3 ORDER BY column_position",
+        ),
+    ] {
+        let grid = query_grid(connection, title, sql, key_args, cancel)?;
+        if !grid.rows.is_empty() {
+            sections.push(grid);
+        }
+    }
+    Ok(sections)
+}
+
+fn package_members(
+    connection: &Connection,
+    args: &[&dyn ToDbValue],
+    cancel: &AtomicBool,
+) -> Result<Vec<PackageMember>> {
+    check_cancel(cancel)?;
+    let rows = connection.query(
+        "SELECT p.procedure_name, p.subprogram_id, p.overload, a.argument_name, a.position,
+                CASE WHEN a.type_owner IS NOT NULL THEN a.type_owner || '.' END
+                    || COALESCE(a.type_name, a.data_type)
+                    || CASE WHEN a.type_subname IS NOT NULL THEN '.' || a.type_subname END,
+                a.in_out, a.defaulted
+         FROM SYS.ALL_PROCEDURES p
+         LEFT JOIN SYS.ALL_ARGUMENTS a
+           ON a.owner = p.owner AND a.object_id = p.object_id AND a.subprogram_id = p.subprogram_id
+         WHERE p.owner = :1 AND p.object_name = :2
+           AND p.object_type = 'PACKAGE' AND p.procedure_name IS NOT NULL
+         ORDER BY p.subprogram_id, a.sequence",
+        args,
+    )?;
+    let mut members: Vec<PackageMember> = Vec::new();
+    for row in rows {
+        check_cancel(cancel)?;
+        let row = row?;
+        let subprogram_id = row.get(1)?;
+        if members
+            .last()
+            .is_none_or(|member| member.subprogram_id != subprogram_id)
+        {
+            members.push(PackageMember {
+                name: row.get(0)?,
+                subprogram_id,
+                overload: row.get(2)?,
+                arguments: Vec::new(),
+            });
+        }
+        if let Some(position) = row.get::<Option<u32>>(4)?
+            && let Some(member) = members.last_mut()
+        {
+            member.arguments.push(PackageArgument {
+                name: row.get(3)?,
+                position,
+                data_type: row.get::<Option<String>>(5)?.unwrap_or_default(),
+                direction: row.get(6)?,
+                defaulted: row.get::<Option<String>>(7)?.as_deref() == Some("Y"),
+            });
+        }
+    }
+    Ok(members)
 }
 
 pub(super) fn query_grid(

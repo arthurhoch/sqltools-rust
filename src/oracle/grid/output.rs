@@ -72,11 +72,32 @@ pub struct GridArea {
 pub struct GridView<'a> {
     pub grid: &'a Grid,
     pub transposed: bool,
+    order: Option<&'a [usize]>,
 }
 
 impl<'a> GridView<'a> {
+    pub fn new(grid: &'a Grid, transposed: bool) -> Self {
+        Self {
+            grid,
+            transposed,
+            order: None,
+        }
+    }
+
+    pub(crate) fn with_order(self, order: Option<&'a [usize]>) -> Self {
+        Self { order, ..self }
+    }
+
+    pub(crate) fn record(self, index: usize) -> Option<usize> {
+        if let Some(order) = self.order {
+            order.get(index).copied()
+        } else {
+            (index < self.grid.rows.len()).then_some(index)
+        }
+    }
+
     pub fn size(self) -> (usize, usize) {
-        let rows = self.grid.rows.len();
+        let rows = self.order.map_or(self.grid.rows.len(), <[_]>::len);
         let columns = self.grid.columns.len();
         if self.transposed {
             (columns, rows)
@@ -99,7 +120,7 @@ impl<'a> GridView<'a> {
         } else {
             (row, column)
         };
-        self.grid.rows.get(row)?.get(column)
+        self.grid.rows.get(self.record(row)?)?.get(column)
     }
 
     pub fn header(self, column: usize) -> Cow<'a, str> {
@@ -550,10 +571,7 @@ mod tests {
     #[test]
     fn selected_format_preserves_quotes_dates_and_exact_numbers() {
         let grid = result();
-        let view = GridView {
-            grid: &grid,
-            transposed: false,
-        };
+        let view = GridView::new(&grid, false);
         let area = GridArea {
             rows: 0..2,
             columns: 1..4,
@@ -574,10 +592,7 @@ mod tests {
     #[test]
     fn xml_attributes_are_unique_and_transposed_tsv_has_visual_row_labels() {
         let grid = result();
-        let view = GridView {
-            grid: &grid,
-            transposed: false,
-        };
+        let view = GridView::new(&grid, false);
         let text = view
             .export(&view.area(), GridFormat::XmlAttributes, true)
             .unwrap();
@@ -585,10 +600,7 @@ mod tests {
         let row = xml.root_element().first_element_child().unwrap();
         assert_eq!(row.attribute("Name___label"), Some("D'A<&"));
         assert_eq!(row.attribute("Name___label_2"), Some("line\nnext"));
-        let view = GridView {
-            grid: &grid,
-            transposed: true,
-        };
+        let view = GridView::new(&grid, true);
         let area = GridArea {
             rows: 1..3,
             columns: 0..2,

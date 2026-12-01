@@ -24,6 +24,8 @@ pub(super) enum SideTab {
     Viewer,
     Outline,
     Files,
+    OpenFiles,
+    Properties,
 }
 
 impl SideTab {
@@ -33,6 +35,8 @@ impl SideTab {
             Self::Viewer => "Object Viewer",
             Self::Outline => "Code Outline",
             Self::Files => "Files",
+            Self::OpenFiles => "Open Files",
+            Self::Properties => "Properties",
         }
     }
 }
@@ -44,9 +48,10 @@ pub(super) struct Browser {
     pub kind: String,
     pub objects: Vec<ObjectRef>,
     pub schemas: Vec<String>,
-    pub selected: BTreeSet<String>,
+    pub selected: BTreeSet<usize>,
     pub details: Option<ObjectDetails>,
-    pub details_tab: usize,
+    pub description_destination: SideTab,
+    pub details_tab: ObjectPage,
     outline: OutlineCache,
     folder: Option<PathBuf>,
     entries: Vec<PathBuf>,
@@ -63,12 +68,28 @@ impl Default for Browser {
             schemas: Vec::new(),
             selected: BTreeSet::new(),
             details: None,
-            details_tab: 0,
+            description_destination: SideTab::Viewer,
+            details_tab: ObjectPage::Section(0),
             outline: OutlineCache::default(),
             folder: None,
             entries: Vec::new(),
         }
     }
+}
+
+impl Browser {
+    fn selected_objects(&self) -> impl Iterator<Item = &ObjectRef> {
+        self.selected
+            .iter()
+            .filter_map(|&index| self.objects.get(index))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ObjectPage {
+    Section(usize),
+    Members,
+    Source,
 }
 
 #[derive(Default)]
@@ -190,6 +211,8 @@ impl Results {
                 self.query_grid.reset_view();
                 self.pending_output = None;
                 self.active = index;
+            } else {
+                self.query_grid.rows_appended(existing, self.pivot);
             }
         } else {
             if self.grids.len() == 8 {
@@ -230,7 +253,7 @@ impl Selection {
 }
 
 enum ObjectAction {
-    Describe(ObjectRef),
+    Describe(ObjectRef, SideTab),
     Query(ObjectRef, bool),
     Ddl(ObjectRef),
     Transform(ObjectRef),
@@ -241,9 +264,8 @@ impl App {
     pub(super) fn transform_selected_table(&mut self) {
         let table = self
             .browser
-            .objects
-            .iter()
-            .find(|object| object.kind == "TABLE" && self.browser.selected.contains(&object.name))
+            .selected_objects()
+            .find(|object| object.kind == "TABLE")
             .or_else(|| {
                 self.browser
                     .details
@@ -312,12 +334,7 @@ impl App {
             .objects
             .iter()
             .find(|object| name.as_deref() == Some(&object.name))
-            .or_else(|| {
-                self.browser
-                    .objects
-                    .iter()
-                    .find(|object| self.browser.selected.contains(&object.name))
-            })
+            .or_else(|| self.browser.selected_objects().next())
             .cloned();
         let Some(object) = selected else {
             self.notice(
@@ -330,7 +347,7 @@ impl App {
             A::QuickQuery | A::QuickCount if object.has_rows() => {
                 ObjectAction::Query(object, matches!(command, A::QuickCount))
             }
-            A::FindObject => ObjectAction::Describe(object),
+            A::FindObject => ObjectAction::Describe(object, SideTab::Viewer),
             A::LoadDdl => ObjectAction::Ddl(object),
             _ => {
                 self.notice("Select a table, view, materialized view, or synonym.");
@@ -352,6 +369,8 @@ impl App {
                         (SideTab::Viewer, "Viewer"),
                         (SideTab::Outline, "Outline"),
                         (SideTab::Files, "Files"),
+                        (SideTab::OpenFiles, "Open Files"),
+                        (SideTab::Properties, "Properties"),
                     ] {
                         ui.selectable_value(&mut self.browser.tab, candidate, label)
                             .on_hover_text(candidate.title());
@@ -382,6 +401,8 @@ impl App {
             SideTab::Viewer => self.object_viewer(ui),
             SideTab::Outline => self.outline(ui),
             SideTab::Files => self.file_panel(ui),
+            SideTab::OpenFiles => self.open_files_panel(ui),
+            SideTab::Properties => self.object_properties(ui),
         }
     }
 
@@ -469,15 +490,23 @@ impl App {
 
         let filter = self.browser.filter.to_uppercase();
         let mut action = None;
-        egui::ScrollArea::vertical()
-            .id_salt("objects")
-            .show(ui, |ui| {
-                for object in self
-                    .browser
-                    .objects
-                    .iter()
-                    .filter(|object| object.name.to_uppercase().contains(&filter))
-                {
+        let visible: Vec<_> = self
+            .browser
+            .objects
+            .iter()
+            .enumerate()
+            .filter_map(|(index, object)| {
+                (filter.is_empty() || object.name.to_uppercase().contains(&filter)).then_some(index)
+            })
+            .collect();
+        let row_height = ui.spacing().interact_size.y;
+        egui::ScrollArea::vertical().id_salt("objects").show_rows(
+            ui,
+            row_height,
+            visible.len(),
+            |ui, rows| {
+                for &index in &visible[rows] {
+                    let object = &self.browser.objects[index];
                     ui.push_id((&object.owner, &object.kind, &object.name), |ui| {
                         let marker = if object.status == "INVALID" {
                             "!"
@@ -485,18 +514,22 @@ impl App {
                             "▪"
                         };
                         let text = format!("{marker}  {}", object.name);
-                        let response =
-                            ui.selectable_label(self.browser.selected.contains(&object.name), text);
+                        let response = ui.add_sized(
+                            [ui.available_width(), row_height],
+                            egui::Button::selectable(self.browser.selected.contains(&index), text)
+                                .truncate(),
+                        );
                         if response.clicked() {
                             if !ui.input(|i| i.modifiers.command || i.modifiers.shift) {
                                 self.browser.selected.clear();
-                                self.browser.selected.insert(object.name.clone());
-                            } else if !self.browser.selected.remove(&object.name) {
-                                self.browser.selected.insert(object.name.clone());
+                                self.browser.selected.insert(index);
+                            } else if !self.browser.selected.remove(&index) {
+                                self.browser.selected.insert(index);
                             }
                         }
                         if response.double_clicked() {
-                            action = Some(ObjectAction::Describe(object.clone()));
+                            action =
+                                Some(ObjectAction::Describe(object.clone(), SideTab::Properties));
                         }
                         response
                             .on_hover_text(format!(
@@ -507,7 +540,17 @@ impl App {
                             ))
                             .context_menu(|ui| {
                                 if ui.button("Show in Object Viewer").clicked() {
-                                    action = Some(ObjectAction::Describe(object.clone()));
+                                    action = Some(ObjectAction::Describe(
+                                        object.clone(),
+                                        SideTab::Viewer,
+                                    ));
+                                    ui.close();
+                                }
+                                if ui.button("Properties").clicked() {
+                                    action = Some(ObjectAction::Describe(
+                                        object.clone(),
+                                        SideTab::Properties,
+                                    ));
                                     ui.close();
                                 }
                                 if object.has_rows() {
@@ -567,7 +610,8 @@ impl App {
                             });
                     });
                 }
-            });
+            },
+        );
         if let Some(action) = action {
             self.object_action(action);
         }
@@ -575,8 +619,10 @@ impl App {
 
     fn object_action(&mut self, action: ObjectAction) {
         match action {
-            ObjectAction::Describe(object) => {
-                self.submit(Task::Describe(object), "Describing object");
+            ObjectAction::Describe(object, destination) => {
+                if self.submit(Task::Describe(object), "Describing object") {
+                    self.browser.description_destination = destination;
+                }
             }
             ObjectAction::Ddl(object) => {
                 self.submit(Task::Ddl(vec![object]), "Loading DDL");
@@ -600,6 +646,61 @@ impl App {
         }
     }
 
+    pub(super) fn describe_selected_properties(&mut self) {
+        let selected = self.browser.selected_objects().next().cloned();
+        if let Some(object) = selected {
+            self.object_action(ObjectAction::Describe(object, SideTab::Properties));
+        }
+    }
+
+    fn object_properties(&mut self, ui: &mut Ui) {
+        let Some(details) = &self.browser.details else {
+            ui.label("Choose an object from the Object List.");
+            return;
+        };
+        bar_frame(ui, 6, 4).show(ui, |ui| {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(details.object.identifier())
+                        .strong()
+                        .monospace(),
+                )
+                .selectable(true),
+            );
+            if ui.small_button("Object Viewer").clicked() {
+                self.browser.tab = SideTab::Viewer;
+            }
+        });
+        if details.properties.is_empty() {
+            ui.label("No dictionary properties are visible for this object.");
+            return;
+        }
+        let row_height = ui.spacing().interact_size.y;
+        egui::ScrollArea::both()
+            .id_salt("oracle-object-properties")
+            .show_rows(ui, row_height, details.properties.len(), |ui, rows| {
+                for (name, value) in &details.properties[rows] {
+                    ui.horizontal(|ui| {
+                        ui.add_sized([145.0, row_height], egui::Label::new(name).truncate())
+                            .on_hover_text(name);
+                        let value = if matches!(value, oracle::Cell::Null) {
+                            "NULL"
+                        } else {
+                            value.text()
+                        };
+                        ui.add(egui::Label::new(value).truncate().selectable(true))
+                            .on_hover_text(value)
+                            .context_menu(|ui| {
+                                if ui.button("Copy Value").clicked() {
+                                    ui.ctx().copy_text(value.to_owned());
+                                    ui.close();
+                                }
+                            });
+                    });
+                }
+            });
+    }
+
     fn object_viewer(&mut self, ui: &mut Ui) {
         let Some(details) = &self.browser.details else {
             ui.label("Choose an object from the Object List.");
@@ -607,10 +708,13 @@ impl App {
         };
         let mut action = None;
         bar_frame(ui, 6, 4).show(ui, |ui| {
-            ui.label(
-                RichText::new(details.object.identifier())
-                    .monospace()
-                    .strong(),
+            ui.add(
+                egui::Label::new(
+                    RichText::new(details.object.identifier())
+                        .monospace()
+                        .strong(),
+                )
+                .selectable(true),
             );
             ui.label(RichText::new(&details.object.kind).small());
             ui.horizontal(|ui| {
@@ -620,38 +724,61 @@ impl App {
                 if details.object.has_rows() && ui.small_button("Query").clicked() {
                     action = Some(ObjectAction::Query(details.object.clone(), false));
                 }
+                if ui.small_button("Properties").clicked() {
+                    self.browser.tab = SideTab::Properties;
+                }
             });
             egui::ComboBox::from_id_salt("object-section")
-                .selected_text(
-                    details
+                .selected_text(match self.browser.details_tab {
+                    ObjectPage::Section(index) => details
                         .sections
-                        .get(self.browser.details_tab)
-                        .map_or("Source", |grid| &grid.title),
-                )
+                        .get(index)
+                        .map_or("Details", |grid| &grid.title),
+                    ObjectPage::Members => "Package Members",
+                    ObjectPage::Source => "Source",
+                })
                 .show_ui(ui, |ui| {
                     for (index, grid) in details.sections.iter().enumerate() {
-                        ui.selectable_value(&mut self.browser.details_tab, index, &grid.title);
+                        ui.selectable_value(
+                            &mut self.browser.details_tab,
+                            ObjectPage::Section(index),
+                            &grid.title,
+                        );
+                    }
+                    if !details.package_members.is_empty() {
+                        ui.selectable_value(
+                            &mut self.browser.details_tab,
+                            ObjectPage::Members,
+                            "Package Members",
+                        );
                     }
                     if !details.source.is_empty() {
                         ui.selectable_value(
                             &mut self.browser.details_tab,
-                            details.sections.len(),
+                            ObjectPage::Source,
                             "Source",
                         );
                     }
                 });
         });
         let mut selected = Selection::default();
-        if let Some(grid) = details.sections.get(self.browser.details_tab) {
-            if let Some(view) = show_grid(ui, "object-detail", grid, false, &mut selected) {
-                self.cell_view = Some(view);
+        match self.browser.details_tab {
+            ObjectPage::Section(index) => {
+                if let Some(grid) = details.sections.get(index)
+                    && let Some(view) = show_grid(ui, "object-detail", grid, false, &mut selected)
+                {
+                    self.cell_view = Some(view);
+                }
             }
-        } else {
-            egui::ScrollArea::both().show(ui, |ui| {
-                ui.add(
-                    egui::Label::new(RichText::new(&details.source).monospace()).selectable(true),
-                );
-            });
+            ObjectPage::Members => package_members(ui, details),
+            ObjectPage::Source => {
+                egui::ScrollArea::both().show(ui, |ui| {
+                    ui.add(
+                        egui::Label::new(RichText::new(&details.source).monospace())
+                            .selectable(true),
+                    );
+                });
+            }
         }
         if let Some(action) = action {
             self.object_action(action);
@@ -864,6 +991,7 @@ impl App {
                                     .changed()
                                 {
                                     results.query_grid.reset_view();
+                                    results.pending_output = None;
                                 }
                             }
                         });
@@ -878,12 +1006,12 @@ impl App {
                     fetch = Some((results.active, cursor));
                 }
                 if ui.checkbox(&mut results.pivot, "Pivot").changed() {
-                    results.query_grid.reset_view();
+                    results.query_grid.reset_orientation();
                 }
-                let view = GridView {
-                    grid,
-                    transposed: results.pivot,
-                };
+                let view = GridView::new(grid, results.pivot);
+                if ui.small_button("Find…").clicked() {
+                    results.query_grid.open_search();
+                }
                 for (label, operation) in [("Copy", Transfer::Copy), ("Export…", Transfer::Export)]
                 {
                     if ui
@@ -903,10 +1031,7 @@ impl App {
                 }
             });
         });
-        let view = GridView {
-            grid: &results.grids[results.active],
-            transposed: results.pivot,
-        };
+        let view = GridView::new(&results.grids[results.active], results.pivot);
         let orientation = if results.pivot {
             "query-pivot"
         } else {
@@ -939,6 +1064,13 @@ impl App {
         }
     }
 
+    pub(super) fn handle_grid_find(&mut self, context: &egui::Context) -> bool {
+        let results = &mut self.documents[self.active].results;
+        self.show_results
+            && results.tab == ResultTab::Query
+            && results.query_grid.find_shortcuts(context)
+    }
+
     pub(super) fn grid_menu(&mut self, ui: &mut Ui) {
         let mut options = self.grid_output_options();
         let results = &mut self.documents[self.active].results;
@@ -946,10 +1078,7 @@ impl App {
             ui.label("Execute a query to work with the grid.");
             return;
         };
-        let view = GridView {
-            grid,
-            transposed: results.pivot,
-        };
+        let view = GridView::new(grid, results.pivot);
         let request = query_grid::output_menu(ui, view, &results.query_grid, options);
         if ui.button("Copy Column Header").clicked() {
             ui.ctx()
@@ -964,6 +1093,12 @@ impl App {
             results.query_grid.select_all(view);
             ui.close();
         }
+        if ui.button("Find in Grid…").clicked() {
+            results.query_grid.open_search();
+            results.tab = ResultTab::Query;
+            self.show_results = true;
+            ui.close();
+        }
         ui.separator();
         if ui.button("Size Columns to Data").clicked() {
             results.query_grid.fit_columns(ui, view, true);
@@ -974,7 +1109,7 @@ impl App {
             ui.close();
         }
         if ui.checkbox(&mut results.pivot, "Pivot").changed() {
-            results.query_grid.reset_view();
+            results.query_grid.reset_orientation();
         }
         ui.separator();
         ui.menu_button("Copy/Export Options", |ui| {
@@ -1011,10 +1146,6 @@ impl App {
         let Some(grid) = results.grids.get(results.active) else {
             return;
         };
-        let view = GridView {
-            grid,
-            transposed: results.pivot,
-        };
         let path = if matches!(request.operation, Transfer::Export) {
             let ext = request.format.extension();
             let Some(path) = rfd::FileDialog::new()
@@ -1028,7 +1159,7 @@ impl App {
         } else {
             None
         };
-        let text = match view.export(&request.area, request.format, request.headers) {
+        let text = match request.render(grid) {
             Ok(text) => text,
             Err(error) => {
                 self.notice(error.to_string());
@@ -1244,6 +1375,44 @@ fn empty(ui: &mut Ui, message: &str) {
         ui.add_space(8.0);
         ui.label(RichText::new(message).weak());
     });
+}
+
+fn package_members(ui: &mut Ui, details: &ObjectDetails) {
+    egui::ScrollArea::both()
+        .id_salt("oracle-package-members")
+        .show(ui, |ui| {
+            ui.push_id((&details.object.owner, &details.object.name), |ui| {
+                for member in &details.package_members {
+                    let label = match &member.overload {
+                        Some(overload) => format!("{} (overload {overload})", member.name),
+                        None => member.name.clone(),
+                    };
+                    egui::CollapsingHeader::new(label)
+                        .id_salt(member.subprogram_id)
+                        .show(ui, |ui| {
+                            if member.arguments.is_empty() {
+                                ui.label("No parameters");
+                            }
+                            for argument in &member.arguments {
+                                let text = if argument.position == 0 {
+                                    format!("RETURN {}", argument.data_type)
+                                } else {
+                                    let name = argument.name.as_deref().unwrap_or("(unnamed)");
+                                    let default = if argument.defaulted { " DEFAULT" } else { "" };
+                                    format!(
+                                        "{name} {} {}{default}",
+                                        argument.direction, argument.data_type
+                                    )
+                                };
+                                ui.add(
+                                    egui::Label::new(RichText::new(text).monospace())
+                                        .selectable(true),
+                                );
+                            }
+                        });
+                }
+            });
+        });
 }
 
 fn show_grid(
