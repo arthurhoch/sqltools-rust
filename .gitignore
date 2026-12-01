@@ -1,0 +1,6 @@
+/target/
+/.DS_Store
+/sqlt.20-41.tar.bz2
+/sqlt.20.final/
+/dist/
+*.sqltools-workspace
