@@ -135,7 +135,11 @@ pub struct Settings {
     pub editor_size: f32,
     pub use_dbms_output: bool,
     pub session_statistics: bool,
+    pub halt_on_error: bool,
     pub dark_mode: bool,
+    pub ruler: bool,
+    pub column_marker: bool,
+    pub line_numbers: bool,
     pub autosave: bool,
     pub keep_history: bool,
 }
@@ -148,7 +152,11 @@ impl Default for Settings {
             editor_size: 12.0,
             use_dbms_output: false,
             session_statistics: false,
+            halt_on_error: true,
             dark_mode: false,
+            ruler: true,
+            column_marker: true,
+            line_numbers: true,
             autosave: true,
             keep_history: false,
         }

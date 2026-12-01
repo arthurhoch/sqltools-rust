@@ -35,7 +35,9 @@ pub(super) struct Session {
 
 impl Session {
     pub(super) fn info(&self) -> SessionInfo {
-        self.info.clone()
+        let mut info = self.info.clone();
+        info.cursors = self.cursors.iter().map(Fetch::id).collect();
+        info
     }
 
     pub(super) fn set_bind(&mut self, name: String, value: Bind) {
@@ -118,8 +120,19 @@ impl Session {
                 rows,
                 start_line,
                 statistics,
+                halt_on_error,
             } => {
-                self.run_script(&source, rows, start_line, statistics, cancel, emit);
+                self.run_script(
+                    ScriptRun {
+                        source: &source,
+                        rows,
+                        start_line,
+                        statistics,
+                        halt_on_error,
+                    },
+                    cancel,
+                    emit,
+                );
             }
             Task::Fetch { cursor, rows } => {
                 let position = self
@@ -298,15 +311,14 @@ impl Session {
         Ok(())
     }
 
-    fn run_script(
-        &mut self,
-        source: &str,
-        rows: usize,
-        start_line: usize,
-        statistics: bool,
-        cancel: &AtomicBool,
-        emit: &impl Fn(Event),
-    ) {
+    fn run_script(&mut self, run: ScriptRun<'_>, cancel: &AtomicBool, emit: &impl Fn(Event)) {
+        let ScriptRun {
+            source,
+            rows,
+            start_line,
+            statistics,
+            halt_on_error,
+        } = run;
         let statements = script::split(source);
         if statements.is_empty() {
             emit(Event::Output("No statement to execute.".into()));
@@ -322,8 +334,11 @@ impl Session {
             let result = check_cancel(cancel)
                 .and_then(|()| self.run_statement(source, &statement, rows, cancel, emit));
             if let Err(error) = result {
+                let recoverable = matches!(error, Error::Database { .. } | Error::Input(_));
                 self.report(error, Some(line), emit);
-                break;
+                if halt_on_error || !recoverable {
+                    break;
+                }
             }
         }
         if statistics
@@ -334,13 +349,30 @@ impl Session {
                 .and_then(|before| session_stats(connection).ok().map(|after| (before, after)))
             {
                 Some((before, after)) => {
-                    emit(Event::Output("Session statistics".into()));
-                    for (name, end) in after {
-                        let change = end - before.get(&name).copied().unwrap_or_default();
-                        if change != 0 {
-                            emit(Event::Output(format!("  {name}: {change:+}")));
-                        }
-                    }
+                    let rows = after
+                        .into_iter()
+                        .filter_map(|(name, end)| {
+                            let change = end - before.get(&name).copied().unwrap_or_default();
+                            (change != 0)
+                                .then(|| vec![Cell::Text(name), Cell::Number(change.to_string())])
+                        })
+                        .collect();
+                    let columns = vec![
+                        super::Column {
+                            name: "Statistic".into(),
+                            data_type: "VARCHAR2".into(),
+                        },
+                        super::Column {
+                            name: "Change".into(),
+                            data_type: "NUMBER".into(),
+                        },
+                    ];
+                    emit(Event::Statistics(super::Grid {
+                        title: "Statistics".into(),
+                        columns,
+                        rows,
+                        more: None,
+                    }));
                 }
                 None => emit(Event::Output(
                     "Session statistics require access to V$MYSTAT and V$STATNAME.".into(),
@@ -507,10 +539,14 @@ impl Session {
             .unwrap_or_default()
             .trim_end_matches(';')
             .to_ascii_uppercase();
-        if sql.trim().eq_ignore_ascii_case("COMMIT") {
+        if sql.trim().eq_ignore_ascii_case("COMMIT")
+            || sql.trim().eq_ignore_ascii_case("COMMIT WORK")
+        {
             return self.transaction(Transaction::Commit, emit);
         }
-        if sql.trim().eq_ignore_ascii_case("ROLLBACK") {
+        if sql.trim().eq_ignore_ascii_case("ROLLBACK")
+            || sql.trim().eq_ignore_ascii_case("ROLLBACK WORK")
+        {
             return self.transaction(Transaction::Rollback, emit);
         }
         if self.info.read_only && !matches!(command.as_str(), "SELECT" | "WITH") {
@@ -538,22 +574,7 @@ impl Session {
             // An interrupted DML/PLSQL call may still have changed the open transaction.
             self.info.pending_transaction = true;
             let mut result = statement.execute_named(&refs)?;
-            let output = result.out_bind_data();
-            for (index, column) in output.columns().iter().enumerate() {
-                if column.db_type() == oracledb::DB_TYPE_CURSOR {
-                    // Ref cursors own a statement. Transfer them from the result row.
-                    continue;
-                }
-                let name = script::bind_name(column.name());
-                if let Some(bind) = self.binds.get_mut(&name) {
-                    let value = decode(&output, index, column)?;
-                    bind.text = match value {
-                        Cell::Null => None,
-                        cell => Some(cell.text().into()),
-                    };
-                }
-            }
-            let mut output = output;
+            let mut output = result.out_bind_data();
             let mut result_cursors = Vec::new();
             for index in 0..output.columns().len() {
                 let column = &output.columns()[index];
@@ -561,6 +582,19 @@ impl Session {
                     let name = column.name().to_owned();
                     if let Some(cursor) = output.take::<Option<Cursor>>(index)? {
                         result_cursors.push((name, cursor));
+                    }
+                } else {
+                    let name = column.name().to_owned();
+                    let bind = if self.binds.contains_key(&name) {
+                        self.binds.get_mut(&name)
+                    } else {
+                        self.binds.get_mut(&script::bind_name(&name))
+                    };
+                    if let Some(bind) = bind {
+                        bind.text = match decode(&mut output, index)? {
+                            Cell::Null => None,
+                            cell => Some(cell.text().into()),
+                        };
                     }
                 }
             }
@@ -733,6 +767,14 @@ impl Session {
         }
         Ok(())
     }
+}
+
+struct ScriptRun<'a> {
+    source: &'a str,
+    rows: usize,
+    start_line: usize,
+    statistics: bool,
+    halt_on_error: bool,
 }
 
 fn endpoint(profile: &Profile, timeout: Duration) -> Result<String> {

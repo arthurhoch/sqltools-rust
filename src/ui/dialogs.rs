@@ -579,7 +579,11 @@ impl App {
         }
     }
 
-    fn search_editor(&mut self, action: u8) {
+    pub(super) fn search_editor(&mut self, action: u8) {
+        if self.find.needle.is_empty() {
+            self.find.open = true;
+            return;
+        }
         let pattern = match pattern(&self.find.needle, self.find.case_sensitive, self.find.regex) {
             Ok(pattern) => pattern,
             Err(error) => {
@@ -614,10 +618,19 @@ impl App {
                 document.editor.selection.end
             },
         );
-        let Some(found) = pattern
-            .find_at(text, position)
-            .or_else(|| pattern.find(text))
-        else {
+        let found = if action == 3 {
+            let before = crate::script::char_to_byte(text, document.editor.selection.start);
+            pattern
+                .find_iter(text)
+                .take_while(|found| found.start() < before)
+                .last()
+                .or_else(|| pattern.find_iter(text).last())
+        } else {
+            pattern
+                .find_at(text, position)
+                .or_else(|| pattern.find(text))
+        };
+        let Some(found) = found else {
             self.find.error = "No matches.".into();
             return;
         };

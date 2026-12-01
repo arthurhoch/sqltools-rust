@@ -45,6 +45,7 @@ struct Job {
     document: u64,
     fetching: Option<usize>,
     label: &'static str,
+    step_to: Option<usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -85,7 +86,10 @@ enum Action {
     ReadOnly,
     OutputOn,
     Stats,
+    HaltOnError,
     Run,
+    RunFrom,
+    RunStep,
     Script,
     Explain,
     Cancel,
@@ -99,7 +103,22 @@ enum Action {
     Lower,
     ToggleBookmark,
     NextBookmark,
+    PreviousBookmark,
+    ClearBookmarks,
     Find,
+    FindNext,
+    FindPrevious,
+    NextError,
+    PreviousError,
+    QuickQuery,
+    QuickCount,
+    FindObject,
+    LoadDdl,
+    Cut,
+    Copy,
+    Paste,
+    Undo,
+    Redo,
     GoTo,
     FindFiles,
     Complete,
@@ -255,6 +274,7 @@ impl App {
                 document: id,
                 fetching: None,
                 label,
+                step_to: None,
             });
             true
         } else {
@@ -294,6 +314,9 @@ impl App {
                         self.browser.schemas.clear();
                         self.browser.details = None;
                     }
+                    for document in &mut self.documents {
+                        document.results.retain_cursors(&status.cursors);
+                    }
                     self.session = status;
                 }
                 Event::Grid(grid) => {
@@ -313,6 +336,11 @@ impl App {
                         results.tab = ResultTab::Plan;
                     }
                 }
+                Event::Statistics(grid) => {
+                    if let Some(index) = document {
+                        self.documents[index].results.statistics = Some(grid);
+                    }
+                }
                 Event::Output(message) => {
                     if self.job.as_ref().is_some_and(|job| {
                         job.label == "Testing connection" || job.label == "Connecting"
@@ -324,6 +352,9 @@ impl App {
                     }
                 }
                 Event::Error { line, message } => {
+                    if let Some(job) = &mut self.job {
+                        job.step_to = None;
+                    }
                     self.output_status = message.clone();
                     if let Some(index) = document {
                         let results = &mut self.documents[index].results;
@@ -358,7 +389,12 @@ impl App {
                 }
                 Event::Ddl { title, text } => self.new_document(text, Some(title)),
                 Event::Finished => {
-                    self.job = None;
+                    if let Some(job) = self.job.take()
+                        && let Some(line) = job.step_to
+                        && let Some(index) = document
+                    {
+                        self.documents[index].editor.goto = Some(line);
+                    }
                 }
             }
         }
@@ -393,6 +429,7 @@ impl App {
         let selection = document.editor.selection.clone();
         let selected =
             script::char_to_byte(text, selection.start)..script::char_to_byte(text, selection.end);
+        let mut step_to = None;
         let (source, start_line) = if !selected.is_empty() {
             (
                 &text[selected.clone()],
@@ -407,7 +444,17 @@ impl App {
         } else if let Some(statement) =
             script::at_cursor(text, script::char_to_byte(text, document.editor.caret))
         {
-            (statement.text(text), statement.line)
+            if matches!(action, Action::RunFrom) {
+                (&text[statement.bytes.start..], statement.line)
+            } else {
+                if matches!(action, Action::RunStep) {
+                    step_to = script::split(text)
+                        .into_iter()
+                        .find(|next| next.bytes.start > statement.bytes.start)
+                        .map(|next| next.line);
+                }
+                (statement.text(text), statement.line)
+            }
         } else {
             self.output_status = "No SQL to execute.".into();
             return;
@@ -429,6 +476,7 @@ impl App {
                 start_line,
                 rows: self.preferences.settings.row_limit,
                 statistics: self.preferences.settings.session_statistics,
+                halt_on_error: self.preferences.settings.halt_on_error,
             }
         };
         let label = if matches!(action, Action::Explain) {
@@ -437,6 +485,9 @@ impl App {
             "Executing"
         };
         if self.submit(task, label) {
+            if let Some(job) = &mut self.job {
+                job.step_to = step_to;
+            }
             self.show_results = true;
             if !matches!(action, Action::Explain) {
                 self.document_mut().results.begin_run();
@@ -535,7 +586,13 @@ impl App {
                     !self.preferences.settings.session_statistics;
                 self.persist_preferences();
             }
-            Action::Run | Action::Script | Action::Explain => self.execute_worksheet(action),
+            Action::HaltOnError => {
+                self.preferences.settings.halt_on_error = !self.preferences.settings.halt_on_error;
+                self.persist_preferences();
+            }
+            Action::Run | Action::RunFrom | Action::RunStep | Action::Script | Action::Explain => {
+                self.execute_worksheet(action)
+            }
             Action::Cancel => {
                 if let Some(worker) = &self.worker
                     && let Some(job) = &mut self.job
@@ -552,6 +609,14 @@ impl App {
             }
             Action::Find => {
                 self.find.open = true;
+            }
+            Action::FindNext => self.search_editor(0),
+            Action::FindPrevious => self.search_editor(3),
+            Action::NextError | Action::PreviousError => {
+                self.jump_to_error(matches!(action, Action::NextError))
+            }
+            Action::QuickQuery | Action::QuickCount | Action::FindObject | Action::LoadDdl => {
+                self.object_at_cursor(action)
             }
             Action::GoTo => {
                 self.jump = Some(self.document().editor.line_column.0);
@@ -580,6 +645,13 @@ impl App {
             | Action::Lower
             | Action::ToggleBookmark
             | Action::NextBookmark
+            | Action::PreviousBookmark
+            | Action::ClearBookmarks
+            | Action::Cut
+            | Action::Copy
+            | Action::Paste
+            | Action::Undo
+            | Action::Redo
             | Action::Complete => self.editor_action(action, context),
         }
     }
@@ -635,15 +707,35 @@ impl App {
             ),
             (Modifiers::COMMAND, Key::G, Action::GoTo),
             (Modifiers::COMMAND, Key::Slash, Action::Comment),
-            (Modifiers::COMMAND, Key::D, Action::Duplicate),
+            (Modifiers::CTRL, Key::F4, Action::Close),
+            (Modifiers::COMMAND, Key::H, Action::Find),
+            (Modifiers::NONE, Key::F3, Action::FindNext),
+            (Modifiers::SHIFT, Key::F3, Action::FindPrevious),
+            (Modifiers::COMMAND, Key::R, Action::Redo),
             (Modifiers::COMMAND, Key::Space, Action::Complete),
             (Modifiers::CTRL, Key::Enter, Action::Run),
-            (Modifiers::NONE, Key::F9, Action::Run),
+            (Modifiers::NONE, Key::F10, Action::Run),
+            (Modifiers::ALT, Key::F10, Action::Run),
+            (Modifiers::CTRL, Key::F10, Action::RunStep),
             (Modifiers::NONE, Key::F5, Action::Script),
-            (Modifiers::NONE, Key::F10, Action::Explain),
+            (Modifiers::CTRL, Key::F5, Action::RunFrom),
+            (Modifiers::NONE, Key::F9, Action::Explain),
+            (Modifiers::NONE, Key::F11, Action::QuickQuery),
+            (Modifiers::CTRL, Key::F11, Action::QuickCount),
+            (Modifiers::NONE, Key::F12, Action::FindObject),
+            (Modifiers::CTRL, Key::F12, Action::LoadDdl),
+            (Modifiers::ALT, Key::F12, Action::LoadDdl),
+            (Modifiers::NONE, Key::F4, Action::NextError),
+            (Modifiers::SHIFT, Key::F4, Action::PreviousError),
             (Modifiers::NONE, Key::Escape, Action::Cancel),
             (Modifiers::CTRL, Key::F2, Action::ToggleBookmark),
             (Modifiers::NONE, Key::F2, Action::NextBookmark),
+            (Modifiers::SHIFT, Key::F2, Action::PreviousBookmark),
+            (
+                Modifiers::CTRL | Modifiers::SHIFT,
+                Key::F2,
+                Action::ClearBookmarks,
+            ),
             (
                 Modifiers::ALT,
                 Key::Num3,
@@ -827,6 +919,16 @@ impl App {
             ui.menu_button("View", |ui| {
                 ui.checkbox(&mut self.show_browser, "Side Panel");
                 ui.checkbox(&mut self.show_results, "Results Panel");
+                let settings = &mut self.preferences.settings;
+                let changed = ui
+                    .checkbox(&mut settings.line_numbers, "Line Numbers")
+                    .changed()
+                    | ui.checkbox(&mut settings.ruler, "Ruler").changed()
+                    | ui.checkbox(&mut settings.column_marker, "Column Markers")
+                        .changed();
+                if changed {
+                    self.persist_preferences();
+                }
                 self.menu_entries(
                     ui,
                     &context,
@@ -914,9 +1016,25 @@ impl App {
                     ui,
                     &context,
                     &[
-                        ("Execute Statement      F9", Action::Run),
+                        ("Execute Current      F10", Action::Run),
+                        ("Execute and Step      Ctrl+F10", Action::RunStep),
                         ("Run Script      F5", Action::Script),
-                        ("Explain Plan      F10", Action::Explain),
+                        ("Execute from Cursor      Ctrl+F5", Action::RunFrom),
+                        ("Quick Query      F11", Action::QuickQuery),
+                        ("Quick Count      Ctrl+F11", Action::QuickCount),
+                        ("Find Object      F12", Action::FindObject),
+                        ("Load DDL Script      Ctrl+F12", Action::LoadDdl),
+                        ("Explain Plan      F9", Action::Explain),
+                        ("Next Error      F4", Action::NextError),
+                        ("Previous Error      Shift+F4", Action::PreviousError),
+                        (
+                            if self.preferences.settings.halt_on_error {
+                                "✓ Halt Execution on Errors"
+                            } else {
+                                "Halt Execution on Errors"
+                            },
+                            Action::HaltOnError,
+                        ),
                     ],
                 )
             });
@@ -973,8 +1091,14 @@ impl App {
             | Action::Refresh
             | Action::Explain
             | Action::Extract
+            | Action::QuickQuery
+            | Action::QuickCount
+            | Action::FindObject
+            | Action::LoadDdl
             | Action::RecycleBin => self.job.is_none() && self.session.connection.is_some(),
-            Action::Run | Action::Script | Action::Connect => self.job.is_none(),
+            Action::Run | Action::RunFrom | Action::RunStep | Action::Script | Action::Connect => {
+                self.job.is_none()
+            }
             Action::Cancel => self.job.is_some(),
             Action::Reload | Action::Move => self.document().sheet.path.is_some(),
             _ => true,
@@ -999,17 +1123,26 @@ impl App {
                         (6, "Open Snapshot", Action::QuickOpen),
                         (7, "Quick Save Snapshot", Action::QuickSave),
                         (8, "File Panel", Action::ShowSide(SideTab::Files)),
-                        (14, "Find", Action::Find),
-                        (15, "Replace", Action::Find),
-                        (18, "Find in Files", Action::FindFiles),
-                        (19, "Comment / Uncomment", Action::Comment),
-                        (21, "Lowercase", Action::Lower),
-                        (22, "Uppercase", Action::Upper),
-                        (24, "Expand Template or Complete", Action::Complete),
-                        (25, "Toggle Bookmark", Action::ToggleBookmark),
-                        (26, "Next Bookmark", Action::NextBookmark),
+                        (10, "Cut", Action::Cut),
+                        (11, "Copy", Action::Copy),
+                        (12, "Paste", Action::Paste),
+                        (13, "Undo", Action::Undo),
+                        (14, "Redo", Action::Redo),
+                        (15, "Find", Action::Find),
+                        (16, "Replace", Action::Find),
+                        (17, "Find Next", Action::FindNext),
+                        (18, "Find Previous", Action::FindPrevious),
+                        (19, "Find in Files", Action::FindFiles),
+                        (20, "Comment / Uncomment", Action::Comment),
+                        (22, "Lowercase", Action::Lower),
+                        (23, "Uppercase", Action::Upper),
+                        (25, "Expand Template or Complete", Action::Complete),
+                        (26, "Toggle Bookmark", Action::ToggleBookmark),
+                        (27, "Next Bookmark", Action::NextBookmark),
+                        (28, "Previous Bookmark", Action::PreviousBookmark),
+                        (29, "Remove All Bookmarks", Action::ClearBookmarks),
                     ] {
-                        if matches!(index, 4 | 6 | 8 | 14 | 19 | 25) {
+                        if matches!(index, 4 | 6 | 8 | 10 | 13 | 15 | 20 | 26) {
                             ui.separator();
                         }
                         if self
@@ -1075,15 +1208,18 @@ impl App {
                         (0, "Cancel", Action::Cancel),
                         (1, "Commit", Action::Commit),
                         (2, "Rollback", Action::Rollback),
-                        (3, "Execute Current (F9)", Action::Run),
+                        (3, "Execute Current (F10)", Action::Run),
+                        (4, "Execute and Step (Ctrl+F10)", Action::RunStep),
                         (5, "Execute Script (F5)", Action::Script),
+                        (7, "Next Error (F4)", Action::NextError),
+                        (8, "Previous Error (Shift+F4)", Action::PreviousError),
                         (9, "Object List (Alt+3)", Action::ShowSide(SideTab::Objects)),
-                        (10, "Explain Plan (F10)", Action::Explain),
-                        (11, "Object Viewer", Action::ShowSide(SideTab::Viewer)),
+                        (10, "Explain Plan (F9)", Action::Explain),
+                        (11, "Find Object (F12)", Action::FindObject),
                         (12, "DBMS Output", Action::OutputOn),
                         (13, "Session Statistics", Action::Stats),
                     ] {
-                        if matches!(index, 3 | 9 | 12) {
+                        if matches!(index, 3 | 7 | 9 | 12) {
                             ui.separator();
                         }
                         if self

@@ -95,6 +95,7 @@ pub struct SessionInfo {
     pub read_only: bool,
     pub pending_transaction: bool,
     pub dbms_output: bool,
+    pub cursors: Vec<u64>,
 }
 
 pub enum Transaction {
@@ -122,6 +123,7 @@ pub enum Task {
         start_line: usize,
         rows: usize,
         statistics: bool,
+        halt_on_error: bool,
     },
     Fetch {
         cursor: u64,
@@ -143,6 +145,7 @@ pub enum Event {
     Status(SessionInfo),
     Grid(Grid),
     Plan(Grid),
+    Statistics(Grid),
     Output(String),
     Error {
         line: Option<usize>,

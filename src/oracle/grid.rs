@@ -85,6 +85,14 @@ pub struct Grid {
 }
 
 impl Grid {
+    pub fn text_bytes(&self) -> usize {
+        self.rows
+            .iter()
+            .flatten()
+            .map(|cell| cell.text().len())
+            .sum()
+    }
+
     pub fn text(&self, delimiter: u8) -> std::io::Result<String> {
         let mut writer = csv::WriterBuilder::new()
             .delimiter(delimiter)
@@ -134,11 +142,8 @@ impl Fetch {
             let row = match self.next.take() {
                 Some(row) => row,
                 None => match self.cursor.next().transpose()? {
-                    Some(row) => row
-                        .columns()
-                        .iter()
-                        .enumerate()
-                        .map(|(index, column)| decode(&row, index, column))
+                    Some(mut row) => (0..row.columns().len())
+                        .map(|index| decode(&mut row, index))
                         .collect::<Result<Vec<_>>>()?,
                     None => break,
                 },
@@ -161,19 +166,19 @@ impl Fetch {
     }
 }
 
-pub(super) fn decode(row: &Row, index: usize, column: &Metadata) -> Result<Cell> {
+pub(super) fn decode(row: &mut Row, index: usize) -> Result<Cell> {
     use oracledb::*;
-    let native = column.db_type();
+    let native = row.columns()[index].db_type();
     let value = if native == DB_TYPE_NUMBER || native == DB_TYPE_BINARY_INTEGER {
-        row.get::<Option<String>>(index)?.map(Cell::Number)
+        row.take::<Option<String>>(index)?.map(Cell::Number)
     } else if native == DB_TYPE_RAW || native == DB_TYPE_LONG_RAW {
-        row.get::<Option<Vec<u8>>>(index)?.map(binary)
+        row.take::<Option<Vec<u8>>>(index)?.map(binary)
     } else if native.is_date_type() {
         display::<OracleTimestamp>(row, index)?
     } else if native == DB_TYPE_BOOLEAN {
         display::<bool>(row, index)?
     } else if native == DB_TYPE_BINARY_FLOAT || native == DB_TYPE_BINARY_DOUBLE {
-        row.get::<Option<f64>>(index)?.map(|value| {
+        row.take::<Option<f64>>(index)?.map(|value| {
             if value.is_finite() {
                 Cell::Number(value.to_string())
             } else {
@@ -187,10 +192,10 @@ pub(super) fn decode(row: &Row, index: usize, column: &Metadata) -> Result<Cell>
     } else if native == DB_TYPE_CLOB || native == DB_TYPE_NCLOB || native == DB_TYPE_BLOB {
         return lob(row, index, native != DB_TYPE_BLOB);
     } else if native == DB_TYPE_JSON {
-        row.get::<Option<JsonValue>>(index)?
+        row.take::<Option<JsonValue>>(index)?
             .map(|json| Cell::shortened(format!("{json:?}")))
     } else {
-        match row.get::<Option<String>>(index) {
+        match row.take::<Option<String>>(index) {
             Ok(value) => value.map(Cell::shortened),
             Err(error)
                 if matches!(
@@ -198,7 +203,10 @@ pub(super) fn decode(row: &Row, index: usize, column: &Metadata) -> Result<Cell>
                     ErrorKind::UnsupportedConversion(..) | ErrorKind::UnsupportedDbType(..)
                 ) =>
             {
-                Some(Cell::Unsupported(format!("<{}>", column.data_type())))
+                Some(Cell::Unsupported(format!(
+                    "<{}>",
+                    row.columns()[index].data_type()
+                )))
             }
             Err(error) => return Err(error.into()),
         }
@@ -227,8 +235,8 @@ fn binary(mut bytes: Vec<u8>) -> Cell {
     }
 }
 
-fn lob(row: &Row, index: usize, text: bool) -> Result<Cell> {
-    let Some(lob) = row.get::<Option<oracledb::Lob>>(index)? else {
+fn lob(row: &mut Row, index: usize, text: bool) -> Result<Cell> {
+    let Some(lob) = row.take::<Option<oracledb::Lob>>(index)? else {
         return Ok(Cell::Null);
     };
     let mut bytes = Vec::new();

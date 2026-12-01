@@ -231,14 +231,14 @@ pub(super) fn ddl(
     check_cancel(cancel)?;
     let kind = object.kind.replace(' ', "_");
     let query = "SELECT DBMS_METADATA.GET_DDL(:1, :2, :3) FROM dual";
-    let row = connection
+    let mut row = connection
         .statement(query)?
         .fetch_lobs()
         .build()?
         .query_row(&[&kind, &object.name, &object.owner])?;
     let mut ddl = String::new();
     const DDL_LIMIT: usize = 8 * 1024 * 1024;
-    row.get::<oracledb::Lob>(0)?
+    row.take::<oracledb::Lob>(0)?
         .take((DDL_LIMIT + 1) as u64)
         .read_to_string(&mut ddl)
         .map_err(oracledb::Error::from)?;

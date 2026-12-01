@@ -66,6 +66,7 @@ impl Default for Browser {
 pub(super) enum ResultTab {
     #[default]
     Query,
+    Statistics,
     Output,
     Plan,
     History,
@@ -74,10 +75,11 @@ pub(super) enum ResultTab {
 }
 
 impl ResultTab {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Query,
-        Self::Output,
+        Self::Statistics,
         Self::Plan,
+        Self::Output,
         Self::History,
         Self::Binds,
         Self::Find,
@@ -86,6 +88,7 @@ impl ResultTab {
     fn title(self) -> &'static str {
         match self {
             Self::Query => "Query Result",
+            Self::Statistics => "Statistics",
             Self::Output => "Output",
             Self::Plan => "Explain Plan",
             Self::History => "History",
@@ -97,6 +100,7 @@ impl ResultTab {
     fn icon(self) -> Option<usize> {
         match self {
             Self::Query => Some(0),
+            Self::Statistics => Some(1),
             Self::Plan => Some(2),
             Self::Output => Some(3),
             Self::History => Some(4),
@@ -110,6 +114,7 @@ impl ResultTab {
 pub(super) struct Results {
     pub tab: ResultTab,
     pub plan: Option<Grid>,
+    pub statistics: Option<Grid>,
     output: Vec<(Option<usize>, String)>,
     grids: Vec<Grid>,
     active: usize,
@@ -122,8 +127,17 @@ pub(super) struct Results {
 }
 
 impl Results {
+    pub(super) fn retain_cursors(&mut self, active: &[u64]) {
+        for grid in &mut self.grids {
+            if grid.more.is_some_and(|cursor| !active.contains(&cursor)) {
+                grid.more = None;
+            }
+        }
+    }
+
     pub(super) fn begin_run(&mut self) {
         self.output.clear();
+        self.statistics = None;
         self.grids.clear();
         self.active = 0;
         self.grid_selection = Selection::default();
@@ -141,8 +155,11 @@ impl Results {
         if let Some(index) = fetch
             && let Some(existing) = self.grids.get_mut(index)
         {
-            if existing.rows.len() + grid.rows.len() > 25_000 {
+            if existing.rows.len() + grid.rows.len() > 25_000
+                || existing.text_bytes() + grid.text_bytes() > 16 * 1024 * 1024
+            {
                 existing.rows = grid.rows;
+                existing.title = "Query (latest page)".into();
             } else {
                 existing.rows.append(&mut grid.rows);
             }
@@ -193,6 +210,85 @@ enum ObjectAction {
 }
 
 impl App {
+    pub(super) fn jump_to_error(&mut self, forward: bool) {
+        let document = self.document_mut();
+        let current = document.editor.line_column.0;
+        let mut lines = document.results.output.iter().filter_map(|(line, _)| *line);
+        let destination = if forward {
+            lines
+                .clone()
+                .find(|&line| line > current)
+                .or_else(|| lines.clone().next())
+        } else {
+            lines
+                .clone()
+                .rev()
+                .find(|&line| line < current)
+                .or_else(|| lines.next_back())
+        };
+        if let Some(line) = destination {
+            document.editor.goto = Some(line);
+            document.results.tab = ResultTab::Output;
+            self.show_results = true;
+        } else {
+            self.notice("No worksheet errors.");
+        }
+    }
+
+    pub(super) fn object_at_cursor(&mut self, command: super::Action) {
+        if self.session.connection.is_none() || self.job.is_some() {
+            return;
+        }
+        let document = self.document();
+        let text = &document.sheet.text;
+        let caret = crate::script::char_to_byte(text, document.editor.caret);
+        let token = crate::script::tokens(text).find(|token| {
+            matches!(
+                token.kind,
+                crate::script::TokenKind::Word | crate::script::TokenKind::Identifier
+            ) && (token.bytes.start..=token.bytes.end).contains(&caret)
+        });
+        let name = token.map(|token| {
+            let name = &text[token.bytes];
+            if name.starts_with('"') {
+                name.trim_matches('"').replace("\"\"", "\"")
+            } else {
+                name.to_ascii_uppercase()
+            }
+        });
+        let selected = self
+            .browser
+            .objects
+            .iter()
+            .find(|object| name.as_deref() == Some(&object.name))
+            .or_else(|| {
+                self.browser
+                    .objects
+                    .iter()
+                    .find(|object| self.browser.selected.contains(&object.name))
+            })
+            .cloned();
+        let Some(object) = selected else {
+            self.notice(
+                "Place the cursor on a loaded object name or select it in the Object List.",
+            );
+            return;
+        };
+        use super::Action as A;
+        let action = match command {
+            A::QuickQuery | A::QuickCount if object.has_rows() => {
+                ObjectAction::Query(object, matches!(command, A::QuickCount))
+            }
+            A::FindObject => ObjectAction::Describe(object),
+            A::LoadDdl => ObjectAction::Ddl(object),
+            _ => {
+                self.notice("Select a table, view, materialized view, or synonym.");
+                return;
+            }
+        };
+        self.object_action(action);
+    }
+
     pub(super) fn side_panel(&mut self, ui: &mut Ui) {
         let tab = self.browser.tab;
         egui::Panel::bottom("browser-tabs")
@@ -619,6 +715,18 @@ impl App {
         ui.push_id(document_id, |ui| match self.document().results.tab {
             ResultTab::Query => self.query_panel(ui),
             ResultTab::Output => self.output_panel(ui),
+            ResultTab::Statistics => {
+                if let Some(statistics) = self.document().results.statistics.as_ref() {
+                    let mut selection = Selection::default();
+                    if let Some(view) =
+                        show_grid(ui, "statistics", statistics, false, &mut selection)
+                    {
+                        self.cell_view = Some(view);
+                    }
+                } else {
+                    empty(ui, "Enable Session Statistics and execute a statement.");
+                }
+            }
             ResultTab::Plan => {
                 if let Some(plan) = self.document().results.plan.as_ref() {
                     let mut selection = Selection::default();
@@ -626,7 +734,7 @@ impl App {
                         self.cell_view = Some(view);
                     }
                 } else {
-                    empty(ui, "Run Explain Plan (F10) to display the execution plan.");
+                    empty(ui, "Run Explain Plan (F9) to display the execution plan.");
                 }
             }
             ResultTab::History => self.history_panel(ui),
@@ -641,7 +749,7 @@ impl App {
         let mut fetch = None;
         let results = &mut self.documents[self.active].results;
         if results.grids.is_empty() {
-            empty(ui, "Execute a query (F9) to show rows here.");
+            empty(ui, "Execute a query (F10) to show rows here.");
             return;
         }
         bar_frame(ui, 6, 3).show(ui, |ui| {
@@ -966,7 +1074,7 @@ fn show_grid(
                 table = table.column(TableColumn::initial(width).range(75.0..=1_500.0).clip(true));
             }
             table
-                .header(21.0, |mut header| {
+                .header(18.0, |mut header| {
                     header.col(|ui| {
                         ui.label(RichText::new(if pivot { "Column" } else { "#" }).strong());
                     });
@@ -985,7 +1093,7 @@ fn show_grid(
                     }
                 })
                 .body(|body| {
-                    body.rows(20.0, row_count, |mut row| {
+                    body.rows(16.0, row_count, |mut row| {
                         let index = row.index();
                         row.col(|ui| {
                             let label = if pivot {
@@ -1008,7 +1116,7 @@ fn show_grid(
                                 let value = cell.text();
                                 let max = value.floor_char_boundary(value.len().min(300));
                                 let label = value[..max].lines().next().unwrap_or_default();
-                                let size = vec2(ui.available_width().max(20.0), 18.0);
+                                let size = vec2(ui.available_width().max(20.0), 15.0);
                                 let (rect, hit) =
                                     ui.allocate_exact_size(size, Sense::click_and_drag());
                                 if selection.contains(r, c) {
@@ -1025,13 +1133,18 @@ fn show_grid(
                                 } else {
                                     ui.visuals().text_color()
                                 };
-                                ui.painter().text(
-                                    rect.left_center() + vec2(3.0, 0.0),
-                                    egui::Align2::LEFT_CENTER,
-                                    label,
-                                    grid_font(),
-                                    color,
-                                );
+                                let (pos, align) = if matches!(cell, Cell::Number(_)) {
+                                    (
+                                        rect.right_center() - vec2(3.0, 0.0),
+                                        egui::Align2::RIGHT_CENTER,
+                                    )
+                                } else {
+                                    (
+                                        rect.left_center() + vec2(3.0, 0.0),
+                                        egui::Align2::LEFT_CENTER,
+                                    )
+                                };
+                                ui.painter().text(pos, align, label, grid_font(), color);
                                 if hit.clicked() {
                                     selection.select(r, c, ui.input(|i| i.modifiers.shift));
                                 }

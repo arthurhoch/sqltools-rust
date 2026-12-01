@@ -45,8 +45,9 @@ impl Editor {
         ui: &mut Ui,
         id: u64,
         sheet: &mut crate::workspace::Worksheet,
-        font_size: f32,
+        settings: &crate::workspace::Settings,
     ) -> bool {
+        let font_size = settings.editor_size.clamp(10.0, 30.0);
         let justify = ui.available_width();
         let height = ui.available_height();
         let row_height = ui.fonts_mut(|fonts| fonts.row_height(&FontId::monospace(font_size)));
@@ -65,7 +66,7 @@ impl Editor {
         }
         let mut changed = false;
         scroll.show_viewport(ui, |ui, viewport| {
-            let gutter = 49.0;
+            let gutter = if settings.line_numbers { 45.0 } else { 16.0 };
             let start = ui.cursor().min;
             let h = height.max(
                 row_height * (sheet.text.bytes().filter(|&byte| byte == b'\n').count() + 1) as f32
@@ -88,6 +89,16 @@ impl Editor {
                 gutter_rect.y_range(),
                 Stroke::new(1.0, ui.visuals().window_stroke.color),
             );
+            if settings.column_marker {
+                let char_width =
+                    ui.fonts_mut(|fonts| fonts.glyph_width(&FontId::monospace(font_size), '0'));
+                let x = start.x + gutter + 7.0 + 80.0 * char_width;
+                ui.painter().vline(
+                    x,
+                    gutter_rect.y_range(),
+                    Stroke::new(1.0, ui.visuals().window_stroke.color.gamma_multiply(0.55)),
+                );
+            }
             let color = ui.visuals().weak_text_color();
             let first_line = (viewport.top() / row_height).floor().max(0.0) as usize;
             let last_line = (viewport.bottom() / row_height).ceil() as usize + 1;
@@ -104,13 +115,15 @@ impl Editor {
                 } else {
                     color
                 };
-                ui.painter().text(
-                    pos2(start.x + gutter - 8.0, y),
-                    Align2::RIGHT_TOP,
-                    line + 1,
-                    FontId::monospace(font_size - 1.0),
-                    color,
-                );
+                if settings.line_numbers {
+                    ui.painter().text(
+                        pos2(start.x + gutter - 8.0, y),
+                        Align2::RIGHT_TOP,
+                        line + 1,
+                        FontId::monospace(font_size - 1.0),
+                        color,
+                    );
+                }
             }
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
@@ -361,33 +374,30 @@ impl App {
                 self.dirty_snapshot = true;
             }
         }
-        let size = self.preferences.settings.editor_size.clamp(10.0, 30.0);
-        ruler(ui, size);
-        let document = self.document_mut();
+        let settings = &self.preferences.settings;
+        if settings.ruler {
+            let left = if settings.line_numbers { 52.0 } else { 23.0 };
+            ruler(ui, settings.editor_size.clamp(10.0, 30.0), left);
+        }
+        let document = &mut self.documents[self.active];
         if document
             .editor
-            .show(ui, document.id, &mut document.sheet, size)
+            .show(ui, document.id, &mut document.sheet, settings)
         {
             self.dirty_snapshot = true;
         }
     }
 
     pub(super) fn edit_menu(&mut self, ui: &mut Ui, context: &Context) {
-        for (label, command) in [
-            ("Cut", ViewportCommand::RequestCut),
-            ("Copy", ViewportCommand::RequestCopy),
-            ("Paste", ViewportCommand::RequestPaste),
-        ] {
-            if ui.button(label).clicked() {
-                context.memory_mut(|memory| memory.request_focus(editor_id(self.document().id)));
-                context.send_viewport_cmd(command);
-                ui.close();
-            }
-        }
         self.menu_entries(
             ui,
             context,
             &[
+                ("Undo", Action::Undo),
+                ("Redo", Action::Redo),
+                ("Cut", Action::Cut),
+                ("Copy", Action::Copy),
+                ("Paste", Action::Paste),
                 ("Duplicate Line or Selection", Action::Duplicate),
                 ("Find / Replace…", Action::Find),
             ],
@@ -463,10 +473,49 @@ impl App {
 
     pub(super) fn editor_action(&mut self, action: Action, context: &Context) {
         if matches!(action, Action::Complete) {
-            self.complete();
+            let document = self.document();
+            let range = completion_range(&document.sheet.text, document.editor.caret);
+            let prefix = document.sheet.text[range].to_ascii_uppercase();
+            let template = crate::legacy::templates()
+                .iter()
+                .find(|template| template.keyword == prefix);
+            if let Some(template) = template {
+                self.insert_template(template);
+            } else {
+                self.complete();
+            }
             return;
         }
         let document = self.document_mut();
+        let command = match action {
+            Action::Cut => Some(ViewportCommand::RequestCut),
+            Action::Copy => Some(ViewportCommand::RequestCopy),
+            Action::Paste => Some(ViewportCommand::RequestPaste),
+            _ => None,
+        };
+        if let Some(command) = command {
+            context.memory_mut(|memory| memory.request_focus(editor_id(document.id)));
+            context.send_viewport_cmd(command);
+            return;
+        }
+        if matches!(action, Action::Undo | Action::Redo) {
+            context.memory_mut(|memory| memory.request_focus(editor_id(document.id)));
+            let modifiers = if matches!(action, Action::Redo) {
+                egui::Modifiers::COMMAND | egui::Modifiers::SHIFT
+            } else {
+                egui::Modifiers::COMMAND
+            };
+            context.input_mut(|input| {
+                input.events.push(egui::Event::Key {
+                    key: egui::Key::Z,
+                    physical_key: Some(egui::Key::Z),
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                });
+            });
+            return;
+        }
         let text = &document.sheet.text;
         let selection = script::char_to_byte(text, document.editor.selection.start)
             ..script::char_to_byte(text, document.editor.selection.end);
@@ -498,6 +547,17 @@ impl App {
                     .find(|&line| line > document.editor.line_column.0)
                     .or_else(|| document.sheet.bookmarks.first().copied());
             }
+            Action::PreviousBookmark => {
+                document.editor.goto = document
+                    .sheet
+                    .bookmarks
+                    .iter()
+                    .copied()
+                    .rev()
+                    .find(|&line| line < document.editor.line_column.0)
+                    .or_else(|| document.sheet.bookmarks.last().copied());
+            }
+            Action::ClearBookmarks => document.sheet.bookmarks.clear(),
             Action::Format => {
                 let range = if selection.is_empty() {
                     0..text.len()
@@ -613,14 +673,16 @@ impl App {
     }
 }
 
-fn ruler(ui: &mut Ui, size: f32) {
+fn ruler(ui: &mut Ui, size: f32, gutter: f32) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 12.0), Sense::hover());
     let painter = ui.painter();
     painter.rect_filled(rect, 0.0, ui.visuals().panel_fill);
     let stroke = Stroke::new(1.0, ui.visuals().window_stroke.color);
     painter.hline(rect.x_range(), rect.bottom(), stroke);
-    let step = (size * 0.60).max(5.0);
-    let left = rect.left() + 56.0;
+    let step = ui
+        .fonts_mut(|fonts| fonts.glyph_width(&FontId::monospace(size), '0'))
+        .max(5.0);
+    let left = rect.left() + gutter;
     let max = ((rect.right() - left) / step).max(0.0) as usize;
     for column in 0..max {
         let x = left + column as f32 * step;

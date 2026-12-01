@@ -30,6 +30,7 @@ fn run(worker: &Worker, sql: &str, rows: usize) -> Result<Vec<Event>, Box<dyn Er
             start_line: 1,
             rows,
             statistics: false,
+            halt_on_error: true,
         },
     )
     .map_err(|error| format!("{operation}: {error}").into())
