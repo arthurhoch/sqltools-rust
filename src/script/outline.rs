@@ -1,6 +1,9 @@
 use std::{iter::Peekable, ops::Range};
 
-use super::{Command, Statement, TokenKind, is_create_modifier, statements, tokens};
+use super::{
+    Command, Statement, Terminator, TokenKind, alternative_quote, is_create_modifier, quoted_end,
+    significant_tokens, statements, terminator, tokens,
+};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct OutlineItem {
@@ -8,6 +11,96 @@ pub(crate) struct OutlineItem {
     pub bytes: Range<usize>,
     pub depth: usize,
     pub label: String,
+}
+
+pub(crate) fn outline_is_complete(source: &str) -> bool {
+    let mut end = 0;
+    for statement in statements(source) {
+        if !comments_are_closed(&source[end..statement.bytes.start])
+            || statement.command == Command::Sql
+                && !outline_statement_complete(statement.text(source))
+        {
+            return false;
+        }
+        end = statement.bytes.end;
+    }
+    comments_are_closed(&source[end..])
+}
+
+fn comments_are_closed(source: &str) -> bool {
+    tokens(source).all(|token| {
+        token.kind != TokenKind::Comment
+            || !matches!(source[token.bytes].strip_prefix("/*"), Some(comment) if !comment.ends_with("*/"))
+    })
+}
+
+fn delimiters_are_closed(source: &str) -> bool {
+    let mut parentheses = 0_usize;
+    for token in tokens(source) {
+        let text = &source[token.bytes];
+        match token.kind {
+            TokenKind::Symbol if text == "(" => parentheses += 1,
+            TokenKind::Symbol if text == ")" => {
+                let Some(depth) = parentheses.checked_sub(1) else {
+                    return false;
+                };
+                parentheses = depth;
+            }
+            TokenKind::Comment if text.starts_with("/*") && !text[2..].ends_with("*/") => {
+                return false;
+            }
+            TokenKind::Literal if !literal_is_closed(text) => return false,
+            TokenKind::Identifier if quoted_end(text, '"').is_none() => return false,
+            TokenKind::Bind if text.starts_with(":\"") && quoted_end(&text[1..], '"').is_none() => {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    parentheses == 0
+}
+
+fn literal_is_closed(text: &str) -> bool {
+    if let Some((prefix, closing)) = alternative_quote(text) {
+        text[prefix..]
+            .strip_suffix('\'')
+            .is_some_and(|body| body.ends_with(closing))
+    } else {
+        quoted_end(text.trim_start_matches(['n', 'N']), '\'').is_some()
+    }
+}
+
+fn outline_statement_complete(text: &str) -> bool {
+    if !delimiters_are_closed(text) {
+        return false;
+    }
+    let mut words = significant_tokens(text);
+    let Some(first) = words.next() else {
+        return true;
+    };
+    if !matches!(terminator(first, &text[first.len()..]), Terminator::PlSql) {
+        return true;
+    }
+    let mut tail = ["", "", first];
+    let mut has_begin = first.eq_ignore_ascii_case("BEGIN");
+    let mut call_spec = false;
+    for word in words {
+        has_begin |= word.eq_ignore_ascii_case("BEGIN");
+        call_spec |= word.eq_ignore_ascii_case("LANGUAGE")
+            && ["AS", "IS"]
+                .iter()
+                .any(|keyword| tail[2].eq_ignore_ascii_case(keyword))
+            || first.eq_ignore_ascii_case("CREATE") && word.eq_ignore_ascii_case("CALL");
+        tail = [tail[1], tail[2], word];
+    }
+    let [before_name, name, end] = tail;
+    end == ";"
+        && (name.eq_ignore_ascii_case("END")
+            || before_name.eq_ignore_ascii_case("END")
+                && !["CASE", "IF", "LOOP"]
+                    .iter()
+                    .any(|keyword| name.eq_ignore_ascii_case(keyword))
+            || call_spec && !has_begin)
 }
 
 pub(crate) fn outline_items(source: &str) -> Vec<OutlineItem> {
@@ -224,6 +317,31 @@ fn read_routine_header<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identifies_incomplete_outline_structure_without_treating_script_commands_as_sql() {
+        for text in [
+            "select f(1 from dual;",
+            "select 'unclosed''",
+            "select nq'[unclosed'",
+            "select :\"unclosed",
+            "select 1 from dual; /* unterminated",
+            "create package p as procedure a;",
+            "begin if x then null; end if;",
+        ] {
+            assert!(!outline_is_complete(text), "{text}");
+        }
+        for text in [
+            "",
+            "prompt plain text (without a close\nselect q'!('!' as value from dual;",
+            "select 'escaped '' quote', :\"bind name\" from dual;",
+            "create package p as procedure a; end p;\n/",
+            "create procedure p as language java name 'P.invoke()';\n/",
+            "create trigger t after insert on test_table call proc();\n/",
+        ] {
+            assert!(outline_is_complete(text), "{text}");
+        }
+    }
 
     #[test]
     fn lists_top_level_dml_and_ignores_keywords_in_comments_and_q_quotes() {

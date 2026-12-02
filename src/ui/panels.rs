@@ -4,7 +4,7 @@ mod query_grid;
 
 pub(super) struct GridDrop(pub String);
 
-use std::{collections::BTreeSet, ops::RangeInclusive, path::PathBuf};
+use std::{collections::BTreeSet, ops::RangeInclusive, path::PathBuf, sync::Arc};
 
 use eframe::egui::{self, Align, Color32, Id, RichText, Sense, Ui, vec2};
 use egui_extras::{Column as TableColumn, TableBuilder};
@@ -106,17 +106,54 @@ pub(super) enum ObjectPage {
 #[derive(Default)]
 struct OutlineCache {
     document: Option<u64>,
-    source: String,
+    source: Arc<str>,
+    snapshot: Arc<str>,
     items: Vec<crate::script::OutlineItem>,
 }
 
 impl OutlineCache {
     fn update(&mut self, document: u64, source: &str) {
-        if self.document != Some(document) || self.source != source {
-            self.document = Some(document);
-            source.clone_into(&mut self.source);
-            self.items = crate::script::outline_items(source);
+        let same_document = self.document == Some(document);
+        if same_document && self.source.as_ref() == source {
+            return;
         }
+        self.document = Some(document);
+        self.source = Arc::from(source);
+        if !same_document || self.items.is_empty() || crate::script::outline_is_complete(source) {
+            self.items = crate::script::outline_items(source);
+            self.snapshot = Arc::clone(&self.source);
+        }
+    }
+
+    fn stale(&self) -> bool {
+        !Arc::ptr_eq(&self.source, &self.snapshot)
+    }
+
+    fn current_offset(&self, offset: usize) -> Option<usize> {
+        if !self.stale() {
+            return Some(offset);
+        }
+        let prefix = self
+            .snapshot
+            .bytes()
+            .zip(self.source.bytes())
+            .take_while(|(old, new)| old == new)
+            .count();
+        if offset < prefix {
+            return Some(offset);
+        }
+        let suffix = self.snapshot.as_bytes()[prefix..]
+            .iter()
+            .rev()
+            .zip(self.source.as_bytes()[prefix..].iter().rev())
+            .take_while(|(old, new)| old == new)
+            .count();
+        let from_end = self.snapshot.len() - offset;
+        if from_end > suffix {
+            return None;
+        }
+        let offset = self.source.len() - from_end;
+        self.source.is_char_boundary(offset).then_some(offset)
     }
 }
 
@@ -973,10 +1010,14 @@ impl App {
         let document = &mut self.documents[self.active];
         let text = &document.sheet.text;
         self.browser.outline.update(document.id, text);
-        let items = &self.browser.outline.items;
+        let outline = &self.browser.outline;
+        let items = &outline.items;
         if items.is_empty() {
             ui.label("No statements or declarations in this outline.");
             return;
+        }
+        if outline.stale() {
+            ui.label("Incomplete worksheet. Showing the previous outline.");
         }
         let row_height = ui.spacing().interact_size.y;
         let mut target = None;
@@ -988,7 +1029,13 @@ impl App {
                     let label = format!("{:>4}  {indent}{}", item.line, item.label);
                     let response = ui.add(egui::Button::selectable(false, label).truncate());
                     response.context_menu(|ui| {
-                        if ui.button("Toggle Fold in Editor").clicked() {
+                        if ui
+                            .add_enabled(
+                                !outline.stale(),
+                                egui::Button::new("Toggle Fold in Editor"),
+                            )
+                            .clicked()
+                        {
                             toggle_fold = Some(item.line);
                             ui.close();
                         }
@@ -996,7 +1043,7 @@ impl App {
                     if response
                         .on_hover_ui(|ui| {
                             ui.set_max_width(420.0);
-                            let source = text[item.bytes.clone()].trim_end();
+                            let source = outline.snapshot[item.bytes.clone()].trim_end();
                             let mut excerpt: String = source.chars().take(600).collect();
                             if excerpt.len() < source.len() {
                                 excerpt.push('…');
@@ -1005,14 +1052,18 @@ impl App {
                         })
                         .clicked()
                     {
-                        target = Some((item.line, item.bytes.start));
+                        target = Some((item.line, outline.current_offset(item.bytes.start)));
                     }
                 }
             });
         });
         if let Some((line, offset)) = target {
-            document.editor.select_bytes(text, offset..offset);
-            document.editor.goto = Some(line);
+            if let Some(offset) = offset {
+                document.editor.select_bytes(text, offset..offset);
+                document.editor.goto = Some(document.editor.line_column.0);
+            } else {
+                document.editor.goto = Some(line.min(text.lines().count().max(1)));
+            }
         }
         if let Some(line) = toggle_fold {
             document.editor.toggle_fold(text, line.saturating_sub(1));
@@ -1861,6 +1912,41 @@ mod tests {
 
         outline.update(2, "delete from demo;");
         assert_eq!(outline.items[0].label, "delete from demo");
+        outline.update(2, "");
+        assert!(outline.items.is_empty());
+    }
+
+    #[test]
+    fn outline_keeps_the_previous_snapshot_during_incomplete_edits() {
+        let mut outline = OutlineCache::default();
+        let original = "create package tools as procedure run; end tools;\n/";
+        outline.update(1, original);
+        assert_eq!(outline.items.len(), 2);
+        let member = outline.items[1].bytes.start;
+
+        outline.update(1, "create package tools as procedure incomplete(");
+        assert!(outline.stale());
+        assert_eq!(&*outline.snapshot, original);
+        assert_eq!(outline.items[1].label, "PROCEDURE run");
+        assert_eq!(outline.current_offset(0), Some(0));
+        assert_eq!(outline.current_offset(member), Some(member));
+
+        let prefix = "-- café\nselect broken(\n/\n";
+        outline.update(1, &format!("{prefix}{original}"));
+        assert!(outline.stale());
+        assert_eq!(outline.current_offset(member), Some(prefix.len() + member));
+
+        outline.update(
+            1,
+            "create package tools as procedure finished; end tools;\n/",
+        );
+        assert!(!outline.stale());
+        assert_eq!(outline.items[1].label, "PROCEDURE finished");
+
+        outline.update(2, "select unfinished(");
+        assert!(!outline.stale());
+        assert_eq!(outline.items.len(), 1);
+        assert!(outline.items[0].label.starts_with("select"));
         outline.update(2, "");
         assert!(outline.items.is_empty());
     }

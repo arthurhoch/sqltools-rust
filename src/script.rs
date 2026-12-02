@@ -10,7 +10,7 @@ pub use format::{
     FormatOptions, PlsqlOptions, format_sql_selection_with_options, format_sql_with_options,
 };
 pub(crate) use matching::{folding_ranges, matching_token};
-pub(crate) use outline::{OutlineItem, outline_items};
+pub(crate) use outline::{OutlineItem, outline_is_complete, outline_items};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TokenKind {
@@ -85,13 +85,17 @@ fn prefix_len(text: &str, predicate: impl Fn(char) -> bool) -> usize {
 }
 
 fn quoted_len(text: &str, quote: char) -> usize {
+    quoted_end(text, quote).unwrap_or(text.len())
+}
+
+fn quoted_end(text: &str, quote: char) -> Option<usize> {
     let mut chars = text.char_indices().skip(1).peekable();
     while let Some((index, character)) = chars.next() {
         if character == quote && chars.next_if(|&(_, next)| next == quote).is_none() {
-            return index + 1;
+            return Some(index + quote.len_utf8());
         }
     }
-    text.len()
+    None
 }
 
 fn alternative_quote(text: &str) -> Option<(usize, char)> {
