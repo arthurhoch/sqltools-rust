@@ -40,55 +40,50 @@ pub(super) fn show(context: &Context, title: &str, value: &str) -> bool {
             })
     });
 
-    let mut open = true;
-    egui::Window::new(title)
-        .id(id)
-        .open(&mut open)
-        .default_width(560.0)
-        .show(context, |ui| {
-            ui.horizontal(|ui| {
-                if ui.button("Copy").clicked() {
-                    context.copy_text(value.to_owned());
-                }
-                if let Some(state) = &mut viewer {
-                    ui.separator();
-                    ui.selectable_value(&mut state.showing_preview, false, "Raw");
-                    ui.selectable_value(&mut state.showing_preview, true, "Preview");
-                }
-            });
-            if let Some(state) = viewer.as_mut()
-                && state.showing_preview
-                && let Some(kind) = kind
-            {
-                let preview = state
-                    .preview
-                    .get_or_insert_with(|| Arc::new(parse(kind, value)));
-                match preview.as_ref() {
-                    Preview::Html(spans) => {
-                        egui::ScrollArea::vertical()
-                            .max_height(350.0)
-                            .show(ui, |ui| {
-                                show_html(ui, spans);
-                            });
-                        return;
-                    }
-                    Preview::Xml(root) => {
-                        egui::ScrollArea::both().max_height(350.0).show(ui, |ui| {
-                            show_xml(ui, root, 0);
-                        });
-                        return;
-                    }
-                    Preview::Unavailable(message) => {
-                        ui.label(*message);
-                    }
-                }
-            } else if kind.is_some() && value.len() > MAX_BYTES {
-                ui.label("Preview available for values up to 256 KiB.");
+    let open = super::dialog_window(context, id, title, 560.0, 390.0, |ui| {
+        ui.horizontal(|ui| {
+            if ui.button("Copy").clicked() {
+                context.copy_text(value.to_owned());
             }
-            egui::ScrollArea::both().max_height(350.0).show(ui, |ui| {
-                ui.add(Label::new(RichText::new(value).monospace()).selectable(true));
-            });
+            if let Some(state) = &mut viewer {
+                ui.separator();
+                ui.selectable_value(&mut state.showing_preview, false, "Raw");
+                ui.selectable_value(&mut state.showing_preview, true, "Preview");
+            }
         });
+        if let Some(state) = viewer.as_mut()
+            && state.showing_preview
+            && let Some(kind) = kind
+        {
+            let preview = state
+                .preview
+                .get_or_insert_with(|| Arc::new(parse(kind, value)));
+            match preview.as_ref() {
+                Preview::Html(spans) => {
+                    egui::ScrollArea::vertical()
+                        .max_height(350.0)
+                        .show(ui, |ui| {
+                            show_html(ui, spans);
+                        });
+                    return;
+                }
+                Preview::Xml(root) => {
+                    egui::ScrollArea::both().max_height(350.0).show(ui, |ui| {
+                        show_xml(ui, root, 0);
+                    });
+                    return;
+                }
+                Preview::Unavailable(message) => {
+                    ui.label(*message);
+                }
+            }
+        } else if kind.is_some() && value.len() > MAX_BYTES {
+            ui.label("Preview available for values up to 256 KiB.");
+        }
+        egui::ScrollArea::both().max_height(350.0).show(ui, |ui| {
+            ui.add(Label::new(RichText::new(value).monospace()).selectable(true));
+        });
+    });
 
     context.data_mut(|data| {
         if let Some(state) = viewer.filter(|_| open) {

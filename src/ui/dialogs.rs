@@ -1,24 +1,60 @@
 mod cell_preview;
+mod connection;
+
+pub(super) use connection::ConnectDialog;
 
 use std::{path::PathBuf, sync::mpsc, thread};
 
 use eframe::egui::{self, Context, Key, RichText, Ui};
 use regex::{Regex, RegexBuilder};
-use zeroize::Zeroizing;
 
-use crate::{
-    oracle::{Credentials, Profile, Role, Target, Task},
-    workspace,
-};
+use crate::{oracle::Task, workspace};
 
 use super::{Action, App, Confirm, ResultTab, apply_style, editor};
 
-#[derive(Default)]
-pub(super) struct ConnectDialog {
-    pub open: bool,
-    profile: Profile,
-    password: Zeroizing<String>,
-    port: String,
+fn dialog_window(
+    context: &Context,
+    id: egui::Id,
+    title: &str,
+    width: f32,
+    height: f32,
+    contents: impl FnOnce(&mut Ui),
+) -> bool {
+    let mut close = false;
+    let screen = context.content_rect();
+    let modal = egui::Modal::new(id)
+        .backdrop_color(egui::Color32::from_black_alpha(24))
+        .show(context, |ui| {
+            ui.set_width(width.min((screen.width() - 40.0).max(160.0)));
+            ui.add(egui::Label::new(RichText::new(title).heading()).truncate())
+                .on_hover_text(title);
+            ui.separator();
+            egui::ScrollArea::vertical()
+                .max_height(height.min((screen.height() - 110.0).max(100.0)))
+                .show(ui, |ui| {
+                    contents(ui);
+                    reveal_focus(ui);
+                });
+            ui.separator();
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                close = ui.button("Close").clicked();
+            });
+        });
+    !close && !modal.should_close()
+}
+
+pub(super) fn reveal_focus(ui: &Ui) {
+    let Some(focused) = ui.memory(|memory| memory.focused()) else {
+        return;
+    };
+    if let Some(response) = ui.ctx().read_response(focused)
+        && response.layer_id == ui.layer_id()
+        && response.gained_focus()
+        && ui.min_rect().intersects(response.rect)
+        && !ui.clip_rect().contains_rect(response.rect)
+    {
+        ui.scroll_to_rect(response.rect, None);
+    }
 }
 
 #[derive(Default)]
@@ -35,7 +71,17 @@ pub(super) struct FindDialog {
 }
 
 impl App {
+    pub(super) fn cancel_script_connection(&mut self) {
+        if self.script_connect_line.take().is_some() {
+            self.connect.clear();
+            if let Some(worker) = &self.worker {
+                worker.cancel();
+            }
+        }
+    }
+
     pub(super) fn dialogs(&mut self, context: &Context) {
+        self.launcher.take_if(|launcher| launcher.show(context));
         self.connection_dialog(context);
         if self.confirm.is_none() {
             self.substitution_dialog(context);
@@ -43,6 +89,12 @@ impl App {
         self.confirm_dialog(context);
         self.settings_dialog(context);
         self.format_settings_dialog(context);
+        self.extraction_settings(context);
+        self.show_print_dialog(context);
+        self.show_diff_dialog(context);
+        self.show_statistics_settings(context);
+        self.show_administration_review(context);
+        self.show_split_lines(context);
         self.find_dialog(context);
         self.find_files_dialog(context);
         self.goto_dialog(context);
@@ -52,18 +104,24 @@ impl App {
         {
             self.cell_view = None;
         }
-        egui::Window::new("About SQLTools")
-            .open(&mut self.about_open)
-            .resizable(false)
-            .show(context, |ui| {
-                ui.heading("SQLTools Rust");
-                ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
-                ui.label("Native Oracle worksheet and object browser.");
-                ui.separator();
-                ui.label("Based on SQLTools by Aleksey Kochetov and contributors.");
-                ui.label("Oracle thin driver shared with DB MCP.");
-                ui.label("GNU General Public License v3");
-            });
+        if self.about_open {
+            self.about_open = dialog_window(
+                context,
+                egui::Id::unique("about-sqltools"),
+                "About SQLTools",
+                340.0,
+                200.0,
+                |ui| {
+                    ui.heading("SQLTools Rust");
+                    ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
+                    ui.label("Native Oracle worksheet and object browser.");
+                    ui.separator();
+                    ui.label("Based on SQLTools by Aleksey Kochetov and contributors.");
+                    ui.label("Oracle thin driver shared with DB MCP.");
+                    ui.label("GNU General Public License v3");
+                },
+            );
+        }
     }
 
     fn format_settings_dialog(&mut self, context: &Context) {
@@ -74,23 +132,55 @@ impl App {
         let mut cancel = false;
         let modal = egui::Modal::new(egui::Id::unique("sql-format-settings")).show(context, |ui| {
             ui.heading("SQL and PL/SQL Format Settings");
-            ui.add(egui::Slider::new(&mut options.indent_width, 1..=8).text("Indent width"));
-            ui.add(egui::Slider::new(&mut options.line_width, 40..=240).text("Line width"));
-            ui.add(
-                egui::Slider::new(&mut options.items_per_row, 1..=16).text("List items per line"),
-            );
-            ui.checkbox(
-                &mut options.linked_merge_lists,
-                "Align MERGE INSERT column and value lists",
-            );
-            ui.checkbox(
-                &mut options.keep_first_projection_inline,
-                "Keep the first SELECT item on the first line",
-            );
-            ui.checkbox(
-                &mut options.lowercase_aliases,
-                "Lowercase explicit unquoted aliases",
-            );
+            egui::ScrollArea::vertical()
+                .max_height((context.content_rect().height() - 130.0).max(120.0))
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::Slider::new(&mut options.indent_width, 1..=8).text("Indent width"),
+                    );
+                    ui.add(egui::Slider::new(&mut options.line_width, 40..=240).text("Line width"));
+                    ui.add(
+                        egui::Slider::new(&mut options.items_per_row, 1..=16)
+                            .text("List items per line"),
+                    );
+                    ui.checkbox(
+                        &mut options.linked_merge_lists,
+                        "Align MERGE INSERT column and value lists",
+                    );
+                    ui.checkbox(&mut options.brick_lists, "Pack SELECT and INSERT lists");
+                    ui.checkbox(
+                        &mut options.compact_selects,
+                        "Keep short SELECT statements on one line",
+                    );
+                    ui.checkbox(
+                        &mut options.keep_first_projection_inline,
+                        "Keep the first SELECT item on the first line",
+                    );
+                    ui.checkbox(
+                        &mut options.lowercase_aliases,
+                        "Lowercase explicit unquoted aliases",
+                    );
+                    ui.collapsing("PL/SQL blank lines", |ui| {
+                        let plsql = &mut options.plsql;
+                        for (setting, label) in [
+                            (&mut plsql.separate_declarations, "After cursors and types"),
+                            (&mut plsql.separate_subprograms, "Around subprograms"),
+                            (&mut plsql.separate_control_flow, "Around control flow"),
+                            (&mut plsql.separate_dml, "Around SQL statements"),
+                            (
+                                &mut plsql.blank_before_comments,
+                                "Before standalone comments",
+                            ),
+                            (
+                                &mut plsql.blank_after_unit_header,
+                                "Inside package and type boundaries",
+                            ),
+                        ] {
+                            ui.checkbox(setting, label);
+                        }
+                    });
+                    reveal_focus(ui);
+                });
             ui.separator();
             ui.horizontal(|ui| {
                 if ui.button("Format").clicked() {
@@ -113,6 +203,40 @@ impl App {
             }
         } else if cancel || modal.should_close() {
             self.format_options = None;
+        }
+    }
+
+    fn extraction_settings(&mut self, context: &Context) {
+        let Some(options) = self.extraction_options.as_mut() else {
+            return;
+        };
+        let mut save = false;
+        let mut cancel = false;
+        let modal =
+            egui::Modal::new(egui::Id::unique("schema-extraction-settings")).show(context, |ui| {
+                ui.heading("Schema Extraction Settings");
+                ui.checkbox(&mut options.comments, "Include comments");
+                ui.checkbox(&mut options.grants, "Include grants");
+                ui.checkbox(
+                    &mut options.order_dependencies,
+                    "Order objects by dependency",
+                );
+                ui.checkbox(
+                    &mut options.omit_local_index_partitions,
+                    "Omit local index partition definitions",
+                );
+                ui.separator();
+                ui.horizontal(|ui| {
+                    save = ui.button("OK").clicked();
+                    cancel = ui.button("Cancel").clicked();
+                });
+            });
+        if save {
+            self.preferences.settings.extraction = *options;
+            self.extraction_options = None;
+            self.persist_preferences();
+        } else if cancel || modal.should_close() {
+            self.extraction_options = None;
         }
     }
 
@@ -160,13 +284,20 @@ impl App {
     }
 
     fn help_dialog(&mut self, context: &Context) {
-        egui::Window::new("SQLTools Help")
-            .open(&mut self.help_open)
-            .default_width(480.0)
-            .show(context, |ui| {
-                egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
-                    ui.heading("Worksheet");
-                    egui::Grid::new("help-worksheet-shortcuts").striped(true).show(ui, |ui| {
+        if !self.help_open {
+            return;
+        }
+        self.help_open = dialog_window(
+            context,
+            egui::Id::unique("sqltools-help"),
+            "SQLTools Help",
+            480.0,
+            420.0,
+            |ui| {
+                ui.heading("Worksheet");
+                egui::Grid::new("help-worksheet-shortcuts")
+                    .striped(true)
+                    .show(ui, |ui| {
                         for (shortcut, action) in [
                             ("F10 / Ctrl+Enter", "Execute the current statement"),
                             ("F5", "Execute the worksheet or selection"),
@@ -179,311 +310,37 @@ impl App {
                             ("F12 / Ctrl+F12", "Find object / load DDL"),
                             ("F3 / Shift+F3", "Find next / previous"),
                             ("Alt+3 / Alt+4", "Object List / Code Outline"),
+                            ("Ctrl+Shift+Space", "Complete identifiers"),
+                            (
+                                "Ctrl+] / Ctrl+Shift+]",
+                                "Find matching token / select its range",
+                            ),
+                            (
+                                "Ctrl+Shift+0…9 / Ctrl+0…9",
+                                "Set / go to a numbered bookmark",
+                            ),
                         ] {
                             ui.monospace(shortcut);
                             ui.label(action);
                             ui.end_row();
                         }
                     });
-                    ui.separator();
-                    ui.heading("SQL*Plus commands");
-                    ui.label("End an anonymous or stored PL/SQL block with a slash on its own line. Use Bind Variables to enter values for :name.");
-                    ui.label("REM, PROMPT, DEFINE, UNDEFINE, VAR, PRINT, EXEC, CONNECT, DISCONNECT, SET DEFINE, SET SERVEROUTPUT, SHOW USER");
-                    ui.separator();
-                    ui.heading("Workspaces");
-                    ui.label("Open .oe-workspace and .oe-snapshot files from File → Workspace. Save sessions with the current worksheet text using Workspace or Snapshot.");
-                });
-            });
-    }
-
-    fn connection_dialog(&mut self, context: &Context) {
-        if !self.connect.open {
-            return;
-        }
-        enum Click {
-            Connect,
-            Test,
-            Save,
-            Remove,
-            Import,
-        }
-        let mut open = true;
-        let mut clicked = None;
-        let dialog = &mut self.connect;
-        if dialog.port.is_empty() {
-            dialog.port = dialog.profile.port.to_string();
-        }
-        egui::Window::new("Connect")
-            .open(&mut open)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-            .show(context, |ui| {
-                ui.horizontal_top(|ui| {
-                    ui.vertical(|ui| {
-                        ui.set_width(370.0);
-                        egui::Frame::new()
-                            .fill(ui.visuals().extreme_bg_color)
-                            .stroke(ui.visuals().window_stroke)
-                            .show(ui, |ui| {
-                                use egui_extras::{Column, TableBuilder};
-                                TableBuilder::new(ui)
-                                    .id_salt("connection-profiles")
-                                    .striped(true)
-                                    .column(Column::initial(110.0).resizable(true))
-                                    .column(Column::initial(90.0).resizable(true))
-                                    .column(Column::remainder())
-                                    .min_scrolled_height(260.0)
-                                    .max_scroll_height(260.0)
-                                    .header(18.0, |mut header| {
-                                        for column in ["Tag", "User", "Database"] {
-                                            header.col(|ui| {
-                                                ui.label(column);
-                                            });
-                                        }
-                                    })
-                                    .body(|body| {
-                                        body.rows(
-                                            18.0,
-                                            self.preferences.profiles.len(),
-                                            |mut row| {
-                                                let profile =
-                                                    &self.preferences.profiles[row.index()];
-                                                let mut selected = false;
-                                                for field in [
-                                                    &profile.name,
-                                                    &profile.username,
-                                                    &profile.database,
-                                                ] {
-                                                    row.col(|ui| {
-                                                        selected |= ui
-                                                            .selectable_label(
-                                                                dialog.profile.name == profile.name,
-                                                                field,
-                                                            )
-                                                            .clicked();
-                                                    });
-                                                }
-                                                if selected {
-                                                    dialog.profile = profile.clone();
-                                                    dialog.port = profile.port.to_string();
-                                                    dialog.password = Zeroizing::default();
-                                                }
-                                            },
-                                        );
-                                    });
-                            });
-                        ui.horizontal(|ui| {
-                            if ui.small_button("New Profile").clicked() {
-                                dialog.profile = Profile::default();
-                                dialog.port = "1521".into();
-                                dialog.password = Zeroizing::default();
-                            }
-                            if ui.small_button("Import Profiles…").clicked() {
-                                clicked = Some(Click::Import);
-                            }
-                        });
-                    });
-                    ui.separator();
-                    ui.vertical(|ui| {
-                        egui::Grid::new("oracle-connect-fields")
-                            .num_columns(2)
-                            .spacing([8.0, 6.0])
-                            .show(ui, |ui| {
-                                connect_field(ui, "Tag", &mut dialog.profile.name, true);
-                                connect_field(ui, "User", &mut dialog.profile.username, true);
-                                ui.label("Password");
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut *dialog.password)
-                                        .password(true)
-                                        .desired_width(144.0),
-                                );
-                                ui.end_row();
-                                let direct = dialog.profile.target != Target::Tns;
-                                if !direct {
-                                    connect_field(ui, "TNS", &mut dialog.profile.database, true);
-                                }
-                                ui.label("");
-                                let mut bypass = direct;
-                                if ui.checkbox(&mut bypass, "Bypass tnsnames.ora").changed() {
-                                    dialog.profile.target =
-                                        if bypass { Target::Service } else { Target::Tns };
-                                }
-                                ui.end_row();
-                                connect_field(ui, "Host", &mut dialog.profile.host, direct);
-                                connect_field(ui, "TCP Port", &mut dialog.port, direct);
-                                let database = if dialog.profile.target == Target::Sid {
-                                    "SID"
-                                } else {
-                                    "Service name"
-                                };
-                                if direct {
-                                    connect_field(ui, database, &mut dialog.profile.database, true);
-                                }
-                                let mut service = dialog.profile.target == Target::Service;
-                                ui.label("");
-                                if ui
-                                    .add_enabled(
-                                        direct,
-                                        egui::Checkbox::new(
-                                            &mut service,
-                                            "Use Service instead of SID",
-                                        ),
-                                    )
-                                    .changed()
-                                {
-                                    dialog.profile.target = if service {
-                                        Target::Service
-                                    } else {
-                                        Target::Sid
-                                    };
-                                }
-                                ui.end_row();
-                                ui.label("Mode");
-                                egui::ComboBox::from_id_salt("connection-mode")
-                                    .width(140.0)
-                                    .selected_text(role_label(dialog.profile.role))
-                                    .show_ui(ui, |ui| {
-                                        for role in [Role::Normal, Role::Sysdba, Role::Sysoper] {
-                                            ui.selectable_value(
-                                                &mut dialog.profile.role,
-                                                role,
-                                                role_label(role),
-                                            );
-                                        }
-                                    });
-                                ui.end_row();
-                                ui.label("");
-                                ui.checkbox(&mut dialog.profile.read_only, "Read Only");
-                                ui.end_row();
-                            });
-                        let port_valid = dialog.profile.target == Target::Tns
-                            || dialog.port.parse::<u16>().is_ok_and(|port| port > 0);
-                        let valid = port_valid
-                            && !dialog.profile.username.trim().is_empty()
-                            && !dialog.profile.database.trim().is_empty();
-                        ui.horizontal(|ui| {
-                            if ui
-                                .add_enabled(
-                                    valid && self.job.is_none(),
-                                    egui::Button::new("Connect"),
-                                )
-                                .clicked()
-                            {
-                                clicked = Some(Click::Connect);
-                            }
-                            if ui
-                                .add_enabled(
-                                    valid && !dialog.profile.name.trim().is_empty(),
-                                    egui::Button::new("Save"),
-                                )
-                                .clicked()
-                            {
-                                clicked = Some(Click::Save);
-                            }
-                            if ui.button("Close").clicked() {
-                                dialog.open = false;
-                            }
-                        });
-                        ui.horizontal(|ui| {
-                            if ui
-                                .add_enabled(valid && self.job.is_none(), egui::Button::new("Test"))
-                                .clicked()
-                            {
-                                clicked = Some(Click::Test);
-                            }
-                            if ui
-                                .add_enabled(
-                                    self.preferences
-                                        .profiles
-                                        .iter()
-                                        .any(|profile| profile.name == dialog.profile.name),
-                                    egui::Button::new("Delete"),
-                                )
-                                .clicked()
-                            {
-                                clicked = Some(Click::Remove);
-                            }
-                        });
-                        ui.collapsing("Settings…", |ui| {
-                            if dialog.profile.target != Target::Tns {
-                                ui.checkbox(&mut dialog.profile.tcps, "TCPS");
-                            }
-                            egui::Grid::new("oracle-connect-advanced")
-                                .num_columns(2)
-                                .show(ui, |ui| {
-                                    connect_field(
-                                        ui,
-                                        "TNS_ADMIN",
-                                        &mut dialog.profile.tns_admin,
-                                        true,
-                                    );
-                                    connect_field(ui, "Wallet", &mut dialog.profile.wallet, true);
-                                });
-                        });
-                    });
-                });
                 ui.separator();
-                ui.label(&self.output_status);
-            });
-        if !open || !dialog.open {
-            self.connect.password = Zeroizing::default();
-            self.connect.open = false;
-        }
-        let Some(clicked) = clicked else {
-            return;
-        };
-        let profile = &mut self.connect.profile;
-        if let Ok(port) = self.connect.port.parse() {
-            profile.port = port;
-        }
-        profile.name = profile.name.trim().to_owned();
-        match clicked {
-            Click::Connect => {
-                let credentials = Credentials {
-                    profile: profile.clone(),
-                    password: std::mem::take(&mut self.connect.password),
-                };
-                if self.session.pending_transaction {
-                    self.connect.open = false;
-                    self.pending_credentials = Some(credentials);
-                    self.confirm = Some(Confirm::ReplaceConnection);
-                } else {
-                    self.connect_to(credentials);
-                }
-            }
-            Click::Test => {
-                let credentials = Credentials {
-                    profile: profile.clone(),
-                    password: Zeroizing::new(self.connect.password.to_string()),
-                };
-                self.submit(
-                    Task::TestConnection {
-                        credentials,
-                        timeout: self.preferences.settings.timeout_seconds,
-                    },
-                    "Testing connection",
-                );
-            }
-            Click::Save => {
-                self.preferences
-                    .profiles
-                    .retain(|existing| existing.name != profile.name);
-                self.preferences.profiles.push(profile.clone());
-                self.preferences
-                    .profiles
-                    .sort_by(|left, right| left.name.cmp(&right.name));
-                self.persist_preferences();
-                self.notice("Connection profile saved.");
-            }
-            Click::Remove => {
-                self.preferences
-                    .profiles
-                    .retain(|existing| existing.name != profile.name);
-                self.persist_preferences();
-                self.notice("Connection profile removed.");
-            }
-            Click::Import => self.import_profiles(),
-        }
+                ui.heading("Writing SQL");
+                ui.label("Place the cursor over an object or alias and press F12 to see its source and metadata. Alt-click performs the same command. For column completion after a qualifier, use Ctrl+Shift+Space.");
+                ui.label("Use Text and Text/Format to change case, indent, wrap selected lines, or format a SQL statement. F8 selects stream mode. Ctrl+Shift+F8 switches to column mode. View → Code Folding controls statement and block folds.");
+                ui.separator();
+                ui.heading("Object List");
+                ui.label("Choose a schema, object type, and name filter. Double-click an object for its dictionary properties. Right-click for source, DDL, quick queries, and actions for that object.");
+                ui.separator();
+                ui.heading("SQL*Plus commands");
+                ui.label("End an anonymous or stored PL/SQL block with a slash on its own line. Use Bind Variables to enter values for :name.");
+                ui.label("REM, PROMPT, DEFINE, UNDEFINE, VAR, PRINT, EXEC, CONNECT, DISCONNECT, SET DEFINE, SET SERVEROUTPUT, SHOW USER");
+                ui.separator();
+                ui.heading("Workspaces");
+                ui.label("Open .oe-workspace and .oe-snapshot files from File → Workspace. Save sessions with the current worksheet text using Workspace or Snapshot.");
+            },
+        );
     }
 
     fn import_profiles(&mut self) {
@@ -538,6 +395,12 @@ impl App {
             Confirm::Exit if self.session.pending_transaction => ("Exit SQLTools", "The open Oracle transaction will be rolled back on disconnect.".into(), "Exit", false),
             Confirm::Exit => ("Exit SQLTools", "Save modified worksheets before exiting?".into(), "Exit", true),
             Confirm::Disconnect => ("Disconnect", "Disconnect and roll back the open transaction?".into(), "Disconnect", false),
+            Confirm::AbandonConnection => (
+                "Abandon Oracle connection",
+                "The worksheet will disconnect immediately. Oracle may finish a call already sent. SQLTools will attempt to roll back any open transaction when the call returns.".into(),
+                "Abandon Connection",
+                false,
+            ),
             Confirm::ReplaceConnection => ("Replace connection", "The open Oracle transaction will be rolled back after connecting to the new database.".into(), "Connect", false),
             Confirm::OpenWorkspace | Confirm::OpenWorkspaceFile => ("Open workspace", "Replace the open worksheets with another workspace?".into(), "Open Workspace", true),
             Confirm::ClearWorkspace => ("Close workspace", "Close all open worksheets?".into(), "Close Workspace", true),
@@ -569,6 +432,9 @@ impl App {
         };
         self.confirm = None;
         if choice == 0 {
+            if matches!(confirm, Confirm::ReplaceConnection) {
+                self.cancel_script_connection();
+            }
             self.pending_credentials = None;
             self.pending_workspace = None;
             return;
@@ -590,6 +456,7 @@ impl App {
             Confirm::Disconnect => {
                 self.submit(Task::Disconnect, "Disconnecting");
             }
+            Confirm::AbandonConnection => self.abandon_connection(context),
             Confirm::ReplaceConnection => {
                 if let Some(credentials) = self.pending_credentials.take() {
                     self.connect_to(credentials);
@@ -607,12 +474,18 @@ impl App {
     }
 
     fn settings_dialog(&mut self, context: &Context) {
+        if !self.settings_open {
+            return;
+        }
         let mut changed = false;
         let mut theme = false;
-        egui::Window::new("SQLTools Settings")
-            .open(&mut self.settings_open)
-            .default_width(380.0)
-            .show(context, |ui| {
+        self.settings_open = dialog_window(
+            context,
+            egui::Id::unique("sqltools-settings"),
+            "SQLTools Settings",
+            380.0,
+            460.0,
+            |ui| {
                 let settings = &mut self.preferences.settings;
                 theme = ui.checkbox(&mut settings.dark_mode, "Dark theme").changed();
                 changed |= ui
@@ -672,6 +545,15 @@ impl App {
                         "Keep SQL history between launches",
                     )
                     .changed();
+                changed |= ui
+                    .checkbox(&mut settings.git_context_menu, "Git file context menu")
+                    .changed();
+                changed |= ui
+                    .checkbox(
+                        &mut settings.svn_context_menu,
+                        "Subversion file context menu",
+                    )
+                    .changed();
                 if let Some(path) = &self.storage {
                     ui.separator();
                     ui.label(RichText::new(path.display().to_string()).small());
@@ -679,7 +561,8 @@ impl App {
                         context.copy_text(path.display().to_string());
                     }
                 }
-            });
+            },
+        );
         if theme {
             apply_style(context, self.preferences.settings.dark_mode);
         }
@@ -694,23 +577,26 @@ impl App {
             return;
         }
         let mut action = None;
-        let mut open = true;
-        egui::Window::new("Find and Replace")
-            .open(&mut open)
-            .resizable(false)
-            .show(context, |ui| {
+        self.find.open = dialog_window(
+            context,
+            egui::Id::unique("find-window"),
+            "Find and Replace",
+            300.0,
+            220.0,
+            |ui| {
+                let mut submit_from_field = false;
                 egui::Grid::new("find").num_columns(2).show(ui, |ui| {
-                    field(ui, "Find", &mut self.find.needle);
-                    field(ui, "Replace with", &mut self.find.replace);
+                    let find = field(ui, "Find", &mut self.find.needle);
+                    let replace = field(ui, "Replace with", &mut self.find.replace);
+                    submit_from_field = (find.lost_focus() || replace.lost_focus())
+                        && ui.input(|input| input.key_pressed(Key::Enter));
                 });
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut self.find.case_sensitive, "Match case");
                     ui.checkbox(&mut self.find.regex, "Regex");
                 });
                 ui.horizontal(|ui| {
-                    if ui.button("Find Next").clicked()
-                        || ui.input(|input| input.key_pressed(Key::Enter))
-                    {
+                    if ui.button("Find Next").clicked() || submit_from_field {
                         action = Some(0);
                     }
                     if ui.button("Replace").clicked() {
@@ -723,8 +609,8 @@ impl App {
                 if !self.find.error.is_empty() {
                     ui.label(&self.find.error);
                 }
-            });
-        self.find.open = open;
+            },
+        );
         if let Some(action) = action {
             self.search_editor(action);
         }
@@ -805,23 +691,38 @@ impl App {
         self.find.error.clear();
     }
 
+    pub(super) fn find_selection(&mut self, forward: bool) {
+        if let Some(term) = self.document().selected_search_text() {
+            self.find.needle = term;
+            self.find.regex = false;
+            self.search_editor(if forward { 0 } else { 3 });
+        } else {
+            self.find.open = true;
+        }
+    }
+
     fn goto_dialog(&mut self, context: &Context) {
         let Some(mut line) = self.jump else {
             return;
         };
-        let mut open = true;
         let mut accept = false;
-        egui::Window::new("Go to Line")
-            .open(&mut open)
-            .resizable(false)
-            .show(context, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("Line");
-                    ui.add(egui::DragValue::new(&mut line).range(1..=usize::MAX));
-                });
-                accept =
-                    ui.button("Go").clicked() || ui.input(|input| input.key_pressed(Key::Enter));
-            });
+        let open = dialog_window(
+            context,
+            egui::Id::unique("go-to-line"),
+            "Go to Line",
+            220.0,
+            110.0,
+            |ui| {
+                let field = ui
+                    .horizontal(|ui| {
+                        ui.label("Line");
+                        ui.add(egui::DragValue::new(&mut line).range(1..=usize::MAX))
+                    })
+                    .inner;
+                accept = ui.button("Go").clicked()
+                    || field.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter));
+            },
+        );
         if accept {
             self.document_mut().editor.goto = Some(line);
         }
@@ -832,27 +733,33 @@ impl App {
         if !self.find.files_open {
             return;
         }
-        let mut open = true;
         let mut start = false;
-        egui::Window::new("Find in Files")
-            .open(&mut open)
-            .default_width(420.0)
-            .show(context, |ui| {
+        self.find.files_open = dialog_window(
+            context,
+            egui::Id::unique("find-in-files"),
+            "Find in Files",
+            420.0,
+            240.0,
+            |ui| {
+                let width = (ui.available_width() - 146.0).clamp(80.0, 260.0);
                 ui.horizontal(|ui| {
                     ui.label("Folder");
-                    ui.add(egui::TextEdit::singleline(&mut self.find.folder).desired_width(260.0));
+                    ui.add(egui::TextEdit::singleline(&mut self.find.folder).desired_width(width));
                     if ui.button("Browse…").clicked()
                         && let Some(path) = rfd::FileDialog::new().pick_folder()
                     {
                         self.find.folder = path.to_string_lossy().into_owned();
                     }
                 });
-                ui.horizontal(|ui| {
-                    ui.label("Find");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.find.file_needle).desired_width(285.0),
-                    );
-                });
+                let needle = ui
+                    .horizontal(|ui| {
+                        ui.label("Find");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.find.file_needle)
+                                .desired_width(width),
+                        )
+                    })
+                    .inner;
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut self.find.case_sensitive, "Match case");
                     ui.checkbox(&mut self.find.regex, "Regex");
@@ -862,12 +769,15 @@ impl App {
                         self.file_search.is_none(),
                         egui::Button::new("Find in Files"),
                     )
-                    .clicked();
+                    .clicked()
+                    || self.file_search.is_none()
+                        && needle.lost_focus()
+                        && ui.input(|input| input.key_pressed(Key::Enter));
                 if !self.find.error.is_empty() {
                     ui.label(&self.find.error);
                 }
-            });
-        self.find.files_open = open;
+            },
+        );
         if !start {
             return;
         }
@@ -908,10 +818,13 @@ impl App {
     }
 }
 
-fn field(ui: &mut Ui, label: &str, value: &mut String) {
-    ui.label(label);
-    ui.add(egui::TextEdit::singleline(value).desired_width(260.0));
+fn field(ui: &mut Ui, label: &str, value: &mut String) -> egui::Response {
+    let label = ui.label(label);
+    let response = ui
+        .add(egui::TextEdit::singleline(value).desired_width(215.0))
+        .labelled_by(label.id);
     ui.end_row();
+    response
 }
 
 fn pattern(needle: &str, case_sensitive: bool, use_regex: bool) -> Result<Regex, String> {
@@ -929,19 +842,119 @@ fn pattern(needle: &str, case_sensitive: bool, use_regex: bool) -> Result<Regex,
         .map_err(|error| error.to_string())
 }
 
-fn connect_field(ui: &mut Ui, label: &str, value: &mut String, enabled: bool) {
-    ui.label(label);
-    ui.add_enabled(
-        enabled,
-        egui::TextEdit::singleline(value).desired_width(144.0),
-    );
-    ui.end_row();
-}
+#[cfg(test)]
+mod focus_tests {
+    use super::*;
+    use std::collections::HashSet;
 
-fn role_label(role: Role) -> &'static str {
-    match role {
-        Role::Normal => "Normal",
-        Role::Sysdba => "SYSDBA",
-        Role::Sysoper => "SYSOPER",
+    pub(super) fn frame(
+        app: &mut App,
+        context: &Context,
+        key: Option<(Key, egui::Modifiers)>,
+    ) -> egui::FullOutput {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(740.0, 470.0),
+            )),
+            events: key
+                .into_iter()
+                .map(|(key, modifiers)| egui::Event::Key {
+                    key,
+                    physical_key: Some(key),
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let mut output = context.run_ui(raw, |ui| app.desktop(ui));
+        output.textures_delta.clear();
+        output
+    }
+
+    #[test]
+    fn tab_stays_with_the_active_dialog_and_returns_to_the_worksheet() {
+        type DialogCheck = (&'static str, usize, fn(&mut App));
+        let dialogs: [DialogCheck; 13] = [
+            ("sqltools-settings", 12, |app| app.settings_open = true),
+            ("find-window", 7, |app| app.find.open = true),
+            ("find-in-files", 6, |app| app.find.files_open = true),
+            ("go-to-line", 3, |app| app.jump = Some(12)),
+            ("sql-format-settings", 8, |app| {
+                app.format_options = Some(Default::default())
+            }),
+            ("schema-extraction-settings", 5, |app| {
+                app.extraction_options = Some(Default::default())
+            }),
+            ("statistics-configuration", 6, App::open_statistics_settings),
+            ("print-dialog", 8, |app| {
+                app.open_print_dialog(
+                    &Context::default(),
+                    crate::ui::print_dialog::PrintTarget::Worksheet,
+                    crate::ui::print_dialog::PrintMode::Setup,
+                );
+            }),
+            ("worksheet-diff", 3, App::open_diff),
+            ("split-lines", 5, |app| {
+                let document = app.document_mut();
+                document.sheet.text = "SELECT id FROM table_name".into();
+                document.editor.select_bytes(&document.sheet.text, 0..9);
+                app.open_split_lines();
+            }),
+            ("sqltools-help", 1, |app| app.help_open = true),
+            ("about-sqltools", 1, |app| app.about_open = true),
+            ("cell-view-test", 2, |app| {
+                app.cell_view = Some(("Cell navigation test".into(), "<row>test</row>".into()))
+            }),
+        ];
+        for (dialog, minimum, open) in dialogs {
+            let context = Context::default();
+            let mut app = App::initialize(&context, None, Vec::new());
+            frame(&mut app, &context, None);
+            app.document().focus_editor(&context);
+            frame(&mut app, &context, None);
+            assert!(app.document().editor_focused(&context));
+            open(&mut app);
+            frame(&mut app, &context, None);
+            frame(&mut app, &context, None);
+            let mut visited = HashSet::new();
+            for modifiers in [egui::Modifiers::NONE, egui::Modifiers::SHIFT] {
+                for _ in 0..20 {
+                    frame(&mut app, &context, Some((Key::Tab, modifiers)));
+                    frame(&mut app, &context, None);
+                    let Some(focused) = context.memory(|memory| memory.focused()) else {
+                        continue;
+                    };
+                    let response = context.read_response(focused).unwrap();
+                    let modal_id = if dialog == "cell-view-test" {
+                        egui::Id::unique(("cell-value", "Cell navigation test"))
+                    } else {
+                        egui::Id::unique(dialog)
+                    };
+                    assert_eq!(response.layer_id.id, modal_id, "{dialog}");
+                    assert!(response.enabled(), "{dialog}");
+                    assert!(
+                        response.interact_rect.is_positive(),
+                        "{dialog}: focus was clipped"
+                    );
+                    visited.insert(focused);
+                }
+            }
+            assert!(
+                visited.len() >= minimum,
+                "{dialog} visited only {} controls",
+                visited.len()
+            );
+            frame(
+                &mut app,
+                &context,
+                Some((Key::Escape, egui::Modifiers::NONE)),
+            );
+            frame(&mut app, &context, None);
+            frame(&mut app, &context, None);
+            assert!(app.document().editor_focused(&context), "{dialog}");
+        }
     }
 }

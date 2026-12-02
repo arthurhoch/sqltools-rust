@@ -70,6 +70,10 @@ impl Returning {
         Self::with_profile(tokens, Some(options))
     }
 
+    pub(super) fn for_insert(tokens: &[Lexeme<'_>]) -> Option<Self> {
+        Self::new(tokens)
+    }
+
     fn with_profile(tokens: &[Lexeme<'_>], merge: Option<FormatOptions>) -> Option<Self> {
         let mut outer = outer_tokens(tokens);
         let first = outer.find(|&index| tokens[index].any_word(&["RETURNING", "RETURN"]))?;

@@ -35,6 +35,47 @@ fn remember(paths: &mut Vec<PathBuf>, path: PathBuf) {
     paths.truncate(15);
 }
 
+fn reveal(path: &Path) -> std::io::Result<()> {
+    use std::process::{Command, Stdio};
+
+    #[cfg(target_os = "macos")]
+    let mut command = {
+        let mut command = Command::new("/usr/bin/open");
+        command.arg("-R").arg(path);
+        command
+    };
+    #[cfg(target_os = "windows")]
+    let mut command = {
+        let mut command = Command::new("explorer.exe");
+        let mut selection = std::ffi::OsString::from("/select,");
+        selection.push(path.as_os_str());
+        command.arg(selection);
+        command
+    };
+    #[cfg(target_os = "linux")]
+    let mut command = {
+        let mut command = Command::new("xdg-open");
+        let directory = path
+            .parent()
+            .ok_or_else(|| std::io::Error::other("The file has no containing folder."))?;
+        command.arg(directory);
+        command
+    };
+    let _ = std::thread::Builder::new()
+        .name("sqltools-show-location".into())
+        .spawn({
+            let mut viewer = command
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()?;
+            move || {
+                let _ = viewer.wait();
+            }
+        })?;
+    Ok(())
+}
+
 impl App {
     pub(super) fn choose_open(&mut self) {
         if let Some(paths) = sql_dialog().pick_files() {
@@ -81,6 +122,15 @@ impl App {
             self.open_file(path, None);
         } else {
             self.notice(format!("File not found: {reference}"));
+        }
+    }
+
+    pub(super) fn reveal_file(&mut self) {
+        let Some(path) = self.document().sheet.path.as_deref() else {
+            return;
+        };
+        if let Err(error) = reveal(path) {
+            self.notice(format!("Could not show the file location. {error}"));
         }
     }
 
@@ -257,6 +307,12 @@ impl App {
     }
 
     pub(super) fn ask_exit(&mut self, context: &Context) {
+        if self.connect.waiting_for_vault() {
+            self.notice(
+                "Wait for the credential store operation to finish before closing SQLTools.",
+            );
+            return;
+        }
         if self.job.is_some()
             || self.session.pending_transaction
             || self.documents.iter().any(|doc| doc.sheet.modified)
@@ -446,6 +502,17 @@ impl App {
         }
     }
 
+    pub(super) fn open_autosaved(&mut self) {
+        let Some(file) = &self.recovery_file else {
+            self.notice("No autosaved workspace is available.");
+            return;
+        };
+        match Workspace::load(file.path()) {
+            Ok(workspace) => self.append_snapshot(workspace),
+            Err(error) => self.notice(format!("Could not open the autosaved workspace. {error}")),
+        }
+    }
+
     pub(super) fn copy_workspace(&mut self, context: &Context) {
         match self.snapshot().clipboard_text() {
             Ok(text) => {
@@ -511,10 +578,16 @@ impl App {
     }
 
     pub(super) fn persist_preferences(&mut self) {
+        if let Err(error) = self.write_preferences() {
+            self.notice(format!("Could not save preferences: {error}"));
+        }
+    }
+
+    pub(super) fn write_preferences(&mut self) -> std::io::Result<()> {
         let Some(storage) = &self.storage else {
-            return;
+            return Ok(());
         };
-        let result = fs::create_dir_all(storage).and_then(|()| {
+        fs::create_dir_all(storage).and_then(|()| {
             let path = storage.join("preferences.json");
             if self.preferences.settings.keep_history {
                 workspace::save_json(&path, &self.preferences)
@@ -524,10 +597,7 @@ impl App {
                 self.preferences.history = history;
                 result
             }
-        });
-        if let Err(error) = result {
-            self.notice(format!("Could not save preferences: {error}"));
-        }
+        })
     }
 
     pub(super) fn autosave(&mut self) {

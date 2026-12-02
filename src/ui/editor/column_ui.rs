@@ -111,11 +111,18 @@ impl Editor {
             return;
         };
         let offset = pointer - output.galley_pos;
+        let visual = (offset.y / row_height).max(0.0) as usize;
+        let line = self
+            .folds
+            .view()
+            .map_or(visual.min(line_count - 1), |view| view.actual(visual));
         let position = Position {
-            line: ((offset.y / row_height).max(0.0) as usize).min(line_count - 1),
+            line,
             column: (offset.x / cell_width).round().max(0.0) as usize,
         };
         if started && (alt || self.columns.is_some()) {
+            self.folds.expand_all();
+            ui.ctx().request_repaint();
             self.columns = Some(Selection {
                 anchor: position,
                 caret: position,

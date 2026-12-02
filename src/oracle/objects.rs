@@ -1,8 +1,17 @@
+pub(super) mod administration;
+pub(super) mod extraction;
+mod resolve;
+
 use std::{collections::BTreeSet, io::Read, sync::atomic::AtomicBool};
 
 use oracledb::{Connection, ToDbValue};
 
 use super::{Cell, Error, Grid, Result, check_cancel, grid::Fetch, qualified_name};
+
+pub use administration::ObjectAdministration;
+pub use extraction::DdlOptions;
+pub(super) use resolve::ObjectCache;
+pub use resolve::{Identifier, ObjectName, ObjectResolution, ResolvedTarget};
 
 pub const OBJECT_TYPES: &[&str] = &[
     "All",
@@ -187,45 +196,74 @@ pub(super) fn schemas(connection: &Connection, cancel: &AtomicBool) -> Result<Ve
 }
 
 pub(super) fn recycle_bin(connection: &Connection, cancel: &AtomicBool) -> Result<Grid> {
+    // Oracle gives each table or index and its partitions the same purge object.
+    // A local index shares the table's base object but has its own purge object.
     query_grid(
         connection,
         "Recycle Bin",
         "WITH entries AS (
              SELECT object_name, original_name, type, droptime, can_undrop, can_purge,
-                    base_object, purge_object, related, space,
+                    base_object, purge_object, space,
                     CASE
                         WHEN UPPER(type) LIKE 'TABLE%PARTITION' OR type = 'TABLE' THEN 'TABLE'
-                        WHEN UPPER(type) LIKE 'INDEX%PARTITION' OR type LIKE '% INDEX' THEN 'INDEX'
+                        WHEN UPPER(type) LIKE 'INDEX%PARTITION' OR type = 'INDEX' OR type LIKE '% INDEX' THEN 'INDEX'
                         WHEN UPPER(type) LIKE 'LOB%PARTITION' OR type = 'LOB' THEN 'LOB'
                     END AS object_family,
                     CASE WHEN UPPER(type) LIKE '%PARTITION' THEN 1 ELSE 0 END AS part
              FROM SYS.USER_RECYCLEBIN
-         ), paths AS (
-             SELECT CONNECT_BY_ROOT object_name AS root_name, object_name, space, LEVEL AS depth
-             FROM entries
-             START WITH part = 0 AND object_family IS NOT NULL
-             CONNECT BY NOCYCLE PRIOR purge_object = related
-                 AND PRIOR base_object = base_object
-                 AND PRIOR object_family = object_family
-                 AND part = 1
-         ), assigned AS (
-             SELECT root_name, object_name, space, depth,
-                    ROW_NUMBER() OVER (PARTITION BY object_name ORDER BY depth, root_name) AS path_rank
-             FROM paths
          ), totals AS (
-             SELECT root_name, SUM(NVL(space, 0)) AS blocks
-             FROM assigned WHERE path_rank = 1 GROUP BY root_name
+             SELECT base_object, purge_object, object_family, SUM(NVL(space, 0)) AS blocks,
+                    SUM(CASE WHEN part = 0 THEN 1 ELSE 0 END) AS roots
+             FROM entries WHERE object_family IS NOT NULL
+             GROUP BY base_object, purge_object, object_family
          )
          SELECT e.object_name, e.original_name, e.type, e.droptime, e.can_undrop, e.can_purge,
-                COALESCE(t.blocks, e.space, 0) AS space_blocks
-         FROM entries e LEFT JOIN totals t ON t.root_name = e.object_name
-         WHERE NOT EXISTS (
-             SELECT 1 FROM assigned a WHERE a.object_name = e.object_name
-               AND a.depth > 1 AND a.path_rank = 1
-         )
+                CASE WHEN t.roots = 1 THEN t.blocks ELSE NVL(e.space, 0) END AS space_blocks
+         FROM entries e LEFT JOIN totals t ON t.base_object = e.base_object
+              AND t.purge_object = e.purge_object AND t.object_family = e.object_family
+         WHERE e.part = 0 OR NVL(t.roots, 0) <> 1
          ORDER BY e.droptime DESC, e.object_name",
         &[],
         cancel,
+    )
+}
+
+const COLUMNS_SECTION: &str = "Columns";
+
+macro_rules! column_query {
+    ($view:literal, details) => {
+        column_query!(
+            $view,
+            "column_id, column_name, data_type, data_type_owner, data_length, data_precision, data_scale, nullable, data_default"
+        )
+    };
+    ($view:literal, $columns:literal) => {
+        concat!(
+            "SELECT ", $columns, " FROM ", $view,
+            " WHERE owner COLLATE BINARY = :1 AND table_name COLLATE BINARY = :2
+              ORDER BY column_id NULLS LAST, column_name COLLATE BINARY"
+        )
+    };
+}
+
+fn column_names(
+    connection: &Connection,
+    dictionary: &mut DictionaryAccess,
+    object: &ObjectRef,
+    cancel: &AtomicBool,
+) -> Result<Vec<String>> {
+    dictionary.read(
+        column_query!("SYS.DBA_TAB_COLUMNS", "column_name"),
+        column_query!("SYS.ALL_TAB_COLUMNS", "column_name"),
+        |sql| {
+            check_cancel(cancel)?;
+            let mut names = Vec::new();
+            for row in connection.query(sql, &[&object.owner, &object.name])? {
+                check_cancel(cancel)?;
+                names.push(row?.get(0)?);
+            }
+            Ok(names)
+        },
     )
 }
 
@@ -243,9 +281,12 @@ pub(super) fn describe(
     let mut sections = Vec::new();
 
     if object.has_rows() && object.kind != "SYNONYM" {
+        sections.push(dictionary.read(
+            column_query!("SYS.DBA_TAB_COLUMNS", details),
+            column_query!("SYS.ALL_TAB_COLUMNS", details),
+            |sql| query_grid(connection, COLUMNS_SECTION, sql, args, cancel),
+        )?);
         for (title, query) in [
-            ("Columns", "SELECT column_id, column_name, data_type, data_type_owner, data_length, data_precision, data_scale, nullable, data_default
-                        FROM all_tab_columns WHERE owner = :1 AND table_name = :2 ORDER BY column_id"),
             ("Constraints", "SELECT constraint_name, constraint_type, status, r_owner, r_constraint_name
                             FROM all_constraints WHERE owner = :1 AND table_name = :2 ORDER BY constraint_name"),
             ("Indexes", "SELECT index_name, index_type, uniqueness, status, tablespace_name
@@ -645,7 +686,7 @@ pub(super) fn ddl(
         }
         other => other.replace(' ', "_"),
     };
-    let query = "SELECT DBMS_METADATA.GET_DDL(:1, :2, :3) FROM dual";
+    let query = "SELECT SYS.DBMS_METADATA.GET_DDL(:1, :2, :3) FROM SYS.DUAL";
     // The metadata CLOB requires a fresh cursor that stays open while it is read.
     let mut rows = connection
         .statement(query)?
@@ -668,27 +709,25 @@ pub(super) fn ddl(
             "Object DDL exceeds the 8 MiB worksheet limit.".into(),
         ));
     }
+    Ok(format_ddl(&object.kind, &ddl))
+}
+
+fn format_ddl(kind: &str, ddl: &str) -> String {
     let ddl = ddl.trim();
+    if ddl.lines().last().is_some_and(|line| line.trim() == "/") {
+        return format!("{ddl}\n");
+    }
+    if kind == "JAVA SOURCE" {
+        return format!("{ddl}\n/\n");
+    }
+    let terminator = if ddl.ends_with(';') { "" } else { ";" };
     if matches!(
-        object.kind.as_str(),
-        "PACKAGE"
-            | "PACKAGE BODY"
-            | "FUNCTION"
-            | "PROCEDURE"
-            | "TRIGGER"
-            | "TYPE BODY"
-            | "TYPE"
-            | "JAVA SOURCE"
+        kind,
+        "PACKAGE" | "PACKAGE BODY" | "FUNCTION" | "PROCEDURE" | "TRIGGER" | "TYPE BODY" | "TYPE"
     ) {
-        Ok(format!(
-            "{ddl}{}\n/\n",
-            if ddl.ends_with(';') { "" } else { ";" }
-        ))
+        format!("{ddl}{terminator}\n/\n")
     } else {
-        Ok(format!(
-            "{ddl}{}\n",
-            if ddl.ends_with(';') { "" } else { ";" }
-        ))
+        format!("{ddl}{terminator}\n")
     }
 }
 
@@ -906,6 +945,24 @@ fn append_comments_and_grants(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn java_source_comments_and_type_authid_survive_worksheet_terminators() {
+        let java = "CREATE AND COMPILE JAVA SOURCE NAMED \"Example\" AS\n// source comment\nclass Example { int n = 1; }";
+        let worksheet = format_ddl("JAVA SOURCE", java);
+        assert_eq!(worksheet, format!("{java}\n/\n"));
+        assert_eq!(format_ddl("JAVA SOURCE", &worksheet), worksheet);
+        let statements = crate::script::split(&worksheet);
+        assert_eq!(statements.len(), 1);
+        assert_eq!(statements[0].text(&worksheet), java);
+
+        let spec = "CREATE TYPE t AUTHID CURRENT_USER AS OBJECT (id NUMBER)";
+        let worksheet = format_ddl("TYPE", spec);
+        assert_eq!(worksheet, format!("{spec};\n/\n"));
+        let statements = crate::script::split(&worksheet);
+        assert_eq!(statements.len(), 1);
+        assert_eq!(statements[0].text(&worksheet), spec);
+    }
 
     #[test]
     fn dictionary_falls_back_only_when_access_is_denied() -> Result<()> {

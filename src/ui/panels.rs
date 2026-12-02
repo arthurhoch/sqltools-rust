@@ -1,3 +1,5 @@
+mod object_reference;
+mod object_tree;
 mod query_grid;
 
 pub(super) struct GridDrop(pub String);
@@ -69,7 +71,7 @@ impl Default for Browser {
             selected: BTreeSet::new(),
             details: None,
             description_destination: SideTab::Viewer,
-            details_tab: ObjectPage::Section(0),
+            details_tab: ObjectPage::Tree,
             outline: OutlineCache::default(),
             folder: None,
             entries: Vec::new(),
@@ -78,6 +80,14 @@ impl Default for Browser {
 }
 
 impl Browser {
+    pub(super) fn clear_connection(&mut self) {
+        self.objects.clear();
+        self.selected.clear();
+        self.schemas.clear();
+        self.schema.clear();
+        self.details = None;
+    }
+
     fn selected_objects(&self) -> impl Iterator<Item = &ObjectRef> {
         self.selected
             .iter()
@@ -87,6 +97,7 @@ impl Browser {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ObjectPage {
+    Tree,
     Section(usize),
     Members,
     Source,
@@ -162,7 +173,7 @@ pub(super) struct Results {
     pub tab: ResultTab,
     pub plan: Option<Grid>,
     pub(super) plan_tree: Option<super::plan::PlanTree>,
-    pub statistics: Option<Grid>,
+    pub(super) statistics: super::statistics::Statistics,
     output: Vec<(Option<usize>, String)>,
     grids: Vec<Grid>,
     active: usize,
@@ -176,6 +187,34 @@ pub(super) struct Results {
 }
 
 impl Results {
+    pub(super) fn output_dialog_open(&self) -> bool {
+        self.pending_output.is_some()
+    }
+
+    pub(super) fn cycle_tab(&mut self, forward: bool) {
+        if let Some(current) = ResultTab::ALL.iter().position(|&tab| tab == self.tab) {
+            let count = ResultTab::ALL.len();
+            let offset = if forward { 1 } else { count - 1 };
+            self.tab = ResultTab::ALL[(current + offset) % count];
+        }
+    }
+
+    pub(super) fn has_grid_focus(&self, context: &egui::Context) -> bool {
+        self.tab == ResultTab::Query && self.query_grid.has_focus(context)
+    }
+
+    pub(super) fn print_table(
+        &self,
+        selection: bool,
+    ) -> Result<crate::printing::PrintTable, crate::printing::PrintError> {
+        let grid = self
+            .grids
+            .get(self.active)
+            .ok_or(crate::printing::PrintError::EmptyGrid)?;
+        self.query_grid
+            .print_table(GridView::new(grid, self.pivot), selection)
+    }
+
     pub(super) fn retain_cursors(&mut self, active: &[u64]) {
         for grid in &mut self.grids {
             if grid.more.is_some_and(|cursor| !active.contains(&cursor)) {
@@ -186,7 +225,7 @@ impl Results {
 
     pub(super) fn begin_run(&mut self) {
         self.output.clear();
-        self.statistics = None;
+        self.statistics.clear_sample();
         self.grids.clear();
         self.active = 0;
         self.query_grid.reset_view();
@@ -258,6 +297,8 @@ enum ObjectAction {
     Ddl(ObjectRef),
     Transform(ObjectRef),
     Draft(String, String),
+    Manage(oracle::ObjectAdministration, Vec<ObjectRef>),
+    Insert(String),
 }
 
 impl App {
@@ -322,33 +363,111 @@ impl App {
         let document = self.document();
         let text = &document.sheet.text;
         let caret = crate::script::char_to_byte(text, document.editor.caret);
-        let token = crate::script::tokens(text).find(|token| {
-            matches!(
-                token.kind,
-                crate::script::TokenKind::Word | crate::script::TokenKind::Identifier
-            ) && (token.bytes.start..=token.bytes.end).contains(&caret)
-        });
-        let name = token.map(|token| {
-            let name = &text[token.bytes];
-            if name.starts_with('"') {
-                name.trim_matches('"').replace("\"\"", "\"")
+        if let Some(name) = object_reference::name_at(text, caret) {
+            self.submit_object_lookup(name, command);
+        } else {
+            let selected = self.browser.selected_objects().next().cloned();
+            if let Some(object) = selected {
+                self.open_object(command, object);
             } else {
-                name.to_ascii_uppercase()
+                self.notice("Place the cursor on an object name or select one in the Object List.");
             }
-        });
-        let selected = self
-            .browser
-            .objects
-            .iter()
-            .find(|object| name.as_deref() == Some(&object.name))
-            .or_else(|| self.browser.selected_objects().next())
-            .cloned();
-        let Some(object) = selected else {
-            self.notice(
-                "Place the cursor on a loaded object name or select it in the Object List.",
-            );
-            return;
+        }
+    }
+
+    pub(super) fn lookup_column_completions(&mut self) -> bool {
+        let Some(source) = current_column_source(self.document()) else {
+            return false;
         };
+        if self.session.connection.is_some()
+            && self.job.is_none()
+            && let Some(name) = source.catalog
+            && self.submit_object_lookup(name, super::Action::Autocomplete)
+        {
+            return true;
+        }
+        self.document_mut()
+            .set_column_completions(source.names.iter().map(String::as_str));
+        true
+    }
+
+    fn submit_object_lookup(&mut self, name: oracle::ObjectName, command: super::Action) -> bool {
+        self.submit_object_lookup_for(self.document().id, name, command)
+    }
+
+    fn submit_object_lookup_for(
+        &mut self,
+        id: u64,
+        name: oracle::ObjectName,
+        command: super::Action,
+    ) -> bool {
+        if !self.submit_for_document(
+            Task::ResolveObject { name: name.clone() },
+            "Resolving Oracle object",
+            id,
+        ) {
+            return false;
+        }
+        if let Some(job) = &mut self.job {
+            job.object = Some(super::ObjectContinuation::Resolve {
+                command,
+                name,
+                result: None,
+            });
+        }
+        true
+    }
+
+    pub(super) fn use_resolved_object(
+        &mut self,
+        index: usize,
+        command: super::Action,
+        name: oracle::ObjectName,
+        result: Option<oracle::ObjectResolution>,
+    ) {
+        use oracle::ResolvedTarget;
+        if matches!(command, super::Action::Autocomplete) {
+            if current_qualifier(&self.documents[index]).as_ref() != Some(&name) {
+                return;
+            }
+            let Some(ResolvedTarget::Local(object)) = result.map(|result| result.target) else {
+                self.notice("Column metadata is unavailable for that source.");
+                return;
+            };
+            let id = self.documents[index].id;
+            if self.submit_for_document(Task::ObjectColumns { object }, "Loading column names", id)
+                && let Some(job) = &mut self.job
+            {
+                job.object = Some(super::ObjectContinuation::Columns(name));
+            }
+            return;
+        }
+
+        if result.is_none()
+            && let Some(package) = name.owner
+            && matches!(command, super::Action::FindObject | super::Action::LoadDdl)
+        {
+            let package = oracle::ObjectName {
+                owner: None,
+                name: package,
+            };
+            self.submit_object_lookup_for(self.documents[index].id, package, command);
+            return;
+        }
+        let object = result.and_then(|result| {
+            result.synonyms.into_iter().next().or(match result.target {
+                ResolvedTarget::Local(object) => Some(object),
+                _ => None,
+            })
+        });
+        if let Some(object) = object {
+            self.open_object(command, object);
+        } else {
+            self.notice("Oracle could not resolve an accessible object with that name.");
+        }
+    }
+
+    fn open_object(&mut self, command: super::Action, object: ObjectRef) {
         use super::Action as A;
         let action = match command {
             A::QuickQuery | A::QuickCount if object.has_rows() => {
@@ -513,19 +632,20 @@ impl App {
             visible.len(),
             |ui, rows| {
                 for &index in &visible[rows] {
-                    let object = &self.browser.objects[index];
+                    let object = self.browser.objects[index].clone();
                     ui.push_id((&object.owner, &object.kind, &object.name), |ui| {
-                        let marker = if object.status == "INVALID" {
-                            "!"
+                        let text = if object.status == "INVALID" {
+                            format!("{} [invalid]", object.name)
                         } else {
-                            "▪"
+                            object.name.clone()
                         };
-                        let text = format!("{marker}  {}", object.name);
-                        let response = ui.add_sized(
-                            [ui.available_width(), row_height],
-                            egui::Button::selectable(self.browser.selected.contains(&index), text)
-                                .truncate(),
+                        let selected = self.browser.selected.contains(&index);
+                        let button = self.icons.object(&object.kind).map_or_else(
+                            || egui::Button::selectable(selected, &text),
+                            |icon| egui::Button::image_and_text(icon, &text).selected(selected),
                         );
+                        let response =
+                            ui.add_sized([ui.available_width(), row_height], button.truncate());
                         if response.clicked() {
                             if !ui.input(|i| i.modifiers.command || i.modifiers.shift) {
                                 self.browser.selected.clear();
@@ -578,6 +698,36 @@ impl App {
                                     ui.ctx().copy_text(object.identifier());
                                     ui.close();
                                 }
+                                let targets: Vec<_> = if self.browser.selected.contains(&index) {
+                                    self.browser.selected_objects().cloned().collect()
+                                } else {
+                                    vec![object.clone()]
+                                };
+                                ui.menu_button("Manage Objects", |ui| {
+                                    use oracle::ObjectAdministration as Operation;
+                                    for operation in [
+                                        Operation::Compile,
+                                        Operation::Enable,
+                                        Operation::Disable,
+                                        Operation::Drop,
+                                    ] {
+                                        let supported =
+                                            targets.iter().all(|object| operation.supports(object));
+                                        if ui
+                                            .add_enabled(
+                                                supported,
+                                                egui::Button::new(operation.label()),
+                                            )
+                                            .clicked()
+                                        {
+                                            action = Some(ObjectAction::Manage(
+                                                operation,
+                                                targets.clone(),
+                                            ));
+                                            ui.close();
+                                        }
+                                    }
+                                });
                                 if object.kind == "TABLE" {
                                     ui.separator();
                                     if ui.button("Create Transformation Script").clicked() {
@@ -650,6 +800,15 @@ impl App {
                 self.execute_worksheet(super::Action::Run);
             }
             ObjectAction::Draft(title, text) => self.new_document(text, Some(title)),
+            ObjectAction::Manage(action, objects) => self.prepare_administration(action, objects),
+            ObjectAction::Insert(text) => {
+                let doc = self.document_mut();
+                let source = &doc.sheet.text;
+                let selection = crate::script::char_to_byte(source, doc.editor.selection.start)
+                    ..crate::script::char_to_byte(source, doc.editor.selection.end);
+                super::editor::replace_range(doc, selection, &text);
+                self.dirty_snapshot = true;
+            }
         }
     }
 
@@ -737,6 +896,7 @@ impl App {
             });
             egui::ComboBox::from_id_salt("object-section")
                 .selected_text(match self.browser.details_tab {
+                    ObjectPage::Tree => "Object Tree",
                     ObjectPage::Section(index) => details
                         .sections
                         .get(index)
@@ -745,6 +905,11 @@ impl App {
                     ObjectPage::Source => "Source",
                 })
                 .show_ui(ui, |ui| {
+                    ui.selectable_value(
+                        &mut self.browser.details_tab,
+                        ObjectPage::Tree,
+                        "Object Tree",
+                    );
                     for (index, grid) in details.sections.iter().enumerate() {
                         ui.selectable_value(
                             &mut self.browser.details_tab,
@@ -770,6 +935,15 @@ impl App {
         });
         let mut selected = Selection::default();
         match self.browser.details_tab {
+            ObjectPage::Tree => match object_tree::show(ui, &self.icons, details) {
+                Some(object_tree::TreeAction::Insert(text)) => {
+                    action = Some(ObjectAction::Insert(text))
+                }
+                Some(object_tree::TreeAction::Section(index)) => {
+                    self.browser.details_tab = ObjectPage::Section(index)
+                }
+                None => {}
+            },
             ObjectPage::Section(index) => {
                 if let Some(grid) = details.sections.get(index)
                     && let Some(view) = show_grid(ui, "object-detail", grid, false, &mut selected)
@@ -788,6 +962,9 @@ impl App {
             }
         }
         if let Some(action) = action {
+            if matches!(action, ObjectAction::Insert(_)) {
+                self.document().focus_editor(ui.ctx());
+            }
             self.object_action(action);
         }
     }
@@ -803,12 +980,19 @@ impl App {
         }
         let row_height = ui.spacing().interact_size.y;
         let mut target = None;
+        let mut toggle_fold = None;
         ui.push_id(document.id, |ui| {
             egui::ScrollArea::vertical().show_rows(ui, row_height, items.len(), |ui, rows| {
                 for item in &items[rows] {
                     let indent = "  ".repeat(item.depth);
                     let label = format!("{:>4}  {indent}{}", item.line, item.label);
                     let response = ui.add(egui::Button::selectable(false, label).truncate());
+                    response.context_menu(|ui| {
+                        if ui.button("Toggle Fold in Editor").clicked() {
+                            toggle_fold = Some(item.line);
+                            ui.close();
+                        }
+                    });
                     if response
                         .on_hover_ui(|ui| {
                             ui.set_max_width(420.0);
@@ -830,11 +1014,15 @@ impl App {
             document.editor.select_bytes(text, offset..offset);
             document.editor.goto = Some(line);
         }
+        if let Some(line) = toggle_fold {
+            document.editor.toggle_fold(text, line.saturating_sub(1));
+        }
     }
 
     fn file_panel(&mut self, ui: &mut Ui) {
         let mut open = None;
         let mut folder = None;
+        let mut source_control = None;
         bar_frame(ui, 6, 4).show(ui, |ui| {
             ui.horizontal(|ui| {
                 if ui.small_button("Open Folder…").clicked() {
@@ -870,13 +1058,21 @@ impl App {
                 } else {
                     format!("  {name}")
                 };
-                if ui.selectable_label(false, label).double_clicked() {
+                let response = ui.selectable_label(false, label);
+                if response.double_clicked() {
                     if directory {
                         folder = Some(path.clone());
                     } else {
                         open = Some(path.clone());
                     }
                 }
+                response.context_menu(|ui| {
+                    if let Some(request) =
+                        super::source_control::menu(ui, path, &self.preferences.settings)
+                    {
+                        source_control = Some(request);
+                    }
+                });
             }
         });
         if let Some(path) = folder {
@@ -896,6 +1092,9 @@ impl App {
         }
         if let Some(path) = open {
             self.open_file(path, None);
+        }
+        if let Some(request) = source_control {
+            self.run_source_control(ui.ctx(), request);
         }
     }
 
@@ -928,23 +1127,32 @@ impl App {
         ui.push_id(document_id, |ui| match self.document().results.tab {
             ResultTab::Query => self.query_panel(ui),
             ResultTab::Output => self.output_panel(ui),
-            ResultTab::Statistics => {
-                if let Some(statistics) = self.document().results.statistics.as_ref() {
-                    let mut selection = Selection::default();
-                    if let Some(view) =
-                        show_grid(ui, "statistics", statistics, false, &mut selection)
-                    {
-                        self.cell_view = Some(view);
-                    }
-                } else {
-                    empty(ui, "Enable Session Statistics and execute a statement.");
-                }
-            }
+            ResultTab::Statistics => self.statistics_panel(ui),
             ResultTab::Plan => self.plan_panel(ui),
             ResultTab::History => self.history_panel(ui),
             ResultTab::Binds => self.bind_panel(ui),
             ResultTab::Find => self.file_search_panel(ui),
         });
+    }
+
+    fn statistics_panel(&mut self, ui: &mut Ui) {
+        if ui.small_button("Configure…").clicked() {
+            self.open_statistics_settings();
+        }
+        let display = &self.preferences.settings.statistics_display;
+        let results = &mut self.documents[self.active].results;
+        if let Some(statistics) = results.statistics.display(display) {
+            if statistics.rows.is_empty() {
+                empty(ui, "No statistics match the current settings.");
+            } else {
+                let mut selection = Selection::default();
+                if let Some(view) = show_grid(ui, "statistics", statistics, false, &mut selection) {
+                    self.cell_view = Some(view);
+                }
+            }
+        } else {
+            empty(ui, "Enable Session Statistics and execute a statement.");
+        }
     }
 
     fn plan_panel(&mut self, ui: &mut Ui) {
@@ -1122,6 +1330,8 @@ impl App {
         ui.menu_button("Copy/Export Options", |ui| {
             grid_options(ui, &mut options);
         });
+        ui.separator();
+        self.print_menu(ui, super::PrintTarget::Grid);
         if options.format != self.preferences.settings.grid_output_format
             || options.headers != self.preferences.settings.grid_output_headers
         {
@@ -1283,8 +1493,13 @@ impl App {
                 .show_ui(ui, |ui| {
                     for kind in [
                         BindType::Text,
+                        BindType::Char,
                         BindType::Number,
+                        BindType::BinaryFloat,
+                        BindType::BinaryDouble,
+                        BindType::Date,
                         BindType::Binary,
+                        BindType::Clob,
                         BindType::Cursor,
                     ] {
                         ui.selectable_value(&mut results.bind_kind, kind, format!("{kind:?}"));
@@ -1304,11 +1519,18 @@ impl App {
                 )
                 .clicked()
             {
+                let name = crate::script::bind_name(results.bind_name.trim());
+                let length = self
+                    .binds
+                    .iter()
+                    .find(|(existing, bind)| *existing == name && bind.kind == results.bind_kind)
+                    .and_then(|(_, bind)| bind.length);
                 new = Some((
-                    crate::script::bind_name(results.bind_name.trim()),
+                    name,
                     Bind {
                         kind: results.bind_kind,
                         text: (!results.bind_null).then(|| results.bind_value.clone()),
+                        length,
                     },
                 ));
             }
@@ -1376,6 +1598,30 @@ impl App {
     }
 }
 
+fn current_qualifier(document: &super::Document) -> Option<oracle::ObjectName> {
+    current_column_source(document)?.catalog
+}
+
+fn current_column_source(document: &super::Document) -> Option<object_reference::ColumnSource> {
+    let text = &document.sheet.text;
+    let caret = crate::script::char_to_byte(text, document.editor.caret);
+    object_reference::completion_source(text, caret)
+}
+
+pub(super) fn set_column_choices(
+    document: &mut super::Document,
+    source: &oracle::ObjectName,
+    columns: &[String],
+) {
+    let Some(current) = current_column_source(document) else {
+        return;
+    };
+    if current.catalog.as_ref() != Some(source) {
+        return;
+    }
+    document.set_column_completions(current.names.iter().chain(columns).map(String::as_str));
+}
+
 fn empty(ui: &mut Ui, message: &str) {
     ui.add_space(9.0);
     ui.horizontal(|ui| {
@@ -1387,39 +1633,38 @@ fn empty(ui: &mut Ui, message: &str) {
 fn package_members(ui: &mut Ui, details: &ObjectDetails) {
     egui::ScrollArea::both()
         .id_salt("oracle-package-members")
-        .show(ui, |ui| {
-            ui.push_id((&details.object.owner, &details.object.name), |ui| {
-                for member in &details.package_members {
-                    let label = match &member.overload {
-                        Some(overload) => format!("{} (overload {overload})", member.name),
-                        None => member.name.clone(),
-                    };
-                    egui::CollapsingHeader::new(label)
-                        .id_salt(member.subprogram_id)
-                        .show(ui, |ui| {
-                            if member.arguments.is_empty() {
-                                ui.label("No parameters");
-                            }
-                            for argument in &member.arguments {
-                                let text = if argument.position == 0 {
-                                    format!("RETURN {}", argument.data_type)
-                                } else {
-                                    let name = argument.name.as_deref().unwrap_or("(unnamed)");
-                                    let default = if argument.defaulted { " DEFAULT" } else { "" };
-                                    format!(
-                                        "{name} {} {}{default}",
-                                        argument.direction, argument.data_type
-                                    )
-                                };
-                                ui.add(
-                                    egui::Label::new(RichText::new(text).monospace())
-                                        .selectable(true),
-                                );
-                            }
-                        });
-                }
-            });
-        });
+        .show(ui, |ui| show_package_members(ui, details));
+}
+
+fn show_package_members(ui: &mut Ui, details: &ObjectDetails) {
+    ui.push_id((&details.object.owner, &details.object.name), |ui| {
+        for member in &details.package_members {
+            let label = match &member.overload {
+                Some(overload) => format!("{} (overload {overload})", member.name),
+                None => member.name.clone(),
+            };
+            egui::CollapsingHeader::new(label)
+                .id_salt(member.subprogram_id)
+                .show(ui, |ui| {
+                    if member.arguments.is_empty() {
+                        ui.label("No parameters");
+                    }
+                    for argument in &member.arguments {
+                        let text = if argument.position == 0 {
+                            format!("RETURN {}", argument.data_type)
+                        } else {
+                            let name = argument.name.as_deref().unwrap_or("(unnamed)");
+                            let default = if argument.defaulted { " DEFAULT" } else { "" };
+                            format!(
+                                "{name} {} {}{default}",
+                                argument.direction, argument.data_type
+                            )
+                        };
+                        ui.add(egui::Label::new(RichText::new(text).monospace()).selectable(true));
+                    }
+                });
+        }
+    });
 }
 
 fn show_grid(

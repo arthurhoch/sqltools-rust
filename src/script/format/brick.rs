@@ -83,13 +83,13 @@ impl LinkedInsert {
     }
 }
 
-struct List {
-    open: usize,
-    close: usize,
-    items: Vec<Range<usize>>,
+pub(super) struct List {
+    pub(super) open: usize,
+    pub(super) close: usize,
+    pub(super) items: Vec<Range<usize>>,
 }
 
-fn list(tokens: &[Lexeme<'_>], open: usize) -> Option<List> {
+pub(super) fn list(tokens: &[Lexeme<'_>], open: usize) -> Option<List> {
     if tokens.get(open)?.text != "(" {
         return None;
     }
@@ -120,6 +120,6 @@ fn list(tokens: &[Lexeme<'_>], open: usize) -> Option<List> {
     None
 }
 
-fn item_width(tokens: &[Lexeme<'_>], item: &Range<usize>) -> usize {
+pub(super) fn item_width(tokens: &[Lexeme<'_>], item: &Range<usize>) -> usize {
     inline_width(&tokens[item.clone()]) + 2
 }

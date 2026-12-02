@@ -1,20 +1,22 @@
+mod binds;
+mod connect;
+mod statistics;
+
 use std::{
     borrow::Cow,
     collections::{BTreeMap, VecDeque},
     sync::{OnceLock, atomic::AtomicBool},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
-use base64::{Engine, engine::general_purpose::STANDARD};
-use bigdecimal::BigDecimal;
-use oracledb::{Connection, Cursor, OracleNumber, ToDbValue};
+use oracledb::{Connection, Cursor, ToDbValue};
 use zeroize::Zeroizing;
 
 use crate::script::{self, Command, TokenKind};
 
 use super::{
-    Bind, BindType, Cell, Credentials, Error, Event, PlanNode, Profile, Result, Role, SessionInfo,
-    Target, Task, Transaction, check_cancel,
+    Bind, BindType, Cell, ConnectionReply, Credentials, DdlOptions, Error, Event, PlanNode,
+    Profile, Result, Role, SessionInfo, Target, Task, Transaction, check_cancel,
     grid::{Fetch, decode},
     objects,
 };
@@ -24,12 +26,16 @@ const SESSION_TIMEOUT: u64 = 30;
 const OUTPUT_BATCH: usize = 16;
 const OUTPUT_EVENT_BYTES: usize = 256 * 1024;
 const PLAN_NODES: u32 = 4_096;
+const QUERY_FETCH_BATCH: usize = 256;
 
 #[derive(Default)]
 pub(super) struct Session {
     connection: Option<Connection>,
     info: SessionInfo,
     dictionary: objects::DictionaryAccess,
+    object_cache: objects::ObjectCache,
+    statistics: statistics::Statistics,
+    connection_generation: u64,
     login_user: String,
     instance_name: String,
     defines: BTreeMap<String, String>,
@@ -37,12 +43,14 @@ pub(super) struct Session {
     binds: BTreeMap<String, Bind>,
     cursors: VecDeque<Fetch>,
     cursor_id: u64,
-    timeout: Duration,
+    last_connection: Option<ConnectionReply>,
 }
 
 impl Session {
     pub(super) fn info(&self) -> SessionInfo {
         let mut info = self.info.clone();
+        info.can_reconnect = self.last_connection.is_some();
+        info.generation = self.connection_generation;
         info.cursors = self.cursors.iter().map(Fetch::id).collect();
         info.substitution = self.substitution.unwrap_or_default();
         info
@@ -62,15 +70,16 @@ impl Session {
         cancel: &AtomicBool,
         emit: &impl Fn(Event),
         ask: &impl Fn(&str, usize) -> Result<String>,
+        ask_connection: &impl Fn(usize) -> Result<ConnectionReply>,
     ) {
-        if let Err(error) = self.dispatch(task, cancel, emit, ask) {
+        if let Err(error) = self.dispatch(task, cancel, emit, ask, ask_connection) {
             self.report(error, None, emit);
         }
     }
 
     fn report(&mut self, error: Error, line: Option<usize>, emit: &impl Fn(Event)) {
         if matches!(error, Error::Lost | Error::Timeout) {
-            self.disconnect();
+            self.clear_session();
         }
         emit(Event::Error {
             line,
@@ -84,6 +93,7 @@ impl Session {
         cancel: &AtomicBool,
         emit: &impl Fn(Event),
         ask: &impl Fn(&str, usize) -> Result<String>,
+        ask_connection: &impl Fn(usize) -> Result<ConnectionReply>,
     ) -> Result<()> {
         check_cancel(cancel)?;
         match task {
@@ -91,25 +101,31 @@ impl Session {
                 credentials,
                 timeout,
                 dbms_output,
-            } => {
-                self.timeout = Duration::from_secs(timeout.clamp(1, 600));
-                self.open(credentials, emit)?;
-                if dbms_output {
-                    self.set_dbms_output(true)?;
-                }
-            }
+            } => self.connect(
+                ConnectionReply {
+                    credentials,
+                    timeout,
+                    dbms_output,
+                },
+                cancel,
+                emit,
+            )?,
+            Task::Reconnect => self.reconnect(cancel, emit)?,
             Task::TestConnection {
                 credentials,
                 timeout,
             } => {
-                let mut test = Self {
-                    timeout: Duration::from_secs(timeout.clamp(1, 600)),
-                    ..Self::default()
-                };
-                test.open(credentials, &|_| {})?;
+                let candidate = connect::Candidate::open(
+                    &ConnectionReply {
+                        credentials,
+                        timeout,
+                        dbms_output: false,
+                    },
+                    cancel,
+                )?;
                 emit(Event::Output(format!(
                     "Connection test succeeded for {}.",
-                    test.info.schema
+                    candidate.info.schema
                 )));
             }
             Task::Disconnect => {
@@ -133,6 +149,9 @@ impl Session {
                     connection.execute("SET TRANSACTION READ ONLY", &[])?;
                 }
                 self.info.read_only = read_only;
+                if let Some(request) = &mut self.last_connection {
+                    request.credentials.profile.read_only = read_only;
+                }
             }
             Task::DbmsOutput(enabled) => self.set_dbms_output(enabled)?,
             Task::SetSubstitution(enabled) => self.substitution = Some(enabled),
@@ -150,10 +169,12 @@ impl Session {
                         start_line,
                         statistics,
                         halt_on_error,
+                        allow_substitution: true,
                     },
                     cancel,
                     emit,
                     ask,
+                    ask_connection,
                 );
             }
             Task::Fetch { cursor, rows } => {
@@ -180,6 +201,7 @@ impl Session {
                 filter,
                 kind,
             } => {
+                self.object_cache.clear();
                 emit(Event::Objects(objects::list(
                     self.connection.as_ref().ok_or(Error::Offline)?,
                     &mut self.dictionary,
@@ -193,17 +215,75 @@ impl Session {
                 self.connection()?,
                 cancel,
             )?)),
-            Task::Describe(object) => emit(Event::Object(objects::describe(
-                self.connection.as_ref().ok_or(Error::Offline)?,
-                &mut self.dictionary,
-                object,
-                cancel,
-            )?)),
+            Task::ResolveObject { name } => {
+                let resolution = self.object_cache.resolve(
+                    self.connection.as_ref().ok_or(Error::Offline)?,
+                    &mut self.dictionary,
+                    &name,
+                    cancel,
+                )?;
+                emit(Event::ResolvedObject { name, resolution });
+            }
+            Task::ObjectColumns { object } => {
+                let columns = self.object_cache.columns(
+                    self.connection.as_ref().ok_or(Error::Offline)?,
+                    &mut self.dictionary,
+                    &object,
+                    cancel,
+                )?;
+                emit(Event::ObjectColumns { object, columns });
+            }
+            Task::PrepareObjectAdministration { action, objects } => {
+                let text = objects::administration::script(
+                    self.connection.as_ref().ok_or(Error::Offline)?,
+                    &mut self.dictionary,
+                    action,
+                    &objects,
+                    cancel,
+                )?;
+                emit(Event::Ddl {
+                    title: format!("{} selected objects", action.label()),
+                    text,
+                });
+            }
+            Task::RunObjectAdministration {
+                source,
+                rows,
+                statistics,
+            } => {
+                self.run_script(
+                    ScriptRun {
+                        source: &source,
+                        rows,
+                        start_line: 1,
+                        statistics,
+                        halt_on_error: true,
+                        allow_substitution: false,
+                    },
+                    cancel,
+                    emit,
+                    ask,
+                    ask_connection,
+                );
+            }
+            Task::Describe(object) => {
+                let details = objects::describe(
+                    self.connection.as_ref().ok_or(Error::Offline)?,
+                    &mut self.dictionary,
+                    object,
+                    cancel,
+                )?;
+                self.object_cache.remember_description(&details);
+                emit(Event::Object(details));
+            }
             Task::RecycleBin => emit(Event::Grid(objects::recycle_bin(
                 self.connection()?,
                 cancel,
             )?)),
-            Task::Ddl(objects) => self.extract_ddl(&objects, cancel, emit)?,
+            Task::Ddl(objects) => self.extract_ddl(&objects, None, cancel, emit)?,
+            Task::DdlWithOptions { objects, options } => {
+                self.extract_ddl(&objects, Some(options), cancel, emit)?
+            }
             Task::TransformTable(object) => {
                 let text = objects::transformation_script(self.connection()?, &object, cancel)?;
                 emit(Event::Ddl {
@@ -215,98 +295,72 @@ impl Session {
         Ok(())
     }
 
-    fn open(&mut self, credentials: Credentials, emit: &impl Fn(Event)) -> Result<()> {
-        // This driver flag prints packets, including authentication, to stdout.
-        if std::env::var_os("RSO_DEBUG_PACKETS").is_some() {
-            return Err(Error::Input(
-                "Remove RSO_DEBUG_PACKETS from the environment before connecting.".into(),
-            ));
-        }
-        let Credentials { profile, password } = credentials;
-        let timeout = if self.timeout.is_zero() {
-            Duration::from_secs(SESSION_TIMEOUT)
-        } else {
-            self.timeout
-        };
-        let endpoint = endpoint(&profile, timeout)?;
-        let mut config = oracledb::Config::default()
-            .set_driver_name("SQLTools Rust")
-            .set_credentials(profile.username.trim(), &password)
-            .set_transport_connect_timeout(Some(timeout))
-            .set_stmtcachesize(20)
-            .set_auth_mode(match profile.role {
-                Role::Normal => oracledb::AUTH_MODE_DEFAULT,
-                Role::Sysdba => oracledb::AUTH_MODE_SYSDBA,
-                Role::Sysoper => oracledb::AUTH_MODE_SYSOPER,
-            });
-        if !profile.tns_admin.trim().is_empty() {
-            config = config.set_config_dir(profile.tns_admin.trim());
-        }
-        if !profile.wallet.trim().is_empty() {
-            config = config.set_wallet_location(profile.wallet.trim());
-        }
-        let config = config.set_connect_string(&endpoint)?;
-        let result = || -> Result<(Connection, String)> {
-            let connection = oracledb::connect(config)?;
-            connection.set_call_timeout(Some(timeout))?;
-            connection.execute("ALTER SESSION SET NLS_NUMERIC_CHARACTERS='.,'", &[])?;
-            let schema = connection
-                .query_row(
-                    "SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') FROM dual",
-                    &[],
-                )?
-                .get(0)?;
-            if profile.read_only {
-                connection.execute("SET TRANSACTION READ ONLY", &[])?;
-            }
-            Ok((connection, schema))
-        };
-        let (connection, schema) = result().map_err(|error| {
-            if matches!(error, Error::Lost | Error::Timeout) {
-                Error::Driver(
-                    "Could not establish the connection. Check the host, port and network.",
-                )
-            } else {
-                error
-            }
-        })?;
-        let instance_name = connection.instance_name()?.to_owned();
-        self.disconnect();
-        self.login_user = profile.username.trim().to_owned();
-        self.instance_name = instance_name;
-        self.reset_connection_defines();
-        let name = if profile.name.trim().is_empty() {
-            format!(
-                "{}@{}",
-                profile.username,
-                if profile.target == Target::Tns && profile.database.starts_with('(') {
-                    "Oracle"
-                } else {
-                    &profile.database
-                }
-            )
-        } else {
-            profile.name
-        };
-        self.connection = Some(connection);
-        self.info = SessionInfo {
-            connection: Some(name),
-            schema,
-            read_only: profile.read_only,
-            ..Default::default()
-        };
-        emit(Event::Output(format!("Connected as {}.", self.info.schema)));
+    fn connect(
+        &mut self,
+        request: ConnectionReply,
+        cancel: &AtomicBool,
+        emit: &impl Fn(Event),
+    ) -> Result<()> {
+        let candidate = connect::Candidate::open(&request, cancel)?;
+        check_cancel(cancel)?;
+        self.activate(candidate, emit);
+        self.last_connection = Some(request);
         Ok(())
     }
 
+    fn reconnect(&mut self, cancel: &AtomicBool, emit: &impl Fn(Event)) -> Result<()> {
+        if self.info.pending_transaction {
+            return Err(Error::Input(
+                "Commit or roll back before reconnecting.".into(),
+            ));
+        }
+        let request = self
+            .last_connection
+            .as_ref()
+            .ok_or_else(|| Error::Input("Open a connection before reconnecting.".into()))?;
+        let candidate = connect::Candidate::open(request, cancel)?;
+        check_cancel(cancel)?;
+        self.activate(candidate, emit);
+        Ok(())
+    }
+
+    fn activate(&mut self, candidate: connect::Candidate, emit: &impl Fn(Event)) {
+        self.clear_session();
+        self.connection = Some(candidate.connection);
+        self.login_user = candidate.login_user;
+        self.instance_name = candidate.instance_name;
+        self.info = candidate.info;
+        self.reset_connection_defines();
+        emit(Event::Output(format!("Connected as {}.", self.info.schema)));
+    }
+
     fn disconnect(&mut self) {
+        self.last_connection.take();
+        self.clear_session();
+    }
+
+    fn clear_session(&mut self) {
         self.cursors.clear();
         self.connection.take();
         self.info = SessionInfo::default();
         self.dictionary = objects::DictionaryAccess::default();
+        self.object_cache.clear();
+        self.statistics = statistics::Statistics::default();
+        self.connection_generation = self.connection_generation.wrapping_add(1);
         self.login_user.clear();
         self.instance_name.clear();
         self.reset_connection_defines();
+    }
+
+    pub(super) fn abandon(&mut self) {
+        self.cursors.clear();
+        if self.info.pending_transaction
+            && let Some(connection) = &self.connection
+        {
+            // Attempt rollback with the existing call timeout before driver logout.
+            let _ = connection.rollback();
+        }
+        self.disconnect();
     }
 
     fn reset_connection_defines(&mut self) {
@@ -338,15 +392,11 @@ impl Session {
     }
 
     fn set_dbms_output(&mut self, enabled: bool) -> Result<()> {
-        self.connection()?.execute(
-            if enabled {
-                "BEGIN DBMS_OUTPUT.ENABLE(NULL); END;"
-            } else {
-                "BEGIN DBMS_OUTPUT.DISABLE; END;"
-            },
-            &[],
-        )?;
+        connect::set_dbms_output(self.connection()?, enabled)?;
         self.info.dbms_output = enabled;
+        if let Some(request) = &mut self.last_connection {
+            request.dbms_output = enabled;
+        }
         Ok(())
     }
 
@@ -356,25 +406,38 @@ impl Session {
         cancel: &AtomicBool,
         emit: &impl Fn(Event),
         ask: &impl Fn(&str, usize) -> Result<String>,
+        ask_connection: &impl Fn(usize) -> Result<ConnectionReply>,
     ) {
-        self.reset_connection_defines();
+        if run.allow_substitution {
+            self.reset_connection_defines();
+        }
         let mut statements = script::statements(run.source).peekable();
         if statements.peek().is_none() {
             emit(Event::Output("No statement to execute.".into()));
             return;
         }
-        let before = if run.statistics {
-            self.connection().and_then(session_stats).ok()
-        } else {
-            None
-        };
+        let generation = self.connection_generation;
+        let before = run.statistics.then(|| {
+            self.connection
+                .as_ref()
+                .ok_or(Error::Offline)
+                .and_then(|connection| self.statistics.begin(connection, cancel))
+        });
         for statement in statements {
             let line = run.start_line + statement.line - 1;
             let result = check_cancel(cancel).and_then(|()| {
+                if !run.allow_substitution && statement.command != Command::Sql {
+                    return Err(Error::Input(
+                        "Object administration accepts Oracle SQL statements only.".into(),
+                    ));
+                }
                 let source = statement.text(run.source);
-                let expanded = if self.substitution.unwrap_or_default()
-                    && !matches!(statement.command, Command::Remark | Command::Set)
-                {
+                let expanded = if run.allow_substitution
+                    && self.substitution.unwrap_or_default()
+                    && !matches!(
+                        statement.command,
+                        Command::Remark | Command::Set | Command::Unsupported
+                    ) {
                     script::substitute(source, &mut self.defines, |name, relative| {
                         ask(name, line + relative)
                     })?
@@ -382,6 +445,14 @@ impl Session {
                     Cow::Borrowed(source)
                 };
                 check_cancel(cancel)?;
+                if statement.command == Command::Connect
+                    && script::significant_tokens(script::arguments(&expanded))
+                        .all(|token| token == ";")
+                {
+                    self.check_script_reconnect()?;
+                    let request = ask_connection(line)?;
+                    return self.connect(request, cancel, emit);
+                }
                 self.run_statement(statement.command, &expanded, source, run.rows, cancel, emit)
             });
             if let Err(error) = result {
@@ -392,41 +463,22 @@ impl Session {
                 }
             }
         }
-        if run.statistics
-            && !cancel.load(std::sync::atomic::Ordering::Relaxed)
-            && let Ok(connection) = self.connection()
+        if generation == self.connection_generation
+            && check_cancel(cancel).is_ok()
+            && let (Some(before), Some(connection)) = (before, &self.connection)
         {
-            match before
-                .and_then(|before| session_stats(connection).ok().map(|after| (before, after)))
-            {
-                Some((before, after)) => {
-                    let rows = after
-                        .into_iter()
-                        .filter_map(|(name, end)| {
-                            let change = end - before.get(&name).copied().unwrap_or_default();
-                            (change != 0)
-                                .then(|| vec![Cell::Text(name), Cell::Number(change.to_string())])
-                        })
-                        .collect();
-                    let columns = vec![
-                        super::Column {
-                            name: "Statistic".into(),
-                            data_type: "VARCHAR2".into(),
-                        },
-                        super::Column {
-                            name: "Change".into(),
-                            data_type: "NUMBER".into(),
-                        },
-                    ];
-                    emit(Event::Statistics(super::Grid {
-                        title: "Statistics".into(),
-                        columns,
-                        rows,
-                        more: None,
-                    }));
-                }
-                None => emit(Event::Output(
+            match before.and_then(|before| self.statistics.finish(connection, cancel, &before)) {
+                Ok(grid) => emit(Event::Statistics(grid)),
+                Err(Error::Cancelled) => {}
+                Err(Error::Database {
+                    code: 942 | 1031, ..
+                }) => emit(Event::Output(
                     "Session statistics require access to V$MYSTAT and V$STATNAME.".into(),
+                )),
+                Err(Error::Lost) => self.report(Error::Lost, None, emit),
+                Err(Error::Timeout) => emit(Event::Output("Session statistics timed out.".into())),
+                Err(_) => emit(Event::Output(
+                    "Could not read Oracle session statistics.".into(),
                 )),
             }
         }
@@ -480,56 +532,52 @@ impl Session {
                 Ok(())
             }
             Command::Variable => {
-                if arguments.is_empty() {
+                let arguments = bind_arguments(arguments);
+                if let Some((name, specification)) = arguments.split_once(char::is_whitespace) {
+                    let name = script::bind_name(name);
+                    let bind = binds::declaration(specification.trim())?;
+                    self.set_bind(name, bind);
+                } else {
                     for (name, value) in &self.binds {
-                        emit(Event::Output(format!("{name}  {:?}", value.kind)));
+                        if arguments.is_empty() || name.eq_ignore_ascii_case(arguments) {
+                            emit(Event::Output(format!("{name}  {:?}", value.kind)));
+                        }
                     }
-                    return Ok(());
                 }
-                let mut parts = arguments.splitn(2, char::is_whitespace);
-                let name = script::bind_name(parts.next().unwrap_or_default());
-                let kind = parts
-                    .next()
-                    .unwrap_or_default()
-                    .trim()
-                    .split('(')
-                    .next()
-                    .unwrap_or_default()
-                    .trim();
-                let kind = match kind.to_ascii_uppercase().as_str() {
-                    "NUMBER" | "INTEGER" => BindType::Number,
-                    "RAW" => BindType::Binary,
-                    "REFCURSOR" => BindType::Cursor,
-                    "CHAR" | "VARCHAR" | "VARCHAR2" | "NCHAR" | "NVARCHAR2" => BindType::Text,
-                    _ => {
-                        return Err(Error::Input(
-                            "VARIABLE supports NUMBER, VARCHAR2, RAW and REFCURSOR.".into(),
-                        ));
-                    }
-                };
-                self.set_bind(name, Bind { kind, text: None });
                 Ok(())
             }
             Command::Print => {
-                let name = script::bind_name(arguments.trim());
+                let arguments = bind_arguments(arguments);
+                if arguments.split_whitespace().count() != 1 {
+                    return Err(Error::Input("PRINT accepts one bind variable name.".into()));
+                }
+                let name = script::bind_name(arguments);
                 let bind = self
                     .binds
                     .get(&name)
                     .ok_or_else(|| Error::Input(format!("Bind {name} is undefined.")))?;
-                emit(Event::Output(format!(
-                    "{name} = {}",
-                    bind.text.as_deref().unwrap_or("NULL")
-                )));
+                if bind.kind == BindType::Cursor {
+                    emit(Event::Output(format!("{name} = NULL")));
+                } else {
+                    emit(Event::Grid(binds::scalar_grid(name, bind)));
+                }
                 Ok(())
             }
             Command::Connect => {
-                if self.info.pending_transaction {
-                    return Err(Error::Input(
-                        "Commit or roll back before connecting to another database in a script."
-                            .into(),
-                    ));
-                }
-                self.open(script_credentials(arguments)?, emit)
+                self.check_script_reconnect()?;
+                let timeout = self
+                    .last_connection
+                    .as_ref()
+                    .map_or(SESSION_TIMEOUT, |request| request.timeout);
+                self.connect(
+                    ConnectionReply {
+                        credentials: script_credentials(arguments)?,
+                        timeout,
+                        dbms_output: false,
+                    },
+                    cancel,
+                    emit,
+                )
             }
             Command::Disconnect => {
                 if self.info.pending_transaction {
@@ -555,7 +603,7 @@ impl Session {
                     ["DEFINE", "OFF"] => self.substitution = Some(false),
                     ["SERVEROUTPUT", "ON", ..] => self.set_dbms_output(true)?,
                     ["SERVEROUTPUT", "OFF"] => self.set_dbms_output(false)?,
-                    _ => return Err(Error::Input("SET supports DEFINE and SERVEROUTPUT.".into())),
+                    _ => emit_skipped(sql, emit),
                 }
                 Ok(())
             }
@@ -563,10 +611,20 @@ impl Session {
                 emit(Event::Output(format!("USER is {}", self.info.schema)));
                 Ok(())
             }
-            Command::Show | Command::Describe => Err(Error::Input(
-                "Use the Object Viewer for metadata and compilation errors.".into(),
-            )),
+            Command::Show | Command::Describe | Command::Unsupported => {
+                emit_skipped(sql, emit);
+                Ok(())
+            }
         }
+    }
+
+    fn check_script_reconnect(&self) -> Result<()> {
+        if self.info.pending_transaction {
+            return Err(Error::Input(
+                "Commit or roll back before connecting to another database in a script.".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn execute(
@@ -620,26 +678,38 @@ impl Session {
                 .is_some_and(|word| word.eq_ignore_ascii_case("CURRENT_SCHEMA"));
 
         let started = Instant::now();
+        let fetch_rows = query_batch_size(rows);
         let mut statement = self
             .connection()?
             .statement(sql)?
-            .fetch_array_size(rows.clamp(1, 64) as u32)
-            .prefetch_rows(1)
+            .fetch_array_size(fetch_rows)
+            .prefetch_rows(fetch_rows)
             .fetch_lobs()
             .build()?;
-        let values = bindings(statement.bind_names(), &self.binds)?;
+        let values = binds::bindings(statement.bind_names(), &self.binds)?;
         let refs: Vec<_> = values
             .iter()
             .map(|(name, value)| (name.as_str(), &**value))
             .collect();
         check_cancel(cancel)?;
         let summary = if statement.is_query() {
+            if select_for_update(sql) {
+                if self.info.read_only {
+                    return Err(Error::Input(
+                        "SELECT FOR UPDATE requires a read-write session.".into(),
+                    ));
+                }
+                self.info.pending_transaction = true;
+            }
             let cursor = statement.query_named(&refs)?;
             self.deliver_cursor("Query".into(), cursor, rows, cancel, emit)?
         } else {
             // An interrupted DML/PLSQL call may still have changed the open transaction.
             if !session_control && !transaction_end && !rollback_to {
                 self.info.pending_transaction = true;
+            }
+            if statement.is_ddl() || statement.is_plsql() || session_control {
+                self.object_cache.clear();
             }
             let mut result = statement.execute_named(&refs)?;
             if session_control
@@ -669,10 +739,17 @@ impl Session {
                         self.binds.get_mut(&script::bind_name(&name))
                     };
                     if let Some(bind) = bind {
-                        bind.text = match decode(&mut output, index)? {
+                        let text = match decode(&mut output, index)? {
                             Cell::Null => None,
                             cell => Some(cell.text().into()),
                         };
+                        if let Some(text) = text.as_deref()
+                            && let Err(error) = binds::validate_length(&name, bind, text)
+                        {
+                            bind.text = None;
+                            return Err(error);
+                        }
+                        bind.text = text;
                     }
                 }
             }
@@ -783,7 +860,7 @@ impl Session {
         let explain =
             format!("EXPLAIN PLAN SET STATEMENT_ID = '{id}' INTO SYS.PLAN_TABLE$ FOR {sql}");
         let mut statement = connection.statement(&explain)?.build()?;
-        let values = bindings(statement.bind_names(), &self.binds)?;
+        let values = binds::bindings(statement.bind_names(), &self.binds)?;
         let refs: Vec<_> = values
             .iter()
             .map(|(name, value)| (name.as_str(), &**value))
@@ -812,26 +889,42 @@ impl Session {
     }
 
     fn extract_ddl(
-        &self,
+        &mut self,
         objects: &[super::ObjectRef],
+        options: Option<DdlOptions>,
         cancel: &AtomicBool,
         emit: &impl Fn(Event),
     ) -> Result<()> {
-        let mut skipped = 0;
-        let mut text = String::new();
-        for object in objects {
-            check_cancel(cancel)?;
-            match objects::ddl(self.connection()?, object, cancel) {
-                Ok(ddl) if text.len() + ddl.len() <= 16 * 1024 * 1024 => {
-                    text.push_str(&ddl);
-                    text.push('\n');
-                }
-                Ok(_) => {
-                    return Err(Error::Input(
-                        "DDL extraction exceeds the 16 MiB worksheet limit. Select fewer objects."
-                            .into(),
+        use objects::extraction;
+
+        let connection = self.connection.as_ref().ok_or(Error::Offline)?;
+        let selection_order = || ((0..objects.len()).collect::<Vec<_>>(), false);
+        let (order, has_cycle) = if options.is_some_and(|options| options.order_dependencies)
+            && objects.len() > 1
+        {
+            match extraction::order(connection, &mut self.dictionary, objects, cancel) {
+                Ok(order) => order,
+                Err(Error::Database {
+                    code: 942 | 1031, ..
+                }) => {
+                    emit(Event::Output(
+                        "Oracle did not allow dependency lookup. Keeping selection order.".into(),
                     ));
+                    selection_order()
                 }
+                Err(error) => return Err(error),
+            }
+        } else {
+            selection_order()
+        };
+        let mut skipped = 0;
+        let mut missing_attachments = false;
+        let mut text = String::new();
+        for index in order {
+            let object = &objects[index];
+            check_cancel(cancel)?;
+            let ddl = match objects::ddl(connection, object, cancel) {
+                Ok(ddl) => ddl,
                 Err(error) if objects.len() > 1 && matches!(error, Error::Database { .. }) => {
                     skipped += 1;
                     emit(Event::Output(format!(
@@ -839,17 +932,59 @@ impl Session {
                         object.kind,
                         object.identifier()
                     )));
+                    continue;
                 }
                 Err(error) => return Err(error),
+            };
+            let ddl = if options.is_some_and(|options| options.omit_local_index_partitions)
+                && object.kind == "INDEX"
+            {
+                extraction::omit_local_partitions(&ddl)
+            } else {
+                Cow::Borrowed(ddl.as_str())
+            };
+            let mut extra = String::new();
+            if let Some(options) = options {
+                match extraction::append(
+                    connection,
+                    &mut self.dictionary,
+                    object,
+                    options,
+                    &mut extra,
+                    cancel,
+                ) {
+                    Ok(()) => {}
+                    Err(Error::Database { .. }) => missing_attachments = true,
+                    Err(error) => return Err(error),
+                }
             }
+            if text.len() + ddl.len() + extra.len() + 1 > 16 * 1024 * 1024 {
+                return Err(Error::Input(
+                    "DDL extraction exceeds the 16 MiB worksheet limit. Select fewer objects."
+                        .into(),
+                ));
+            }
+            text.push_str(&ddl);
+            text.push_str(&extra);
+            text.push('\n');
         }
         if !text.is_empty() {
+            if has_cycle {
+                emit(Event::Output(
+                    "Detected cyclic Oracle dependencies. Review the DDL creation order.".into(),
+                ));
+            }
             let title = if let [object] = objects {
                 object.name.clone()
             } else {
                 "Schema DDL".into()
             };
             emit(Event::Ddl { title, text });
+        }
+        if missing_attachments {
+            emit(Event::Output(
+                "Oracle could not extract some comments or grants.".into(),
+            ));
         }
         if skipped > 0 {
             emit(Event::Output(format!(
@@ -916,6 +1051,29 @@ struct ScriptRun<'a> {
     start_line: usize,
     statistics: bool,
     halt_on_error: bool,
+    allow_substitution: bool,
+}
+
+fn query_batch_size(page_rows: usize) -> u32 {
+    // The grid reads one additional row to determine whether a next page exists.
+    (page_rows.clamp(1, QUERY_FETCH_BATCH - 1) + 1) as u32
+}
+
+fn select_for_update(sql: &str) -> bool {
+    let mut depth = 0usize;
+    let mut previous_for = false;
+    for token in script::significant_tokens(sql) {
+        match token {
+            "(" => depth += 1,
+            ")" => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if depth == 0 && previous_for && token.eq_ignore_ascii_case("UPDATE") {
+            return true;
+        }
+        previous_for = depth == 0 && token.eq_ignore_ascii_case("FOR");
+    }
+    false
 }
 
 fn define_value(value: &str) -> String {
@@ -953,8 +1111,8 @@ fn dbms_output_batch() -> &'static (String, String) {
     static BATCH: OnceLock<(String, String)> = OnceLock::new();
     BATCH.get_or_init(|| {
         let mut sql = format!(
-            "DECLARE lines DBMS_OUTPUT.CHARARR; amount INTEGER := {OUTPUT_BATCH};\n\
-            BEGIN DBMS_OUTPUT.GET_LINES(lines, amount); :1 := amount;\n"
+            "DECLARE lines SYS.DBMS_OUTPUT.CHARARR; amount INTEGER := {OUTPUT_BATCH};\n\
+            BEGIN SYS.DBMS_OUTPUT.GET_LINES(lines, amount); :1 := amount;\n"
         );
         for index in 1..=OUTPUT_BATCH {
             sql.push_str(&format!(
@@ -967,43 +1125,6 @@ fn dbms_output_batch() -> &'static (String, String) {
         // Subsequent cached executions already know these are OUT binds.
         (sql, " ".repeat(32767))
     })
-}
-
-fn endpoint(profile: &Profile, timeout: Duration) -> Result<String> {
-    let database = profile.database.trim();
-    if database.is_empty() {
-        return Err(Error::Input(
-            "Enter an Oracle service name, SID or TNS alias.".into(),
-        ));
-    }
-    if profile.target == Target::Tns {
-        return Ok(database.into());
-    }
-    let host = profile.host.trim();
-    if host.is_empty()
-        || !host
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._-:[]".contains(&b))
-        || !database
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._-#$".contains(&b))
-        || profile.port == 0
-    {
-        return Err(Error::Input(
-            "Check the host, listener port and service name or SID.".into(),
-        ));
-    }
-    let key = if profile.target == Target::Sid {
-        "SID"
-    } else {
-        "SERVICE_NAME"
-    };
-    let protocol = if profile.tcps { "TCPS" } else { "TCP" };
-    let seconds = timeout.as_secs();
-    Ok(format!(
-        "(DESCRIPTION=(CONNECT_TIMEOUT={seconds})(TRANSPORT_CONNECT_TIMEOUT={seconds})(RETRY_COUNT=0)(ADDRESS=(PROTOCOL={protocol})(HOST={host})(PORT={}))(CONNECT_DATA=({key}={database})))",
-        profile.port
-    ))
 }
 
 fn script_credentials(arguments: &str) -> Result<Credentials> {
@@ -1048,69 +1169,68 @@ fn script_credentials(arguments: &str) -> Result<Credentials> {
     })
 }
 
-fn bindings(
-    names: &[String],
-    binds: &BTreeMap<String, Bind>,
-) -> Result<Vec<(String, Box<dyn ToDbValue>)>> {
-    names
-        .iter()
-        .map(|name| {
-            let bind = binds
-                .get(name.as_str())
-                .or_else(|| binds.get(&script::bind_name(name)))
-                .ok_or_else(|| {
-                    Error::Input(format!(
-                        "Set :{name} in Bind Variables or declare it with VARIABLE."
-                    ))
-                })?;
-            let parse_error =
-                || Error::Input(format!("Invalid {:?} value for :{name}.", bind.kind));
-            let value: Box<dyn ToDbValue> = match (bind.kind, bind.text.as_deref()) {
-                (BindType::Text, Some(text)) => Box::new(text.to_owned()),
-                (BindType::Number, Some(number)) => {
-                    Box::new(exact_number(number).ok_or_else(parse_error)?)
-                }
-                (BindType::Binary, Some(binary)) => {
-                    Box::new(STANDARD.decode(binary).map_err(|_| parse_error())?)
-                }
-                (BindType::Text, None) => Box::new(oracledb::DB_TYPE_VARCHAR),
-                (BindType::Number, None) => Box::new(oracledb::DB_TYPE_NUMBER),
-                (BindType::Binary, None) => Box::new(oracledb::DB_TYPE_RAW),
-                (BindType::Cursor, _) => Box::new(oracledb::DB_TYPE_CURSOR),
-            };
-            Ok((format!("\"{name}\""), value))
+fn bind_arguments(arguments: &str) -> &str {
+    let end = script::tokens(arguments)
+        .filter(|token| {
+            !matches!(token.kind, TokenKind::Whitespace | TokenKind::Comment)
+                && &arguments[token.bytes.clone()] != ";"
         })
-        .collect()
+        .last()
+        .map_or(0, |token| token.bytes.end);
+    &arguments[..end]
 }
 
-fn exact_number(number: &str) -> Option<OracleNumber> {
-    let number = number.trim();
-    if number.len() > 512 {
-        return None;
+fn emit_skipped(source: &str, emit: &impl Fn(Event)) {
+    if let Some(keyword) = script::significant_tokens(source).next() {
+        emit(Event::Output(format!(
+            "{} is unsupported. Skipped.",
+            keyword.to_ascii_uppercase()
+        )));
     }
-    // Bound the exponent before normalizing or expanding decimal notation.
-    if let Some((_, exponent)) = number.split_once(['e', 'E'])
-        && exponent.parse::<i32>().ok()?.unsigned_abs() > 512
-    {
-        return None;
-    }
-    let decimal: BigDecimal = number.parse().ok()?;
-    let decimal = decimal.normalized();
-    let (coefficient, scale) = decimal.as_bigint_and_exponent();
-    let digits = coefficient.to_string().trim_start_matches('-').len();
-    let exponent = digits as i64 - scale - 1;
-    if digits > 38 || !(-130..126).contains(&exponent) {
-        return None;
-    }
-    decimal.to_plain_string().parse().ok()
 }
 
-fn session_stats(connection: &Connection) -> Result<BTreeMap<String, i64>> {
-    connection.query(
-        "SELECT s.name, m.value FROM v$mystat m JOIN v$statname s ON s.statistic# = m.statistic#",
-        &[],
-    )?.map(|row| {
-        let row = row?;
-        Ok((row.get(0)?, row.get(1)?))
-    }).collect()
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transport_failure_keeps_the_last_login_until_explicit_disconnect() {
+        let mut session = Session {
+            last_connection: Some(ConnectionReply {
+                credentials: Credentials {
+                    profile: Profile::default(),
+                    password: Zeroizing::default(),
+                },
+                timeout: SESSION_TIMEOUT,
+                dbms_output: false,
+            }),
+            ..Session::default()
+        };
+        session.report(Error::Lost, None, &|_| {});
+        assert!(session.info().can_reconnect);
+        assert!(session.info().connection.is_none());
+        assert_eq!(session.info().generation, 1);
+        session.disconnect();
+        assert!(!session.info().can_reconnect);
+    }
+
+    #[test]
+    fn query_batch_reserves_lookahead_and_caps_rows() {
+        assert_eq!(query_batch_size(0), 2);
+        assert_eq!(query_batch_size(1), 2);
+        assert_eq!(query_batch_size(26), 27);
+        assert_eq!(query_batch_size(1_000), 256);
+        assert_eq!(query_batch_size(usize::MAX), 256);
+    }
+
+    #[test]
+    fn detects_locking_selects_without_matching_literals_and_comments() {
+        assert!(select_for_update(
+            "WITH q AS (SELECT id FROM t) SELECT * FROM q FOR /* comment */ UPDATE NOWAIT"
+        ));
+        assert!(!select_for_update(
+            "SELECT 'for update', \"FOR\", \"UPDATE\" FROM SYS.DUAL -- FOR UPDATE"
+        ));
+        assert!(!select_for_update("SELECT id FROM t /* FOR UPDATE */"));
+    }
 }

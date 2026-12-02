@@ -125,12 +125,14 @@ pub(super) struct Icons {
     connection: Option<Strip>,
     sql: Option<Strip>,
     results: Option<Strip>,
+    objects: Option<Strip>,
 }
 
 struct Strip {
     texture: TextureHandle,
     count: usize,
     size: f32,
+    uv_step: f32,
 }
 
 impl Icons {
@@ -141,24 +143,35 @@ impl Icons {
                 "legacy-file-toolbar",
                 include_bytes!("../../assets/FileToolbar.bmp"),
                 19,
+                [192, 192, 192],
             ),
             connection: strip(
                 context,
                 "legacy-connection-toolbar",
                 include_bytes!("../../assets/ConnectToolbar.bmp"),
                 19,
+                [192, 192, 192],
             ),
             sql: strip(
                 context,
                 "legacy-sql-toolbar",
                 include_bytes!("../../assets/SqlToolbar.bmp"),
                 19,
+                [192, 192, 192],
             ),
             results: strip(
                 context,
                 "legacy-results-toolbar",
                 include_bytes!("../../assets/BookletToolbar.bmp"),
                 16,
+                [192, 192, 192],
+            ),
+            objects: strip(
+                context,
+                "legacy-object-icons",
+                include_bytes!("../../assets/db_obj_list.bmp"),
+                16,
+                [0, 255, 0],
             ),
         }
     }
@@ -178,10 +191,19 @@ impl Icons {
         } else {
             egui::Button::new(hint).frame(false)
         };
-        ui.add_enabled(enabled, button)
+        let response = ui
+            .add_enabled(enabled, button)
             .on_hover_text(hint)
-            .on_disabled_hover_text(hint)
-            .clicked()
+            .on_disabled_hover_text(hint);
+        if response.has_focus() {
+            ui.painter().rect_stroke(
+                response.rect.shrink(1.0),
+                0.0,
+                ui.visuals().selection.stroke,
+                egui::StrokeKind::Inside,
+            );
+        }
+        response.clicked()
     }
 
     pub(super) fn image(&self, toolbar: Toolbar, index: usize) -> Option<egui::Image<'static>> {
@@ -192,27 +214,66 @@ impl Icons {
             Toolbar::Results => &self.results,
         }
         .as_ref()?;
-        if index >= strip.count {
-            return None;
-        }
-        let n = strip.count as f32;
-        let uv = Rect::from_min_max(
-            Pos2::new(index as f32 / n, 0.0),
-            Pos2::new((index + 1) as f32 / n, 1.0),
-        );
-        Some(egui::Image::new((strip.texture.id(), vec2(strip.size, strip.size))).uv(uv))
+        strip.image(index)
+    }
+
+    pub(super) fn object(&self, kind: &str) -> Option<egui::Image<'static>> {
+        let index = match kind {
+            "FUNCTION" => 0,
+            "PROCEDURE" => 1,
+            "PACKAGE" => 2,
+            "PACKAGE BODY" => 3,
+            "TRIGGER" => 4,
+            "VIEW" => 5,
+            "TABLE" | "TABLE PARTITION" | "TABLE SUBPARTITION" => 6,
+            "SEQUENCE" => 7,
+            "SYNONYM" => 8,
+            "USER" | "ROLE" => 9,
+            "CLUSTER" => 10,
+            "DATABASE LINK" => 11,
+            "MATERIALIZED VIEW" => 12,
+            "MATERIALIZED VIEW LOG" => 13,
+            "TYPE" => 14,
+            "TYPE BODY" => 15,
+            "INDEX" | "INDEX PARTITION" | "INDEX SUBPARTITION" => 16,
+            "CONSTRAINT" => 17,
+            "RECYCLE BIN" => 21,
+            "INVALID" => 22,
+            "JAVA SOURCE" | "JAVA CLASS" | "JAVA RESOURCE" => 23,
+            _ => return None,
+        };
+        self.objects.as_ref()?.image(index)
     }
 }
 
-fn strip(context: &Context, name: &str, bytes: &[u8], size: usize) -> Option<Strip> {
+impl Strip {
+    fn image(&self, index: usize) -> Option<egui::Image<'static>> {
+        if index >= self.count {
+            return None;
+        }
+        let uv = Rect::from_min_max(
+            Pos2::new(index as f32 * self.uv_step, 0.0),
+            Pos2::new((index + 1) as f32 * self.uv_step, 1.0),
+        );
+        Some(egui::Image::new((self.texture.id(), vec2(self.size, self.size))).uv(uv))
+    }
+}
+
+fn strip(
+    context: &Context,
+    name: &str,
+    bytes: &[u8],
+    size: usize,
+    transparent: [u8; 3],
+) -> Option<Strip> {
     let mut image = bitmap(bytes, ImageFormat::Bmp)?;
     let width = image.width() as usize;
     let height = image.height() as usize;
-    if height != size || !width.is_multiple_of(size) {
+    if height != size || width < size {
         return None;
     }
     for pixel in image.pixels_mut() {
-        if pixel.0[..3] == [192, 192, 192] {
+        if pixel.0[..3] == transparent {
             pixel.0[3] = 0;
         }
     }
@@ -222,6 +283,7 @@ fn strip(context: &Context, name: &str, bytes: &[u8], size: usize) -> Option<Str
         texture,
         count: width / size,
         size: size as f32,
+        uv_step: size as f32 / width as f32,
     })
 }
 
@@ -239,12 +301,55 @@ pub(super) fn apply_style(context: &Context, dark: bool) {
         visuals.faint_bg_color = C::from_gray(245);
         visuals.override_text_color = Some(C::BLACK);
         visuals.selection.bg_fill = C::from_rgb(167, 209, 255);
-        visuals.selection.stroke.color = C::BLACK;
-        visuals.widgets.inactive.bg_fill = C::from_gray(233);
-        visuals.widgets.inactive.bg_stroke.color = C::from_gray(170);
-        visuals.widgets.hovered.bg_fill = C::from_rgb(225, 238, 253);
-        visuals.widgets.active.bg_fill = C::from_rgb(177, 209, 243);
         visuals.window_stroke.color = C::from_gray(160);
+    }
+    let (field, ink, hint, border, hover_border, focus, hover_fill, active_fill) = if dark {
+        (
+            C::from_rgb(28, 31, 36),
+            C::from_gray(240),
+            C::from_rgb(176, 183, 194),
+            C::from_rgb(153, 163, 176),
+            C::from_rgb(200, 214, 231),
+            C::from_rgb(165, 206, 255),
+            C::from_rgb(39, 56, 77),
+            C::from_rgb(45, 69, 100),
+        )
+    } else {
+        (
+            C::WHITE,
+            C::from_gray(24),
+            C::from_rgb(78, 86, 96),
+            C::from_rgb(94, 105, 118),
+            C::from_rgb(36, 80, 134),
+            C::from_rgb(0, 57, 122),
+            C::from_rgb(230, 240, 253),
+            C::from_rgb(205, 226, 252),
+        )
+    };
+    visuals.text_edit_bg_color = Some(field);
+    visuals.weak_text_color = Some(hint);
+    visuals.disabled_alpha = 0.68;
+    if dark {
+        visuals.selection.bg_fill = C::from_rgb(42, 67, 100);
+    }
+    visuals.selection.stroke = egui::Stroke::new(2.0, focus);
+    let widgets = &mut visuals.widgets;
+    widgets.inactive.bg_fill = field;
+    widgets.inactive.bg_stroke = egui::Stroke::new(1.0, border);
+    widgets.hovered.bg_fill = hover_fill;
+    widgets.hovered.weak_bg_fill = hover_fill;
+    widgets.hovered.bg_stroke = egui::Stroke::new(1.0, hover_border);
+    widgets.active.bg_fill = active_fill;
+    widgets.active.weak_bg_fill = active_fill;
+    widgets.active.bg_stroke = visuals.selection.stroke;
+    widgets.open.bg_stroke = visuals.selection.stroke;
+    for state in [
+        &mut widgets.inactive,
+        &mut widgets.hovered,
+        &mut widgets.active,
+        &mut widgets.open,
+    ] {
+        state.fg_stroke = egui::Stroke::new(1.6, ink);
     }
     for state in [
         &mut visuals.widgets.inactive,
@@ -276,4 +381,51 @@ pub(super) fn apply_style(context: &Context, dark: bool) {
             .text_styles
             .insert(egui::TextStyle::Small, FontId::proportional(10.7));
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn luminance(color: Color32) -> f32 {
+        let [r, g, b] = [color.r(), color.g(), color.b()].map(|value| {
+            let value = f32::from(value) / 255.0;
+            if value <= 0.04045 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        });
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    }
+
+    fn contrast(left: Color32, right: Color32) -> f32 {
+        let (left, right) = (luminance(left), luminance(right));
+        (left.max(right) + 0.05) / (left.min(right) + 0.05)
+    }
+
+    #[test]
+    fn input_text_checkbox_marks_and_focus_have_contrast_in_both_themes() {
+        let context = Context::default();
+        for dark in [false, true] {
+            apply_style(&context, dark);
+            let style = context.style_of(if dark {
+                egui::Theme::Dark
+            } else {
+                egui::Theme::Light
+            });
+            let visuals = &style.visuals;
+            let input = visuals.text_edit_bg_color();
+            let widgets = &visuals.widgets;
+            assert!(contrast(widgets.inactive.text_color(), input) >= 4.5);
+            assert!(contrast(visuals.weak_text_color(), input) >= 4.5);
+            for state in [&widgets.inactive, &widgets.hovered, &widgets.active] {
+                assert!(contrast(state.fg_stroke.color, state.bg_fill) >= 4.5);
+                assert!(contrast(state.bg_stroke.color, state.bg_fill) >= 3.0);
+                assert!(contrast(state.bg_stroke.color, input) >= 3.0);
+            }
+            assert!(contrast(visuals.selection.stroke.color, input) >= 4.5);
+            assert!(visuals.selection.stroke.width >= 2.0);
+        }
+    }
 }

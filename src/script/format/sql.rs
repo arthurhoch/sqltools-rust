@@ -1,10 +1,14 @@
 use super::{
     FormatOptions, Gap, Lexeme, TokenKind, Writer,
     brick::LinkedInsert,
+    case::CaseLayout,
     delete::{DeleteLayout, Returning},
     inline_width,
-    projection::ProjectionLayout,
-    update,
+    insert::InsertLayout,
+    leading_columns, outer_tokens,
+    predicate::Predicates,
+    projection::{ProjectionLayout, unquoted_aliases},
+    space_between, update,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -53,10 +57,17 @@ pub(super) fn emit<'a>(
     level: usize,
     first_gap: Gap,
 ) -> Option<()> {
-    let command = tokens
-        .iter()
-        .find(|token| !token.comment())
-        .and_then(|token| kind(*token))?;
+    let mut words = tokens.iter().copied().filter(|token| !token.comment());
+    let first = words.next()?;
+    let command = kind(first)?;
+    if first.word("WITH")
+        && words
+            .next()
+            .is_some_and(|token| token.any_word(&["FUNCTION", "PROCEDURE"]))
+    {
+        writer.verbatim(tokens, level, first_gap);
+        return Some(());
+    }
     let options = writer.options;
     let linked = if command == Kind::Merge && options.linked_merge_lists {
         LinkedInsert::in_merge(tokens, options)
@@ -79,8 +90,14 @@ pub(super) fn emit<'a>(
         None
     };
     let delete = (command == Kind::Delete).then(|| DeleteLayout::new(tokens));
+    let insert = (command == Kind::Insert).then(|| InsertLayout::new(tokens, options));
+    let mut case_layout = (command == Kind::Query && tokens.iter().any(|token| token.word("CASE")))
+        .then(|| CaseLayout::new(tokens));
+    let mut predicates = Predicates::default();
     let output_start = writer.output.len();
+    let mut multiline_scalar = false;
     let mut queries = vec![Query::new(command, 0)];
+    queries[0].merge_projection = matches!(command, Kind::Insert | Kind::Query);
     let mut parentheses = 0_usize;
     for (index, &token) in tokens.iter().enumerate() {
         let mut depth = level + queries.last()?.indent;
@@ -89,21 +106,43 @@ pub(super) fn emit<'a>(
         let previous = index.checked_sub(1).map(|previous| tokens[previous]);
 
         let nested = queries.len() > 1;
+        let query_depth = queries.len();
         let query = queries.last_mut()?;
         let inline_query = query.inline;
+        let query_clause = query.clause;
+        let projected_case_indent = (query.clause == Clause::Projection).then_some(depth + 1);
         if token.text == ")" && query.parentheses == parentheses && nested {
             depth = level + query.closing_indent;
             queries.pop();
             gap = if inline_query { Gap::Inline } else { Gap::Line };
         } else if query.parentheses == parentheses && !token.comment() {
             let (placement, extra_depth) = query.place(tokens, index, previous, options);
-            lowercase_alias = options.lowercase_aliases && query.is_alias(token);
+            lowercase_alias = query.aliases.binary_search(&index).is_ok();
             depth += extra_depth;
             if index != 0 {
                 gap = placement;
             }
+        } else if query.parentheses == parentheses && query.clause == Clause::Projection {
+            if previous.is_some_and(|previous| previous.word("SELECT"))
+                && (token.text.starts_with("--+") || token.text.starts_with("/*+"))
+            {
+                gap = Gap::Pad(1);
+            } else {
+                depth += 1;
+                if token.text.starts_with("--")
+                    && previous.is_some_and(|previous| previous.text == ",")
+                {
+                    gap = Gap::Inline;
+                }
+            }
         }
-        if inline_query {
+        if inline_query
+            || !token.word("SELECT")
+                && queries
+                    .last()?
+                    .compact_arm_end
+                    .is_some_and(|end| index < end)
+        {
             gap = Gap::Inline;
         }
         if !nested && let Some(update) = &update {
@@ -111,6 +150,12 @@ pub(super) fn emit<'a>(
         }
         if !nested && let Some(delete) = &delete {
             (gap, depth) = delete.placement(tokens, index, level, gap, depth);
+        }
+        if !nested && let Some(insert) = &insert {
+            (gap, depth) = insert.place(index, gap, depth);
+            if insert.compact_select.is_some_and(|select| index > select) {
+                gap = Gap::Inline;
+            }
         }
         if !nested && command == Kind::Merge {
             if let Some(layout) = merge_update
@@ -142,29 +187,49 @@ pub(super) fn emit<'a>(
                 gap = Gap::Inline;
             }
         }
+        if let Some(layout) = &mut case_layout {
+            (gap, depth) = layout.place(tokens, index, (gap, depth), projected_case_indent);
+        }
+        if command == Kind::Query {
+            let predicate_indent = previous.and_then(|previous| {
+                if query_clause == Clause::Predicate
+                    && previous.any_word(&["WHERE", "AND", "OR", "HAVING", "ON"])
+                {
+                    Some(depth + 1)
+                } else if previous.word("WHEN") {
+                    Some(depth)
+                } else {
+                    None
+                }
+            });
+            (gap, depth) = predicates.place(
+                tokens,
+                index,
+                (query_depth, parentheses),
+                predicate_indent,
+                (gap, depth),
+            );
+            if matches!(gap, Gap::Inline | Gap::KeepLine) && needs_arithmetic_space(tokens, index) {
+                gap = Gap::Pad(1);
+            }
+        }
         if let Some((placement, linked_level)) =
             linked.as_ref().and_then(|linked| linked.placement(index))
         {
             gap = placement;
             depth = level + linked_level;
         } else if token.text == "||"
-            && tokens.get(index + 1).is_some_and(|operand| {
-                let width = operand
-                    .text
-                    .lines()
-                    .next()
-                    .unwrap_or_default()
-                    .chars()
-                    .count();
-                writer.column() + width + 4 > usize::from(options.line_width.max(16))
-                    || token.leading.contains('\n')
-            })
+            && tokens
+                .get(index + 1)
+                .is_some_and(|&operand| writer.concat_needs_line(token, operand))
         {
             gap = Gap::Line;
             depth += 1;
         }
         if lowercase_alias {
             writer.push_spelling(token, depth, gap, &token.text.to_ascii_lowercase());
+        } else if let Some(comment) = reindent_block_comment(writer, token, depth, gap) {
+            writer.push_spelling(token, depth, gap, &comment);
         } else {
             writer.push(token, depth, gap);
         }
@@ -192,14 +257,40 @@ pub(super) fn emit<'a>(
                                     .as_ref()
                                     .and_then(|layout| layout.subquery_level(index))
                             })
+                            .or_else(|| {
+                                insert.as_ref().and_then(|layout| {
+                                    previous
+                                        .and_then(|previous| layout.subquery_level(index, previous))
+                                })
+                            })
                     };
-                    child.closing_indent = dml_indent.unwrap_or(parent_indent);
+                    let lateral = previous.is_some_and(|previous| previous.word("LATERAL"))
+                        || command == Kind::Query
+                            && (query_clause == Clause::Predicate
+                                || query_clause == Clause::From
+                                    && previous.is_some_and(|previous| previous.word("FROM"))
+                                || query_clause == Clause::Projection
+                                    && previous.is_some_and(|previous| {
+                                        previous.word("SELECT") || previous.text.starts_with("--+")
+                                    }));
+                    child.closing_indent =
+                        dml_indent.unwrap_or(parent_indent + usize::from(lateral));
                     child.indent = child.closing_indent + 1;
                     child.inline = inline_query
-                        || !nested
-                            && (update.is_some() || delete.is_some())
+                        || (!nested && (update.is_some() || delete.is_some())
+                            || options.compact_selects
+                                && command == Kind::Query
+                                && !previous.is_some_and(|previous| previous.word("LATERAL")))
                             && short_query(&tokens[index + 1..]);
-                    child.merge_projection = command == Kind::Merge;
+                    multiline_scalar |= command == Kind::Query
+                        && !nested
+                        && query_clause == Clause::Projection
+                        && !child.inline;
+                    child.merge_projection =
+                        matches!(command, Kind::Merge | Kind::Insert | Kind::Query);
+                    if command == Kind::Insert {
+                        child.wrap_projection_at = Some(60);
+                    }
                     queries.push(child);
                 }
             }
@@ -210,24 +301,92 @@ pub(super) fn emit<'a>(
     if parentheses != 0 {
         return None;
     }
-    if update.is_some() || delete.is_some() {
+    if case_layout.is_some() || multiline_scalar {
+        super::case::align_projected_aliases(&mut writer.output, output_start);
+    }
+    if update.is_some()
+        || delete.is_some()
+        || command == Kind::Query && tokens.iter().any(|token| token.comment())
+    {
         update::align_comments(&mut writer.output, output_start);
     }
     Some(())
 }
 
-fn short_query(tokens: &[Lexeme<'_>]) -> bool {
+fn reindent_block_comment(
+    writer: &Writer<'_>,
+    token: Lexeme<'_>,
+    depth: usize,
+    gap: Gap,
+) -> Option<String> {
+    if !token.text.starts_with("/*")
+        || token.text.starts_with("/*+")
+        || !matches!(gap, Gap::KeepLine | Gap::Line | Gap::OneLine)
+    {
+        return None;
+    }
+    let (first, rest) = token.text.split_once('\n')?;
+    let (_, previous_indent) = token.leading.rsplit_once('\n')?;
+    let previous_indent = leading_columns(previous_indent);
+    let indent = writer.base + depth * usize::from(writer.options.indent_width.clamp(1, 32));
+    if indent == previous_indent {
+        return None;
+    }
+    let mut comment = String::with_capacity(token.text.len());
+    comment.push_str(first);
+    comment.push('\n');
+    for line in rest.split_inclusive('\n') {
+        let body = line.trim_start_matches([' ', '\t']);
+        let prefix = &line[..line.len() - body.len()];
+        let column = leading_columns(prefix)
+            .saturating_add(indent)
+            .saturating_sub(previous_indent);
+        comment.extend(std::iter::repeat_n(' ', column));
+        comment.push_str(body);
+    }
+    Some(comment)
+}
+
+fn needs_arithmetic_space(tokens: &[Lexeme<'_>], index: usize) -> bool {
+    let around = if matches!(tokens[index].text, "+" | "-") {
+        index
+            .checked_sub(1)
+            .and_then(|start| tokens.get(start..start + 3))
+    } else {
+        index
+            .checked_sub(2)
+            .and_then(|start| tokens.get(start..start + 3))
+    };
+    around.is_some_and(|pair| {
+        let digit_word = |token: Lexeme<'_>| {
+            token.kind == TokenKind::Word && token.text.bytes().all(|byte| byte.is_ascii_digit())
+        };
+        matches!(pair[1].text, "+" | "-")
+            && (digit_word(pair[0]) || pair[0].kind == TokenKind::Bind)
+            && digit_word(pair[2])
+    })
+}
+
+pub(super) fn short_query(tokens: &[Lexeme<'_>]) -> bool {
     let mut depth = 0_usize;
-    for (index, token) in tokens.iter().copied().enumerate() {
-        if token.comment() {
+    let mut width = 0;
+    let mut previous = None;
+    for &token in tokens {
+        if token.comment() || token.text.contains('\n') {
             return false;
         }
         match token.text {
             "(" => depth += 1,
-            ")" if depth == 0 => return inline_width(&tokens[..index]) <= 60,
+            ")" if depth == 0 => return true,
             ")" => depth -= 1,
             _ => {}
         }
+        width += token.text.chars().count()
+            + usize::from(previous.is_some_and(|previous| space_between(previous, token)));
+        if width > 60 {
+            return false;
+        }
+        previous = Some(token);
     }
     false
 }
@@ -236,6 +395,7 @@ fn short_query(tokens: &[Lexeme<'_>]) -> bool {
 enum Clause {
     Start,
     Projection,
+    Into,
     From,
     Join,
     Predicate,
@@ -252,7 +412,7 @@ struct Query {
     inline_hint: bool,
     between: bool,
     seen_select: bool,
-    alias_expected: bool,
+    aliases: Vec<usize>,
     indent: usize,
     closing_indent: usize,
     inline: bool,
@@ -260,6 +420,9 @@ struct Query {
     merge_predicate: bool,
     merge_projection: bool,
     projection_layout: Option<ProjectionLayout>,
+    set_operation: bool,
+    compact_arm_end: Option<usize>,
+    has_cte: bool,
 }
 
 impl Query {
@@ -273,7 +436,7 @@ impl Query {
             inline_hint: false,
             between: false,
             seen_select: false,
-            alias_expected: false,
+            aliases: Vec::new(),
             indent: 0,
             closing_indent: 0,
             inline: false,
@@ -281,16 +444,10 @@ impl Query {
             merge_predicate: false,
             merge_projection: false,
             projection_layout: None,
+            set_operation: false,
+            compact_arm_end: None,
+            has_cte: false,
         }
-    }
-
-    fn is_alias(&mut self, token: Lexeme<'_>) -> bool {
-        let previous_was_as = std::mem::take(&mut self.alias_expected);
-        if self.clause == Clause::Projection && self.case_depth == 0 {
-            self.alias_expected = token.word("AS");
-            return previous_was_as && token.kind == TokenKind::Word;
-        }
-        false
     }
 
     fn place(
@@ -316,9 +473,20 @@ impl Query {
         if token.word("SELECT") {
             self.clause = Clause::Projection;
             self.seen_select = true;
+            if options.lowercase_aliases {
+                self.aliases = unquoted_aliases(tokens, index + 1);
+            }
             self.inline_hint = tokens
                 .get(index + 1)
                 .is_some_and(|token| token.text.starts_with("/*+"));
+            // A compact first arm leaves room for a wider linked projection.
+            let projection_limit =
+                if self.set_operation && !self.multiline_projection && options.compact_selects {
+                    let indent = self.indent * usize::from(options.indent_width.clamp(1, 32));
+                    Some(usize::from(options.line_width).saturating_sub(indent + "SELECT ".len()))
+                } else {
+                    self.wrap_projection_at
+                };
             self.multiline_projection = vertical_projection(
                 &tokens[index + 1..],
                 if self.merge_projection {
@@ -326,19 +494,53 @@ impl Query {
                 } else {
                     options.items_per_row
                 },
-                self.wrap_projection_at,
+                projection_limit,
             );
-            self.projection_layout = (self.merge_projection && self.multiline_projection)
-                .then(|| ProjectionLayout::new(tokens, index + 1, self.indent, options));
+            self.projection_layout =
+                (self.merge_projection && self.multiline_projection).then(|| {
+                    let linked = if self.set_operation {
+                        self.projection_layout.as_ref()
+                    } else {
+                        None
+                    };
+                    ProjectionLayout::new(tokens, index + 1, self.indent, options, linked)
+                });
+            self.set_operation = false;
+            self.compact_arm_end = if options.compact_selects && self.kind == Kind::Query {
+                compact_arm(tokens, index, self.has_cte)
+            } else {
+                None
+            };
+            return (Gap::Line, 0);
+        }
+        if token.word("INTO") && self.kind == Kind::Query && self.clause == Clause::Projection {
+            self.clause = Clause::Into;
+            let values = &tokens[index + 1..];
+            let end = outer_tokens(values)
+                .find(|&index| values[index].word("FROM") || values[index].text == ";")
+                .unwrap_or(values.len());
+            let values = &values[..end];
+            self.multiline_projection =
+                inline_width(values) > 60 || values.iter().any(|token| token.comment());
+            self.projection_layout = self.multiline_projection.then(|| {
+                ProjectionLayout::new(
+                    tokens,
+                    index + 1,
+                    self.indent,
+                    options,
+                    self.projection_layout.as_ref(),
+                )
+            });
             return (Gap::Line, 0);
         }
         if token.word("WITH") && self.clause == Clause::Start {
+            self.has_cte = true;
             return (Gap::Line, 0);
         }
         if token.word("FROM") && (self.kind != Kind::Delete || self.clause != Clause::Start) {
             self.clause = Clause::From;
             return (
-                if self.inline_hint {
+                if self.inline_hint && !self.multiline_projection {
                     Gap::Inline
                 } else {
                     Gap::Line
@@ -368,6 +570,7 @@ impl Query {
                 self.between = true;
             } else if token.word("AND") && self.between {
                 self.between = false;
+                return (Gap::Inline, 0);
             } else if token.any_word(&["AND", "OR"]) {
                 return (Gap::Line, 1);
             }
@@ -382,6 +585,9 @@ impl Query {
             "OFFSET",
             "RETURNING",
         ]) {
+            if token.any_word(&["UNION", "INTERSECT", "MINUS"]) {
+                self.set_operation = true;
+            }
             self.clause = Clause::Other;
             return (Gap::Line, 0);
         }
@@ -425,7 +631,7 @@ impl Query {
                 return (Gap::Inline, 0);
             }
             if let Some(layout) = &self.projection_layout {
-                return (layout.place(index), 1);
+                return (layout.place(tokens, index), 1);
             }
             if self.multiline_projection
                 && previous.is_some_and(|previous| previous.text == "," || previous.word("SELECT"))
@@ -437,8 +643,33 @@ impl Query {
                 usize::from(after_hint || self.multiline_projection),
             );
         }
+        if self.clause == Clause::From
+            && token.word("LATERAL")
+            && previous.is_some_and(|previous| previous.text == ",")
+        {
+            return (Gap::Line, 1);
+        }
+        if self.clause == Clause::Into {
+            return self
+                .projection_layout
+                .as_ref()
+                .map_or((Gap::Inline, 0), |layout| (layout.place(tokens, index), 1));
+        }
         if token.word("AS") && self.kind == Kind::Query && !self.seen_select {
             return (Gap::Inline, 0);
+        }
+        if token.text == "("
+            && self.kind == Kind::Query
+            && self.clause == Clause::Start
+            && previous
+                .is_some_and(|previous| previous.kind == TokenKind::Word && !previous.word("AS"))
+        {
+            return (Gap::Pad(0), 0);
+        }
+        if matches!(token.text, "." | "..")
+            && previous.is_some_and(|previous| previous.word("FROM"))
+        {
+            return (Gap::Pad(1), 0);
         }
         (Gap::KeepLine, 0)
     }
@@ -470,7 +701,7 @@ fn vertical_projection(tokens: &[Lexeme<'_>], items_per_row: u8, width: Option<u
     let mut end = tokens.len();
     for (index, token) in tokens.iter().copied().enumerate() {
         if depth == 0 {
-            if token.word("FROM") || matches!(token.text, ";" | ")") {
+            if token.any_word(&["FROM", "INTO"]) || matches!(token.text, ";" | ")") {
                 end = index;
                 break;
             }
@@ -486,4 +717,24 @@ fn vertical_projection(tokens: &[Lexeme<'_>], items_per_row: u8, width: Option<u
     commas >= usize::from(items_per_row.max(1))
         || commas > 0 && broken
         || width.is_some_and(|maximum| inline_width(&tokens[..end]) > maximum)
+}
+
+fn compact_arm(tokens: &[Lexeme<'_>], start: usize, has_cte: bool) -> Option<usize> {
+    let end = outer_tokens(&tokens[start..])
+        .skip(1)
+        .map(|index| start + index)
+        .find(|&index| {
+            tokens[index].any_word(&["UNION", "INTERSECT", "MINUS", "INTO"])
+                || matches!(tokens[index].text, ")" | ";")
+        })
+        .unwrap_or(tokens.len());
+    let arm = &tokens[start..end];
+    (!arm.iter().any(|token| {
+        token.comment()
+            || token.text.contains('\n')
+            || token.word("JOIN")
+            || has_cte && token.any_word(&["ORDER", "GROUP"])
+            || !has_cte && token.word("WHERE")
+    }) && inline_width(arm) <= 60)
+        .then_some(end)
 }

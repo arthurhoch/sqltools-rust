@@ -6,8 +6,10 @@ mod outline;
 
 use std::{borrow::Cow, collections::BTreeMap, ops::Range};
 
-pub use format::{FormatOptions, format_sql_selection_with_options, format_sql_with_options};
-pub(crate) use matching::matching_token;
+pub use format::{
+    FormatOptions, PlsqlOptions, format_sql_selection_with_options, format_sql_with_options,
+};
+pub(crate) use matching::{folding_ranges, matching_token};
 pub(crate) use outline::{OutlineItem, outline_items};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -225,6 +227,7 @@ pub enum Command {
     Set,
     Show,
     Describe,
+    Unsupported,
 }
 
 impl Command {
@@ -244,9 +247,44 @@ impl Command {
             "DESC" | "DESCR" | "DESCRI" | "DESCRIB" | "DESCRIBE" => Self::Describe,
             "SHO" | "SHOW" => Self::Show,
             "SET" => Self::Set,
+            "@" => Self::Unsupported,
+            _ if unsupported_client_command(first) => Self::Unsupported,
             _ => return None,
         })
     }
+}
+
+fn unsupported_client_command(token: &str) -> bool {
+    [
+        ("ACCEPT", 3),
+        ("APPEND", 1),
+        ("ARCHIVE", 7),
+        ("ATTRIBUTE", 9),
+        ("BREAK", 3),
+        ("BTITLE", 3),
+        ("CLEAR", 2),
+        ("COLUMN", 3),
+        ("COMPUTE", 4),
+        ("COPY", 4),
+        ("EXIT", 4),
+        ("HELP", 4),
+        ("HOST", 4),
+        ("PAUSE", 3),
+        ("QUIT", 4),
+        ("RECOVER", 7),
+        ("REPFOOTER", 9),
+        ("REPHEADER", 9),
+        ("RUN", 1),
+        ("SHUTDOWN", 8),
+        ("SPOOL", 3),
+        ("START", 3),
+        ("STARTUP", 7),
+        ("TIMING", 6),
+        ("TTITLE", 3),
+        ("WHENEVER", 8),
+    ]
+    .iter()
+    .any(|(keyword, minimum)| token.len() >= *minimum && keyword.starts_with(token))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -322,12 +360,22 @@ fn terminator(first: &str, rest: &str) -> Terminator {
             Terminator::Semicolon
         }
     } else if first.eq_ignore_ascii_case("create") {
-        let kind = significant_tokens(rest).find(|next| !is_create_modifier(next));
-        match kind {
+        let mut words = significant_tokens(rest);
+        match words.find(|next| !is_create_modifier(next)) {
             Some(kind) if kind.eq_ignore_ascii_case("java") => Terminator::Slash,
+            Some(kind) if kind.eq_ignore_ascii_case("type") => {
+                if words
+                    .next()
+                    .is_some_and(|word| word.eq_ignore_ascii_case("body"))
+                {
+                    Terminator::PlSql
+                } else {
+                    Terminator::Semicolon
+                }
+            }
             Some(kind)
                 if is_routine(kind)
-                    || ["PACKAGE", "TYPE", "TRIGGER"]
+                    || ["PACKAGE", "TRIGGER"]
                         .iter()
                         .any(|name| kind.eq_ignore_ascii_case(name)) =>
             {
@@ -392,7 +440,7 @@ pub fn statements(source: &str) -> impl Iterator<Item = Statement> + '_ {
                     handled = true;
                 }
             } else if pending.is_none()
-                && token.kind == Word
+                && (token.kind == Word || value == "@")
                 && value.len() <= 10
                 && let Some(command) = Command::from_token(&value.to_ascii_uppercase())
             {
@@ -593,6 +641,26 @@ mod tests {
         );
         assert_eq!(statements[1].line, 3);
         assert_eq!(statements[2].arguments(source), "continue");
+    }
+
+    #[test]
+    fn recognizes_unsupported_legacy_commands_without_consuming_the_next_line() {
+        let script =
+            "spo output.txt\n@@ including.sql\nwhenever sqlerror exit\nselect name from objects;";
+        let statements = split(script);
+        assert_eq!(
+            statements
+                .iter()
+                .map(|statement| statement.command)
+                .collect::<Vec<_>>(),
+            [
+                Command::Unsupported,
+                Command::Unsupported,
+                Command::Unsupported,
+                Command::Sql
+            ]
+        );
+        assert_eq!(statements[3].line, 4);
     }
 
     #[test]

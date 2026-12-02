@@ -7,7 +7,12 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::oracle::{GridFormat, Profile};
+use crate::oracle::{DdlOptions, GridFormat, Profile};
+
+mod line_endings;
+
+pub use line_endings::LineEnding;
+pub(crate) use line_endings::prepare_editor_text;
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub enum Encoding {
@@ -32,9 +37,13 @@ pub struct Worksheet {
     #[serde(default)]
     pub encoding: Encoding,
     #[serde(default)]
+    pub line_ending: LineEnding,
+    #[serde(default)]
     pub modified: bool,
     #[serde(default)]
     pub bookmarks: Vec<usize>,
+    #[serde(default)]
+    pub numbered_bookmarks: [Option<usize>; 10],
     #[serde(default)]
     pub(crate) disk_version: Option<DiskVersion>,
 }
@@ -60,6 +69,7 @@ impl DiskVersion {
 
 impl Worksheet {
     pub fn new(text: String) -> Self {
+        let (text, line_ending) = prepare_editor_text(text);
         Self {
             modified: !text.is_empty(),
             text,
@@ -68,7 +78,9 @@ impl Worksheet {
             caret_line: None,
             caret_column: None,
             encoding: Encoding::Utf8,
+            line_ending,
             bookmarks: Vec::new(),
+            numbered_bookmarks: [None; 10],
             disk_version: None,
         }
     }
@@ -79,6 +91,7 @@ impl Worksheet {
         let mut bytes = Vec::new();
         std::io::Read::read_to_end(&mut file, &mut bytes)?;
         let (text, encoding) = decode_sql(bytes)?;
+        let (text, line_ending) = prepare_editor_text(text);
         Ok(Self {
             text,
             path: Some(path),
@@ -86,8 +99,10 @@ impl Worksheet {
             caret_line: None,
             caret_column: None,
             encoding,
+            line_ending,
             modified: false,
             bookmarks: Vec::new(),
+            numbered_bookmarks: [None; 10],
             disk_version,
         })
     }
@@ -120,12 +135,13 @@ impl Worksheet {
                 "The destination file is read-only.",
             ));
         }
-        let text = self.text.as_bytes();
+        let content = self.saved_text();
+        let text = content.as_bytes();
         let encoded = match self.encoding {
             Encoding::Utf8 => std::borrow::Cow::Borrowed(text),
             Encoding::Utf8Bom => std::borrow::Cow::Owned([b"\xef\xbb\xbf", text].concat()),
             Encoding::Windows1252 => {
-                let (bytes, _, replacements) = encoding_rs::WINDOWS_1252.encode(&self.text);
+                let (bytes, _, replacements) = encoding_rs::WINDOWS_1252.encode(&content);
                 if replacements {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -141,7 +157,7 @@ impl Worksheet {
                 } else {
                     vec![254, 255]
                 };
-                for word in self.text.encode_utf16() {
+                for word in content.encode_utf16() {
                     let word = if little_endian {
                         word.to_le_bytes()
                     } else {
@@ -157,6 +173,10 @@ impl Worksheet {
         self.path = Some(path);
         self.modified = false;
         Ok(())
+    }
+
+    pub(crate) fn saved_text(&self) -> std::borrow::Cow<'_, str> {
+        self.line_ending.render(&self.text)
     }
 
     pub fn move_to(&mut self, destination: PathBuf) -> io::Result<()> {
@@ -186,14 +206,29 @@ pub struct Settings {
     pub editor_size: f32,
     pub use_dbms_output: bool,
     pub session_statistics: bool,
+    pub(crate) remember_connection_passwords: bool,
+    pub(crate) statistics_display: StatisticsDisplay,
     pub halt_on_error: bool,
     pub dark_mode: bool,
     pub ruler: bool,
     pub column_marker: bool,
     pub line_numbers: bool,
+    pub(crate) visible_spaces: bool,
+    pub(crate) indent_guides: bool,
+    pub(crate) syntax_gutter: bool,
+    pub show_file_toolbar: bool,
+    pub show_sql_toolbar: bool,
+    pub show_connection_toolbar: bool,
+    pub show_status_bar: bool,
+    pub(crate) git_context_menu: bool,
+    pub(crate) svn_context_menu: bool,
+    pub(crate) keymap_text: Option<String>,
     pub grid_output_format: GridFormat,
     pub grid_output_headers: bool,
     pub formatting: crate::script::FormatOptions,
+    pub(crate) extraction: DdlOptions,
+    pub(crate) printing: crate::printing::PrintSettings,
+    pub(crate) split_lines: SplitLineOptions,
     pub auto_close: bool,
     pub auto_surround: bool,
     pub autosave: bool,
@@ -208,18 +243,73 @@ impl Default for Settings {
             editor_size: 12.0,
             use_dbms_output: false,
             session_statistics: false,
+            remember_connection_passwords: false,
+            statistics_display: StatisticsDisplay::default(),
             halt_on_error: true,
             dark_mode: false,
             ruler: true,
             column_marker: true,
             line_numbers: true,
+            visible_spaces: false,
+            indent_guides: true,
+            syntax_gutter: true,
+            show_file_toolbar: true,
+            show_sql_toolbar: true,
+            show_connection_toolbar: true,
+            show_status_bar: true,
+            git_context_menu: true,
+            svn_context_menu: true,
+            keymap_text: None,
             grid_output_format: GridFormat::default(),
             grid_output_headers: true,
             formatting: crate::script::FormatOptions::default(),
+            extraction: DdlOptions::default(),
+            printing: crate::printing::PrintSettings::default(),
+            split_lines: SplitLineOptions::default(),
             auto_close: true,
             auto_surround: true,
             autosave: true,
             keep_history: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) enum StatisticPreset {
+    #[default]
+    Classic,
+    Available,
+    Custom,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub(crate) struct StatisticsDisplay {
+    pub preset: StatisticPreset,
+    pub names: Vec<String>,
+    pub changes_only: bool,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub(crate) struct SplitLineOptions {
+    pub left: usize,
+    pub right: usize,
+    pub advanced: bool,
+    pub break_after: String,
+    pub ignore_between: String,
+    pub preserve_between: String,
+}
+
+impl Default for SplitLineOptions {
+    fn default() -> Self {
+        Self {
+            left: 1,
+            right: 80,
+            advanced: false,
+            break_after: ",".into(),
+            ignore_between: "()".into(),
+            preserve_between: "''".into(),
         }
     }
 }
@@ -235,10 +325,19 @@ pub struct HistoryItem {
 #[serde(default)]
 pub struct Preferences {
     pub profiles: Vec<Profile>,
+    pub(crate) profile_passwords: std::collections::BTreeMap<String, String>,
+    pub(crate) profile_activity: std::collections::BTreeMap<String, ProfileActivity>,
     pub settings: Settings,
     pub recent: Vec<PathBuf>,
     pub recent_workspaces: Vec<PathBuf>,
     pub history: Vec<HistoryItem>,
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub(crate) struct ProfileActivity {
+    pub count: u64,
+    pub last_used: String,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -565,6 +664,67 @@ mod tests {
         let restored = Workspace::load(&snapshot)?;
         assert!(restored.worksheets[0].modified);
         assert!(restored.worksheets[0].text.ends_with("-- unsaved"));
+        Ok(())
+    }
+
+    #[test]
+    fn worksheet_file_formats_round_trip_without_changing_lines_in_the_editor() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let text = "select 'ação'\n\nfrom dual;\n";
+        for (index, (ending, delimiter)) in [
+            (LineEnding::Windows, "\r\n"),
+            (LineEnding::Unix, "\n"),
+            (LineEnding::LegacySqlTools, "\n\r"),
+            (LineEnding::ClassicMac, "\r"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let path = directory.path().join(format!("line-endings-{index}.sql"));
+            let mut worksheet = Worksheet::new(text.into());
+            worksheet.encoding = Encoding::Utf16Le;
+            worksheet.line_ending = ending;
+            worksheet.save(path.clone())?;
+
+            let (raw, encoding) = decode_sql(fs::read(&path)?)?;
+            assert!(encoding == Encoding::Utf16Le);
+            assert_eq!(raw, text.replace('\n', delimiter));
+            let opened = Worksheet::open(path)?;
+            assert_eq!(opened.line_ending, ending);
+            assert_eq!(
+                opened.text.lines().collect::<Vec<_>>(),
+                text.lines().collect::<Vec<_>>()
+            );
+        }
+        let path = directory.path().join("mixed.sql");
+        let mixed = "select\n\r\n'ação'\r\nfrom dual;\n";
+        fs::write(&path, mixed)?;
+        let mut mixed_sheet = Worksheet::open(path.clone())?;
+        assert_eq!(mixed_sheet.line_ending, LineEnding::Preserve);
+        mixed_sheet.save(path.clone())?;
+        assert_eq!(fs::read_to_string(path)?, mixed);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_snapshot_keeps_the_line_format_including_empty_worksheets() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("line-endings.oe-snapshot");
+        let mut draft = Worksheet::new("PROMPT a\n\nPROMPT b\n".into());
+        draft.line_ending = LineEnding::LegacySqlTools;
+        draft.caret_line = Some(3);
+        let mut empty = Worksheet::new(String::new());
+        empty.line_ending = LineEnding::ClassicMac;
+        Workspace::new(0, vec![draft, empty]).save(&path)?;
+        let snapshot = Workspace::load(&path)?;
+        assert_eq!(snapshot.worksheets[0].text, "PROMPT a\n\nPROMPT b\n");
+        assert_eq!(snapshot.worksheets[0].caret_line, Some(3));
+        assert_eq!(
+            snapshot.worksheets[0].line_ending,
+            LineEnding::LegacySqlTools
+        );
+        assert!(snapshot.worksheets[1].text.is_empty());
+        assert_eq!(snapshot.worksheets[1].line_ending, LineEnding::ClassicMac);
         Ok(())
     }
 

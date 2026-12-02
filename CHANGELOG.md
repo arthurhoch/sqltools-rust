@@ -2,13 +2,24 @@
 
 ## Unreleased
 
+- Restored the classic connection layout and added profile updates, saved passwords in the system credential store, and explicit password reveal.
+- Reconnect authenticates and initializes a candidate session before replacing the current session. An open transaction must be resolved before reconnecting.
+- Reduced Oracle first-page fetch trips by batching rows and reusing the final statistics calibration sample.
 - Restored Cascade, horizontal and vertical tiling, Open Files, worksheet switching, and workbook tab context menus.
 - Added search, stable sorting, and disjoint record selection to query results. Copy and export follow the displayed order. The Cell Viewer previews text-oriented HTML and XML locally.
 - Added individual cell selection and a drag preview. Delimited and markup exports retain selected column positions.
-- Added a token-aware formatter for common SQL and PL/SQL constructs, including compound triggers and complete statements selected inside a PL/SQL unit. Formatting preferences are available through Text/Format.
+- Matched both original PL/SQL reference profiles for declarations, routines, control flow, conditional compilation, and expression wrapping. Added configurable PL/SQL blank lines and preserved unrecognized directive bodies.
+- Matched all 41 SELECT statements in both original formatting profiles, including recursive queries, nested CASE aliases, and comment placement.
+- Restored the classic editor display chords and kept the format chords available with either classic keymap. Chord continuations are consumed before reaching the worksheet.
+- Increased checkbox and field contrast in both themes. Tab stays in the active dialog, and the connection list supports keyboard selection.
 - Added matching-token navigation, automatic closing and surrounding, template tooltips, and opening a worksheet path from the cursor.
 - Added the Properties panel, package members and overloads, table and index partition metadata, type attributes, and LOB storage details to Object Viewer.
 - Added external table metadata and recycle bin space totals by object. Object browsing uses DBA views when available.
+- Added native print setup, print preview, PDF export, and printer queue submission for worksheets and query results.
+- Added worksheet diff, structural folding, editable file line endings, and numbered bookmarks in classic workspaces.
+- Added a worksheet clipboard ring and restored bookmarked-line commands and workspace key chords.
+- Added dictionary-based object resolution and column completion, including projected aliases and CTEs.
+- Added interactive SQL*Plus connection prompts, configurable calibrated statistics, and the ability to abandon the current Oracle session.
 
 ## 0.2.0-beta.1
 

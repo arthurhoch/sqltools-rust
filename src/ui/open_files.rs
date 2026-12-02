@@ -3,6 +3,7 @@ use std::{fs, path::Path};
 use eframe::egui::{self, Button, Context, Id, Key, Modifiers, Sense, Ui};
 
 use super::{Action, App, Document, editor::consume_exact_key};
+use crate::workspace::LineEnding;
 
 fn list_id() -> Id {
     Id::unique("open-files-list")
@@ -55,8 +56,12 @@ impl App {
                             focus(&context);
                         }
                         response.context_menu(|ui| {
-                            if let Some(action) = file_menu(ui, document, self.documents.len() > 1)
-                            {
+                            if let Some(action) = file_menu(
+                                ui,
+                                document,
+                                self.documents.len() > 1,
+                                &self.preferences.settings,
+                            ) {
                                 command = Some((index, action));
                             }
                         });
@@ -83,7 +88,12 @@ impl App {
     }
 }
 
-pub(super) fn file_menu(ui: &mut Ui, document: &Document, has_other_tabs: bool) -> Option<Action> {
+pub(super) fn file_menu(
+    ui: &mut Ui,
+    document: &Document,
+    has_other_tabs: bool,
+    settings: &crate::workspace::Settings,
+) -> Option<Action> {
     let path = document.sheet.path.as_deref();
     let existing = is_existing_file(path);
     let mut selected = None;
@@ -114,6 +124,33 @@ pub(super) fn file_menu(ui: &mut Ui, document: &Document, has_other_tabs: bool) 
         ui.ctx().copy_text(document.name().to_owned());
         ui.close();
     }
+    let source_control = path
+        .and_then(|path| super::source_control::menu(ui, path, settings))
+        .map(|request| Action::SourceControl(request.repo, request.operation));
+    selected
+        .or(source_control)
+        .or_else(|| line_ending_menu(ui, document.sheet.line_ending))
+}
+
+pub(super) fn line_ending_menu(ui: &mut Ui, current: LineEnding) -> Option<Action> {
+    let mut selected = None;
+    ui.menu_button("File Format", |ui| {
+        for ending in [
+            LineEnding::Windows,
+            LineEnding::Unix,
+            LineEnding::LegacySqlTools,
+            LineEnding::ClassicMac,
+            LineEnding::Preserve,
+        ] {
+            if ui
+                .selectable_label(current == ending, ending.label())
+                .clicked()
+            {
+                selected = Some(Action::SetLineEnding(ending));
+                ui.close();
+            }
+        }
+    });
     selected
 }
 

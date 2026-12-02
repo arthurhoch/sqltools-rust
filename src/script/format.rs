@@ -1,6 +1,11 @@
 mod brick;
+mod case;
+mod declaration;
 mod delete;
+mod expression;
+mod insert;
 mod plsql;
+mod predicate;
 mod projection;
 mod sql;
 mod update;
@@ -17,9 +22,36 @@ pub struct FormatOptions {
     pub indent_width: u8,
     pub line_width: u16,
     pub items_per_row: u8,
+    pub brick_lists: bool,
+    pub compact_selects: bool,
     pub linked_merge_lists: bool,
     pub keep_first_projection_inline: bool,
     pub lowercase_aliases: bool,
+    pub plsql: PlsqlOptions,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct PlsqlOptions {
+    pub separate_declarations: bool,
+    pub separate_subprograms: bool,
+    pub separate_control_flow: bool,
+    pub separate_dml: bool,
+    pub blank_before_comments: bool,
+    pub blank_after_unit_header: bool,
+}
+
+impl Default for PlsqlOptions {
+    fn default() -> Self {
+        Self {
+            separate_declarations: true,
+            separate_subprograms: true,
+            separate_control_flow: true,
+            separate_dml: true,
+            blank_before_comments: true,
+            blank_after_unit_header: true,
+        }
+    }
 }
 
 impl Default for FormatOptions {
@@ -28,9 +60,12 @@ impl Default for FormatOptions {
             indent_width: 2,
             line_width: 80,
             items_per_row: 3,
+            brick_lists: false,
+            compact_selects: false,
             linked_merge_lists: true,
             keep_first_projection_inline: false,
             lowercase_aliases: false,
+            plsql: PlsqlOptions::default(),
         }
     }
 }
@@ -101,6 +136,7 @@ fn format_statements(
 ) -> String {
     let mut output = String::with_capacity(text.len());
     let mut copied = 0;
+    let whole_document = source_offset == 0 && source.len() == text.len();
     let eol = line_ending(source);
     let mut previous_start = source_offset;
     let mut line_start = source[..source_offset]
@@ -112,7 +148,7 @@ fn format_statements(
         let tail = &text[bytes.end..];
         if lexemes
             .first()
-            .is_some_and(|token| token.any_word(&["DELETE", "MERGE"]))
+            .is_some_and(|token| token.any_word(&["DELETE", "MERGE", "INSERT", "SELECT", "WITH"]))
             && tail.trim_start().starts_with(';')
         {
             bytes.end += tail.len() - tail.trim_start().len() + 1;
@@ -123,14 +159,26 @@ fn format_statements(
             line_start = previous_start + index + 1;
         }
         previous_start = start;
-        let base = leading_columns(&source[line_start..start]);
+        let prefix = &source[line_start..start];
+        let leading = prefix.bytes().all(|byte| matches!(byte, b' ' | b'\t'));
+        let normalize_start = whole_document && leading;
+        let base = if normalize_start {
+            0
+        } else {
+            leading_columns(prefix)
+        };
         let formatted = if plsql::is_unit(&lexemes) {
             plsql::format(&lexemes, eol, base, options, false)
         } else {
             sql::format(&lexemes, eol, base, options)
         };
         if let Some(formatted) = formatted.filter(|result| same_tokens(&lexemes, result, options)) {
-            output.push_str(&text[copied..bytes.start]);
+            let replacement_start = if normalize_start {
+                line_start.max(copied)
+            } else {
+                bytes.start
+            };
+            output.push_str(&text[copied..replacement_start]);
             output.push_str(&formatted);
             copied = bytes.end;
         }
@@ -145,10 +193,31 @@ fn same_tokens(original: &[Lexeme<'_>], formatted: &str, options: FormatOptions)
         && original.iter().zip(formatted).all(|(original, formatted)| {
             original.kind == formatted.kind
                 && (original.text == formatted.text
+                    || original.kind == TokenKind::Comment
+                        && same_block_comment(original.text, formatted.text)
                     || options.lowercase_aliases
                         && original.kind == TokenKind::Word
                         && original.text.eq_ignore_ascii_case(formatted.text))
         })
+}
+
+fn same_block_comment(left: &str, right: &str) -> bool {
+    if !left.starts_with("/*") || !right.starts_with("/*") || left.starts_with("/*+") {
+        return false;
+    }
+    let Some((left_first, left_rest)) = left.split_once('\n') else {
+        return false;
+    };
+    let Some((right_first, right_rest)) = right.split_once('\n') else {
+        return false;
+    };
+    left_first == right_first
+        && left_rest
+            .split_inclusive('\n')
+            .map(|line| line.trim_start_matches([' ', '\t']))
+            .eq(right_rest
+                .split_inclusive('\n')
+                .map(|line| line.trim_start_matches([' ', '\t'])))
 }
 
 fn line_ending(source: &str) -> &'static str {
@@ -252,9 +321,11 @@ fn lex(source: &str) -> Vec<Lexeme<'_>> {
 #[derive(Clone, Copy)]
 enum Gap {
     Inline,
+    Flat,
     KeepLine,
     Line,
     OneLine,
+    BlankLine,
     LineAt(usize),
     Pad(usize),
 }
@@ -285,12 +356,17 @@ impl<'a> Writer<'a> {
     fn push_spelling(&mut self, token: Lexeme<'a>, level: usize, gap: Gap, spelling: &str) {
         if let Some(previous) = self.previous {
             let line_count = token.leading.bytes().filter(|&byte| byte == b'\n').count();
-            if matches!(gap, Gap::Line | Gap::OneLine | Gap::LineAt(_))
-                || previous.text.starts_with("--")
-                || line_count > 1
+            if matches!(
+                gap,
+                Gap::Line | Gap::OneLine | Gap::BlankLine | Gap::LineAt(_)
+            ) || previous.text.starts_with("--")
+                || line_count > 1 && !matches!(gap, Gap::Flat)
                 || line_count != 0 && matches!(gap, Gap::KeepLine)
             {
-                if line_count == 0 {
+                if matches!(gap, Gap::BlankLine) {
+                    self.output.push_str(self.eol);
+                    self.output.push_str(self.eol);
+                } else if line_count == 0 {
                     self.output.push_str(self.eol);
                 } else {
                     for (index, byte) in token.leading.bytes().enumerate() {
@@ -346,6 +422,25 @@ impl<'a> Writer<'a> {
             .count()
     }
 
+    fn visual_column(&self) -> usize {
+        self.output.rsplit_once('\n').map_or_else(
+            || self.base + self.output.chars().count(),
+            |(_, line)| line.chars().count(),
+        )
+    }
+
+    fn concat_needs_line(&self, operator: Lexeme<'_>, operand: Lexeme<'_>) -> bool {
+        let width = operand
+            .text
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .chars()
+            .count();
+        self.column() + width + 4 > usize::from(self.options.line_width.max(16))
+            || operator.leading.contains('\n')
+    }
+
     fn finish(self) -> String {
         self.output
     }
@@ -364,9 +459,30 @@ fn space_between(left: Lexeme<'_>, right: Lexeme<'_>) -> bool {
         ]) || !right.leading.is_empty()
             || matches!(left.text, ":=" | "=" | "=>");
     }
+    if right.text == "+" && left.kind == TokenKind::Word {
+        let exponent = left.text.as_bytes().first().is_some_and(u8::is_ascii_digit)
+            && left.text.ends_with(['e', 'E']);
+        if !exponent {
+            return true;
+        }
+    }
+    if right.kind == TokenKind::Literal && left.any_word(&["DATE", "TIMESTAMP", "INTERVAL"]) {
+        return true;
+    }
+    if matches!(left.text, "+" | "-")
+        && !left.leading.is_empty()
+        && right.kind == TokenKind::Word
+        && right
+            .text
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_digit)
+    {
+        return false;
+    }
     !right.leading.is_empty()
-        || matches!(left.text, "," | ";" | ":=" | "=" | "=>" | "||")
-        || matches!(right.text, ":=" | "=" | "=>" | "||")
+        || matches!(left.text, "," | ";" | ":=" | "=" | "=>" | "||" | "*")
+        || matches!(right.text, ":=" | "=" | "=>" | "||" | "*")
 }
 
 fn inline_width(tokens: &[Lexeme<'_>]) -> usize {
@@ -477,6 +593,7 @@ mod tests {
         let expected = include_str!("../../tests/fixtures/sqltools-r41/merge.good");
         let options = FormatOptions {
             items_per_row: 10,
+            brick_lists: true,
             ..FormatOptions::default()
         };
         let output = format_sql_with_options(source, options);
@@ -495,6 +612,248 @@ mod tests {
     }
 
     #[test]
+    fn matches_both_original_insert_profiles_with_source_statement_spacing() {
+        const DIVIDER: &str =
+            "--------------------------------------------------------------------------------";
+        let source = include_str!("../../tests/fixtures/sqltools-r41/insert.sql");
+        for (brick_lists, golden) in [
+            (
+                false,
+                include_str!("../../tests/fixtures/sqltools-r41/insert.good"),
+            ),
+            (
+                true,
+                include_str!("../../tests/fixtures/sqltools-r41/insert.brick.good"),
+            ),
+        ] {
+            let options = FormatOptions {
+                brick_lists,
+                items_per_row: 10,
+                ..FormatOptions::default()
+            };
+            let expected = golden
+                .replacen("\n\nINSERT INTO bonuses", "\n\n\nINSERT INTO bonuses", 1)
+                .replacen(
+                    "\n\nINSERT INTO employees(",
+                    "\n\n\nINSERT INTO employees(",
+                    1,
+                )
+                .replacen(
+                    &format!("\n\n{DIVIDER}\nINSERT ALL"),
+                    &format!("\n\n\n{DIVIDER}\n\nINSERT ALL"),
+                    1,
+                )
+                .replacen("\n\nINSERT INTO people(", "\n\n\nINSERT INTO people(", 1);
+            let output = format_sql_with_options(source, options);
+            assert_eq!(
+                output.trim_end_matches('\n'),
+                expected.trim_end_matches('\n')
+            );
+            assert!(same_tokens(&lex(source), &output, options));
+            assert_eq!(format_sql_with_options(&output, options), output);
+        }
+    }
+
+    #[test]
+    fn matches_all_select_statements_in_both_original_profiles() {
+        let source = include_str!("../../tests/fixtures/sqltools-r41/select.sql");
+        let mut outputs = Vec::new();
+        for (brick_lists, golden) in [
+            (
+                false,
+                include_str!("../../tests/fixtures/sqltools-r41/select.good"),
+            ),
+            (
+                true,
+                include_str!("../../tests/fixtures/sqltools-r41/select.brick.good"),
+            ),
+        ] {
+            let options = FormatOptions {
+                brick_lists,
+                compact_selects: true,
+                items_per_row: 10,
+                ..FormatOptions::default()
+            };
+            let output = format_sql_with_options(source, options);
+            assert!(same_tokens(&lex(source), &output, options));
+            assert_eq!(format_sql_with_options(&output, options), output);
+            let expected = super::super::split(golden);
+            let actual = super::super::split(&output);
+            assert_eq!(actual.len(), expected.len());
+            assert_eq!(actual.len(), 41);
+            for index in 0..actual.len() {
+                assert_eq!(
+                    actual[index].text(&output),
+                    expected[index].text(golden),
+                    "SELECT fixture statement {}",
+                    index + 1
+                );
+            }
+            outputs.push(output);
+        }
+        assert_ne!(outputs[0], outputs[1]);
+    }
+
+    #[test]
+    fn reindents_select_comments_and_preserves_literals_hints_and_selection_indent() {
+        let source = concat!(
+            "  select /*+ index(t)\r\n     full(v) */\r\n",
+            "    id,\r\n",
+            "    /* comment\r\n",
+            "      continued  text\r\n",
+            "    */\r\n",
+            "    q'[payload\r\n      stays here]'\r\n",
+            "  from tab;\r\n",
+        );
+        let output = format_sql(source);
+        assert!(output.starts_with("select /*+ index(t)\r\n     full(v) */\r\n"));
+        assert!(output.contains("  /* comment\r\n    continued  text\r\n  */"));
+        assert!(output.contains("q'[payload\r\n      stays here]'"));
+        assert_eq!(format_sql(&output), output);
+        assert!(same_tokens(&lex(source), &output, FormatOptions::default()));
+
+        let selection = source.find("select").unwrap()..source.rfind(';').unwrap() + 1;
+        let replacement = format_sql_selection(source, selection);
+        assert!(replacement.contains("\r\n    /* comment\r\n      continued  text\r\n    */"));
+        assert!(replacement.ends_with("\r\n  from tab;"));
+    }
+
+    #[test]
+    fn verifies_both_original_plsql_profiles_without_changing_tokens() {
+        let source = include_str!("../../tests/fixtures/sqltools-r41/plsql.sql");
+        for (brick_lists, golden) in [
+            (
+                false,
+                include_str!("../../tests/fixtures/sqltools-r41/plsql.good"),
+            ),
+            (
+                true,
+                include_str!("../../tests/fixtures/sqltools-r41/plsql.brick.good"),
+            ),
+        ] {
+            let options = FormatOptions {
+                brick_lists,
+                compact_selects: true,
+                items_per_row: 10,
+                ..FormatOptions::default()
+            };
+            let output = format_sql_with_options(source, options);
+            assert!(same_tokens(&lex(source), &output, options));
+            assert_eq!(format_sql_with_options(&output, options), output);
+            let expected = super::super::split(golden);
+            let actual = super::super::split(&output);
+            assert_eq!(expected.len(), 45);
+            assert_eq!(actual.len(), expected.len());
+            for index in 0..expected.len() {
+                assert_eq!(
+                    actual[index].text(&output),
+                    expected[index].text(golden),
+                    "PL/SQL fixture statement {}",
+                    index + 1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn plsql_spacing_settings_apply_to_nested_blocks_and_comments() {
+        let source = "create package body p as procedure a is begin null; insert into t values (1); if x then null; end if; -- body\n null; end a; procedure b is begin null; end b; end p;\n/\n";
+        let options = FormatOptions {
+            plsql: PlsqlOptions {
+                separate_declarations: false,
+                separate_subprograms: false,
+                separate_control_flow: false,
+                separate_dml: false,
+                blank_before_comments: false,
+                blank_after_unit_header: false,
+            },
+            ..FormatOptions::default()
+        };
+        let compact = format_sql_with_options(source, options);
+        let standard = format_sql(source);
+        assert!(!compact.contains("\n\n"));
+        assert!(standard.contains("end a;\n\n  procedure b"));
+        assert!(standard.contains("null;\n\n    insert into t"));
+        assert_eq!(format_sql_with_options(&compact, options), compact);
+        assert!(same_tokens(&lex(source), &compact, options));
+    }
+
+    #[test]
+    fn separates_type_specifications_and_constructor_bodies_without_a_slash_between_them() {
+        let source = "create type t as object (id number, constructor function t return self as result);\ncreate type body t as constructor function t return self as result is begin return; end; end;\n/\n";
+        let expected = "create type t as object (\n\n  id number,\n\n  constructor function t return self as result\n\n);\ncreate type body t as\n\n  constructor function t return self as result is\n  begin\n    return;\n  end;\n\nend;\n/\n";
+        let units = super::super::split(source);
+        assert_eq!(units.len(), 2);
+        assert!(units[0].text(source).ends_with("as result)"));
+        assert!(units[1].text(source).ends_with("end; end;"));
+        assert_eq!(format_sql(source), expected);
+    }
+
+    #[test]
+    fn bypasses_nested_conditional_directives_and_resumes_in_the_same_block() {
+        let directive = "$IF $$feature $THEN\n      custom   syntax(q'[; $END]');\n      $ERROR 'nested' $END\n    $ELSE\n      null;\n    $END  -- keep";
+        let source = format!("begin\n  {directive}\n  insert into t values (1);\nend;\n/\n");
+        let expected = format!("begin\n  {directive}\n  insert into t\n    values (1);\nend;\n/\n");
+        assert_eq!(format_sql(&source), expected);
+
+        let malformed = "begin\n  $IF $$feature $THEN\n  null;\nend;\n/\n";
+        assert_eq!(
+            format_sql(&format!("{malformed}select 1 from dual;")),
+            format!("{malformed}select 1\nfrom dual;")
+        );
+    }
+
+    #[test]
+    fn formats_only_the_selected_forall_statement() {
+        let prefix = "begin\n  ";
+        let body = "forall i in ids.first..ids.last save exceptions insert into t values (ids(i));";
+        let source = format!("{prefix}{body}\nend;\n/\n");
+        assert_eq!(
+            format_sql_selection(&source, prefix.len()..prefix.len() + body.len()),
+            "forall i in ids.first..ids.last save exceptions\n    insert into t\n      values (ids(i));"
+        );
+    }
+
+    #[test]
+    fn recovers_after_an_opaque_statement_missing_its_terminator() {
+        let source = "begin\nif x = 1 then\n  vendor   syntax\nend if;\ninsert into t values (1);\nend;\n/\n";
+        let expected = "begin\n  if x = 1 then\n    vendor   syntax\n  end if;\n\n  insert into t\n    values (1);\nend;\n/\n";
+        assert_eq!(format_sql(source), expected);
+    }
+
+    #[test]
+    fn keeps_with_plsql_routine_bodies_verbatim_and_resumes_after_the_slash() {
+        let unit = "with function f return number is\n begin  return 1; end;\n select  f()  from dual;\n/\n";
+        assert_eq!(
+            format_sql(&format!("{unit}select 2 from dual;")),
+            format!("{unit}select 2\nfrom dual;")
+        );
+    }
+
+    #[test]
+    fn aligns_record_fields_and_keeps_short_collection_declarations_together() {
+        let source = "declare type t is\nrecord(id number, long_name varchar2(50) default q'[a,b]');\ntype t_list is\ntable of t;\nbegin null; end;\n/\n";
+        let expected = "declare\n  type t is record (\n    id        number,\n    long_name varchar2(50) default q'[a,b]'\n  );\n\n  type t_list is table of t;\nbegin\n  null;\nend;\n/\n";
+        assert_eq!(format_sql(source), expected);
+        assert_eq!(format_sql(expected), expected);
+    }
+
+    #[test]
+    fn wraps_selected_plsql_concatenation_without_splitting_literals() {
+        let options = FormatOptions {
+            line_width: 26,
+            ..FormatOptions::default()
+        };
+        let body = "msg := q'[literal || one]'||'second section';";
+        let document = format!("begin\n  {body}\nend;\n/\n");
+        let start = document.find(body).unwrap();
+        assert_eq!(
+            format_sql_selection_with_options(&document, start..start + body.len(), options),
+            "msg := q'[literal || one]'\n    || 'second section';"
+        );
+    }
+
+    #[test]
     fn compound_trigger_indents_each_timing_section_and_its_statements() {
         let source = "create or replace trigger demo for insert on t compound trigger before statement is begin null; end before statement; after each row is begin insert into audit values (:new.id); end after each row; end demo;\n/\n";
         let expected = concat!(
@@ -503,11 +862,11 @@ mod tests {
             "  before statement is\n",
             "  begin\n",
             "    null;\n",
-            "  end before statement;\n",
+            "  end before statement;\n\n",
             "  after each row is\n",
             "  begin\n",
             "    insert into audit\n",
-            "    values (:new.id);\n",
+            "      values (:new.id);\n",
             "  end after each row;\n",
             "end demo;\n/\n",
         );
@@ -533,17 +892,17 @@ mod tests {
 
         let split = source.find("if  there").unwrap();
         assert_eq!(format_sql_selection(source, split..split + 9), "if  there");
-        let unknown = "cursor c is select department_id from emp;";
-        let document = format!("declare {unknown} begin null; end;\n/");
+        let cursor = "cursor c is select department_id from emp;";
+        let document = format!("declare {cursor} begin null; end;\n/");
         assert_eq!(
-            format_sql_selection(&document, 8..8 + unknown.len()),
-            unknown
+            format_sql_selection(&document, 8..8 + cursor.len()),
+            "cursor c is\n  select department_id\n  from emp;"
         );
     }
 
     #[test]
     fn keeps_unsupported_units_and_resumes_after_explicit_statement_boundaries() {
-        let unsupported = "create    view v as select  n from t;\r\n\r\nbegin\r\n  $if debug $then null; $end\r\nend;\r\n/\r\n";
+        let unsupported = "create    view v as select  n from t;\r\n\r\nbegin\r\n  $if debug $then vendor   syntax; $end\r\nend;\r\n/\r\n";
         let source = format!(
             "{unsupported}with c as (select q'[a;\r\n b]' txt from dual) select nq'{{a||b}}' || c.txt from c;\r\n"
         );
@@ -579,9 +938,9 @@ mod tests {
         let source = "begin null; -- This stays attached to this block\n future_extension  abc\t(1,   2); if n>0 then null; end if; end;\n/";
         let expected = concat!(
             "begin\n",
-            "  null;\n",
+            "  null;\n\n",
             "  -- This stays attached to this block\n",
-            "  future_extension  abc\t(1,   2);\n",
+            "  future_extension  abc\t(1,   2);\n\n",
             "  if n>0 then\n",
             "    null;\n",
             "  end if;\n",
@@ -616,8 +975,8 @@ mod tests {
     fn formats_nested_package_routines_cursor_queries_and_control_blocks() {
         let source = "create or replace package body p as procedure run(p_id number) is cursor items is select id from demo where id = p_id; begin for i in 1..3 loop if i = 2 then null; end if; end loop; exception when others then raise; end run; end p;\n/\n";
         let expected = concat!(
-            "create or replace package body p as\n",
-            "  procedure run(p_id number) is\n",
+            "create or replace package body p as\n\n",
+            "  procedure run (p_id number) is\n",
             "    cursor items is\n",
             "      select id\n",
             "      from demo\n",
@@ -631,7 +990,7 @@ mod tests {
             "  exception\n",
             "    when others then\n",
             "      raise;\n",
-            "  end run;\n",
+            "  end run;\n\n",
             "end p;\n/\n",
         );
         assert_eq!(format_sql(source), expected);
@@ -648,10 +1007,17 @@ mod tests {
             lowercase_aliases: true,
             ..FormatOptions::default()
         };
-        let expected =
-            "select CAST(n AS NUMBER) AS total,\n    n AS \"Preserve\",\n    n AS raw\nfrom t;";
+        let expected = "select CAST(n AS NUMBER) AS total,\n    n                 AS \"Preserve\",\n    n                 AS raw\nfrom t;";
         assert_eq!(format_sql_with_options(source, options), expected);
         assert_eq!(format_sql_with_options(expected, options), expected);
+        assert_eq!(
+            format_sql_with_options("select CUSTOMER_ID CUSTOMER from clients;", options),
+            "select CUSTOMER_ID customer\nfrom clients;"
+        );
+        assert_eq!(
+            format_sql_with_options("select distinct CUSTOMER_ID from clients;", options),
+            "select distinct CUSTOMER_ID\nfrom clients;"
+        );
 
         let merge = "merge into t using src s on (t.a=s.a) when not matched then insert (a,b,c,d) values (1,2,3,4);";
         let options = FormatOptions {

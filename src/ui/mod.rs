@@ -1,9 +1,17 @@
 mod dialogs;
+mod diff;
 mod editor;
 mod files;
+mod keymap;
+mod keymap_settings;
+pub(crate) mod launcher;
+mod object_administration;
 mod open_files;
 mod panels;
 mod plan;
+mod print_dialog;
+mod source_control;
+mod statistics;
 mod theme;
 mod workbook;
 
@@ -19,14 +27,18 @@ use eframe::egui::{
 };
 
 use crate::{
-    oracle::{Bind, Credentials, Event, ObjectRef, SessionInfo, Task, Transaction, Worker},
+    oracle::{
+        Bind, Credentials, Event, ObjectName, ObjectRef, ObjectResolution, SessionInfo, Task,
+        Transaction, Worker,
+    },
     script,
-    workspace::{self, HistoryItem, OpenWorkspace, Preferences, Worksheet, Workspace},
+    workspace::{self, HistoryItem, LineEnding, OpenWorkspace, Preferences, Worksheet, Workspace},
 };
 
 use dialogs::{ConnectDialog, FindDialog};
-use editor::{Editor, EditorCommand};
+use editor::{ClipboardRing, DisplayOption, Editor, EditorCommand, SplitLines};
 use panels::{Browser, ObjectPage, ResultTab, Results, SideTab};
+use print_dialog::{PrintDialog, PrintMode, PrintTarget};
 use theme::{Icons, Toolbar, apply_style};
 use workbook::{WindowLayout, WindowSwitch, Workbook};
 
@@ -53,6 +65,18 @@ struct Job {
     fetching: Option<usize>,
     label: &'static str,
     step_to: Option<usize>,
+    object: Option<ObjectContinuation>,
+}
+
+enum ObjectContinuation {
+    Resolve {
+        command: Action,
+        name: ObjectName,
+        result: Option<ObjectResolution>,
+    },
+    Columns(ObjectName),
+    PrepareAdministration(Option<object_administration::AdministrationReview>),
+    RefreshAfterAdministration,
 }
 
 struct SubstitutionPrompt {
@@ -68,6 +92,7 @@ enum Confirm {
     CloseWorksheets(Option<u64>),
     Exit,
     Disconnect,
+    AbandonConnection,
     ReplaceConnection,
     OpenWorkspace,
     OpenWorkspaceFile,
@@ -80,9 +105,13 @@ enum Action {
     New,
     Open,
     OpenUnderCursor,
+    RevealFile,
+    SourceControl(source_control::Repository, source_control::Operation),
     Save,
     SaveAs,
     SaveAll,
+    Print(PrintTarget, PrintMode),
+    SetLineEnding(LineEnding),
     Close,
     CloseOthers,
     CloseAll,
@@ -97,10 +126,12 @@ enum Action {
     ClearWorkspace,
     QuickSave,
     QuickOpen,
+    OpenAutosaved,
     CopyWorkspace,
     PasteWorkspace,
     Exit,
     Connect,
+    Reconnect,
     Disconnect,
     Ping,
     Commit,
@@ -108,6 +139,7 @@ enum Action {
     ReadOnly,
     OutputOn,
     Stats,
+    ConfigureStats,
     HaltOnError,
     ToggleSubstitution,
     Run,
@@ -116,13 +148,16 @@ enum Action {
     Script,
     Explain,
     Cancel,
+    AbandonConnection,
     Refresh,
     Extract,
+    ExtractSettings,
     TransformTable,
     RecycleBin,
     Format,
     FormatSettings,
     Editor(EditorCommand),
+    ToggleDisplay(DisplayOption),
     Comment,
     Duplicate,
     Upper,
@@ -134,6 +169,7 @@ enum Action {
     Find,
     FindNext,
     FindPrevious,
+    FindSelected(bool),
     NextError,
     PreviousError,
     QuickQuery,
@@ -143,6 +179,14 @@ enum Action {
     Cut,
     Copy,
     Paste,
+    PasteRing,
+    CopyBookmarks,
+    CutBookmarks,
+    DeleteBookmarks,
+    SetNumberedBookmark(usize),
+    GoToNumberedBookmark(usize),
+    CycleResultTab(bool),
+    Diff,
     Undo,
     Redo,
     GoTo,
@@ -152,6 +196,7 @@ enum Action {
     ShowSide(SideTab),
     ShowResults(ResultTab),
     Settings,
+    Launcher,
     About,
     Help,
 }
@@ -162,6 +207,7 @@ enum KeyPrefix {
     Editor,
     Format,
     Files,
+    Workspace,
 }
 
 pub(super) struct App {
@@ -181,6 +227,7 @@ pub(super) struct App {
     job: Option<Job>,
     pub(super) session: SessionInfo,
     connect: ConnectDialog,
+    script_connect_line: Option<usize>,
     pending_credentials: Option<Credentials>,
     confirm: Option<Confirm>,
     allow_exit: bool,
@@ -189,6 +236,15 @@ pub(super) struct App {
     show_results: bool,
     settings_open: bool,
     format_options: Option<script::FormatOptions>,
+    extraction_options: Option<crate::oracle::DdlOptions>,
+    print_dialog: Option<PrintDialog>,
+    worksheet_diff: Option<diff::DiffDialog>,
+    statistics_dialog: Option<statistics::StatisticsDialog>,
+    launcher: Option<launcher::Launcher>,
+    administration_review: Option<object_administration::AdministrationReview>,
+    source_control_job: Option<source_control::Pending>,
+    clipboard: ClipboardRing,
+    split_lines: Option<SplitLines>,
     about_open: bool,
     help_open: bool,
     find: FindDialog,
@@ -201,6 +257,9 @@ pub(super) struct App {
     paste_pending: bool,
     icons: Icons,
     key_prefix: Option<(KeyPrefix, Instant)>,
+    keymap: Option<keymap::Keymap>,
+    keymap_chord: keymap::ChordState,
+    dialog_return_focus: Option<egui::Id>,
     substitution: Option<SubstitutionPrompt>,
 }
 
@@ -215,6 +274,15 @@ impl App {
             .and_then(|path| fs::read(path.join("preferences.json")).ok())
             .and_then(|bytes| serde_json::from_slice::<Preferences>(&bytes).ok())
             .unwrap_or_default();
+        let keymap = preferences
+            .settings
+            .keymap_text
+            .as_deref()
+            .and_then(|source| {
+                keymap_settings::load_keymap(source)
+                    .ok()
+                    .map(|(map, _)| map)
+            });
         theme::load_fonts(context);
         apply_style(context, preferences.settings.dark_mode);
         let wake = context.clone();
@@ -240,6 +308,7 @@ impl App {
             job: None,
             session: SessionInfo::default(),
             connect: ConnectDialog::default(),
+            script_connect_line: None,
             pending_credentials: None,
             confirm: None,
             allow_exit: false,
@@ -248,6 +317,15 @@ impl App {
             show_results: true,
             settings_open: false,
             format_options: None,
+            extraction_options: None,
+            print_dialog: None,
+            worksheet_diff: None,
+            statistics_dialog: None,
+            launcher: None,
+            administration_review: None,
+            source_control_job: None,
+            clipboard: ClipboardRing::default(),
+            split_lines: None,
             about_open: false,
             help_open: false,
             find: FindDialog::default(),
@@ -260,6 +338,9 @@ impl App {
             paste_pending: false,
             icons: Icons::new(context),
             key_prefix: None,
+            keymap,
+            keymap_chord: keymap::ChordState::default(),
+            dialog_return_focus: None,
             substitution: None,
         };
         if app.preferences.settings.autosave {
@@ -329,11 +410,14 @@ impl App {
     }
 
     fn submit(&mut self, task: Task, label: &'static str) -> bool {
+        self.submit_for_document(task, label, self.document().id)
+    }
+
+    fn submit_for_document(&mut self, task: Task, label: &'static str, id: u64) -> bool {
         if self.job.is_some() {
             self.output_status = "Oracle is busy.".into();
             return false;
         }
-        let id = self.document().id;
         if self
             .worker
             .as_ref()
@@ -344,6 +428,7 @@ impl App {
                 fetching: None,
                 label,
                 step_to: None,
+                object: None,
             });
             true
         } else {
@@ -354,6 +439,27 @@ impl App {
 
     fn connect_to(&mut self, credentials: Credentials) {
         let settings = &self.preferences.settings;
+        if let Some(line) = self.script_connect_line.take() {
+            if self.worker.as_ref().is_some_and(|worker| {
+                worker.provide_connection(
+                    credentials,
+                    settings.timeout_seconds,
+                    settings.use_dbms_output,
+                )
+            }) {
+                self.connect.clear();
+                if let Some(job) = &mut self.job {
+                    job.label = "Connecting";
+                }
+            } else {
+                self.connect.clear();
+                self.notice(format!(
+                    "The connection prompt at line {line} is no longer active."
+                ));
+            }
+            return;
+        }
+        let tag = credentials.profile.name.clone();
         if self.submit(
             Task::Connect {
                 credentials,
@@ -362,11 +468,36 @@ impl App {
             },
             "Connecting",
         ) {
-            self.connect.open = false;
+            self.connection_started(tag);
         }
     }
 
-    fn collect_events(&mut self) {
+    fn abandon_connection(&mut self, context: &Context) {
+        let Some(worker) = &mut self.worker else {
+            return;
+        };
+        let wake = context.clone();
+        if let Err(error) = worker.abandon(move || wake.request_repaint()) {
+            self.notice(format!("Could not abandon the Oracle connection. {error}"));
+            return;
+        }
+        self.job = None;
+        self.substitution = None;
+        if self.script_connect_line.take().is_some() {
+            self.connect.clear();
+        }
+        self.refresh_after_connect = false;
+        self.session = SessionInfo::default();
+        self.connect.forget_session_profile();
+        self.binds.clear();
+        self.browser.clear_connection();
+        for document in &mut self.documents {
+            document.results.retain_cursors(&[]);
+        }
+        self.notice("Oracle connection abandoned. The previous session is closing.");
+    }
+
+    fn collect_events(&mut self, context: &Context) {
         while let Some((id, event)) = self
             .worker
             .as_ref()
@@ -374,6 +505,16 @@ impl App {
         {
             let document = self.documents.iter().position(|document| document.id == id);
             match event {
+                Event::ConnectionPrompt { line } => {
+                    self.script_connect_line = Some(line);
+                    self.open_connection_dialog();
+                    self.notice(format!(
+                        "CONNECT at line {line} is waiting for a connection."
+                    ));
+                    if let Some(job) = &mut self.job {
+                        job.label = "Waiting for Oracle connection";
+                    }
+                }
                 Event::Substitution { variable, line } => {
                     self.substitution = Some(SubstitutionPrompt {
                         variable,
@@ -386,13 +527,16 @@ impl App {
                     }
                 }
                 Event::Status(status) => {
+                    if self.session.can_reconnect && !status.can_reconnect {
+                        self.connect.forget_session_profile();
+                    }
                     self.refresh_after_connect |= status.connection.is_some()
-                        && (status.connection != self.session.connection
+                        && (status.generation != self.session.generation
+                            || status.connection != self.session.connection
                             || status.schema != self.session.schema);
-                    if status.connection.is_none() {
-                        self.browser.objects.clear();
-                        self.browser.schemas.clear();
-                        self.browser.details = None;
+                    if status.connection.is_none() || status.generation != self.session.generation {
+                        self.browser.clear_connection();
+                        self.browser.schema.clone_from(&status.schema);
                     }
                     for document in &mut self.documents {
                         document.results.retain_cursors(&status.cursors);
@@ -425,7 +569,7 @@ impl App {
                 }
                 Event::Statistics(grid) => {
                     if let Some(index) = document {
-                        self.documents[index].results.statistics = Some(grid);
+                        self.documents[index].results.statistics.set_sample(grid);
                     }
                 }
                 Event::Output(message) => {
@@ -439,8 +583,17 @@ impl App {
                     }
                 }
                 Event::Error { line, message } => {
+                    if self.connect.connecting {
+                        self.connection_failed();
+                    }
                     if let Some(job) = &mut self.job {
                         job.step_to = None;
+                        if !matches!(
+                            job.object,
+                            Some(ObjectContinuation::RefreshAfterAdministration)
+                        ) {
+                            job.object = None;
+                        }
                     }
                     self.output_status = message.clone();
                     if let Some(index) = document {
@@ -468,31 +621,85 @@ impl App {
                     self.browser.selected.clear();
                 }
                 Event::Schemas(schemas) => self.browser.schemas = schemas,
+                Event::ResolvedObject { name, resolution } => {
+                    if let Some(job) = self.job.as_mut().filter(|job| job.document == id)
+                        && let Some(ObjectContinuation::Resolve {
+                            name: expected,
+                            result,
+                            ..
+                        }) = &mut job.object
+                        && *expected == name
+                    {
+                        *result = resolution;
+                    }
+                }
+                Event::ObjectColumns { columns, .. } => {
+                    if let Some(job) = self.job.as_ref().filter(|job| job.document == id)
+                        && let Some(ObjectContinuation::Columns(name)) = &job.object
+                        && let Some(index) = document
+                    {
+                        panels::set_column_choices(&mut self.documents[index], name, &columns);
+                    }
+                }
                 Event::Object(details) => {
-                    self.browser.details_tab = if !details.package_members.is_empty() {
-                        ObjectPage::Members
-                    } else if !details.sections.is_empty() {
-                        ObjectPage::Section(0)
-                    } else {
-                        ObjectPage::Source
-                    };
+                    self.browser.details_tab = ObjectPage::Tree;
                     self.browser.details = Some(details);
                     self.browser.tab = self.browser.description_destination;
                     self.show_browser = true;
                 }
-                Event::Ddl { title, text } => self.new_document(text, Some(title)),
+                Event::Ddl { title, text } => {
+                    if let Some(job) = self.job.as_mut().filter(|job| job.document == id)
+                        && let Some(ObjectContinuation::PrepareAdministration(review)) =
+                            &mut job.object
+                    {
+                        *review = Some(object_administration::AdministrationReview::new(
+                            job.label, title, text,
+                        ));
+                    } else {
+                        self.new_document(text, Some(title));
+                    }
+                }
                 Event::Finished => {
                     self.substitution = None;
-                    if let Some(job) = self.job.take()
-                        && let Some(line) = job.step_to
-                        && let Some(index) = document
-                    {
-                        self.documents[index].editor.goto = Some(line);
+                    if self.script_connect_line.take().is_some() {
+                        self.connect.clear();
+                    }
+                    if self.connect.connecting {
+                        self.connection_succeeded(context);
+                    }
+                    if let Some(job) = self.job.take() {
+                        if let Some(line) = job.step_to
+                            && let Some(index) = document
+                        {
+                            self.documents[index].editor.goto = Some(line);
+                        }
+                        match job.object {
+                            Some(ObjectContinuation::Resolve {
+                                command,
+                                name,
+                                result,
+                            }) => {
+                                if let Some(index) = document {
+                                    self.use_resolved_object(index, command, name, result);
+                                }
+                            }
+                            Some(ObjectContinuation::PrepareAdministration(review)) => {
+                                self.administration_review = review;
+                            }
+                            Some(ObjectContinuation::RefreshAfterAdministration) => {
+                                self.refresh_objects();
+                            }
+                            _ => {}
+                        }
                     }
                 }
             }
         }
-        if self.job.is_none() && std::mem::take(&mut self.refresh_after_connect) {
+        if self.job.is_none()
+            && self.show_browser
+            && self.browser.tab == SideTab::Objects
+            && std::mem::take(&mut self.refresh_after_connect)
+        {
             self.browser.schema.clone_from(&self.session.schema);
             self.refresh_objects();
         }
@@ -597,10 +804,26 @@ impl App {
     }
 
     fn action(&mut self, action: Action, context: &Context) {
+        if !matches!(action, Action::PasteRing) {
+            self.clipboard.end_paste();
+        }
         match action {
             Action::New => self.new_document(String::new(), None),
             Action::Open => self.choose_open(),
             Action::OpenUnderCursor => self.open_under_cursor(),
+            Action::RevealFile => self.reveal_file(),
+            Action::SourceControl(repo, operation) => {
+                if let Some(path) = self.document().sheet.path.as_deref()
+                    && let Some(request) = source_control::Request::for_path(
+                        &self.preferences.settings,
+                        path,
+                        repo,
+                        operation,
+                    )
+                {
+                    self.run_source_control(context, request);
+                }
+            }
             Action::Save => {
                 self.save_file(self.active, false);
             }
@@ -609,6 +832,45 @@ impl App {
             }
             Action::SaveAll => {
                 self.save_all();
+            }
+            Action::Print(target, mode) => self.open_print_dialog(context, target, mode),
+            Action::Diff => self.open_diff(),
+            Action::ToggleDisplay(option) => {
+                let setting = option.setting(&mut self.preferences.settings);
+                *setting = !*setting;
+                self.persist_preferences();
+            }
+            Action::PasteRing => self.paste_from_ring(context),
+            Action::CopyBookmarks | Action::CutBookmarks | Action::DeleteBookmarks => {
+                self.bookmarked_lines(
+                    context,
+                    !matches!(action, Action::DeleteBookmarks),
+                    !matches!(action, Action::CopyBookmarks),
+                );
+            }
+            Action::SetNumberedBookmark(index) => {
+                let document = self.document_mut();
+                let line = document.editor.line_column.0;
+                let slot = &mut document.sheet.numbered_bookmarks[index];
+                *slot = (*slot != Some(line)).then_some(line);
+                self.dirty_snapshot = true;
+            }
+            Action::GoToNumberedBookmark(index) => {
+                if let Some(line) = self.document().sheet.numbered_bookmarks[index] {
+                    self.document_mut().editor.goto = Some(line);
+                }
+            }
+            Action::CycleResultTab(forward) => {
+                self.show_results = true;
+                self.document_mut().results.cycle_tab(forward);
+            }
+            Action::SetLineEnding(ending) => {
+                let sheet = &mut self.document_mut().sheet;
+                if sheet.line_ending != ending {
+                    sheet.line_ending = ending;
+                    sheet.modified = true;
+                    self.dirty_snapshot = true;
+                }
             }
             Action::Close => self.ask_close(self.active),
             Action::CloseOthers => self.ask_close_worksheets(Some(self.document().id)),
@@ -650,11 +912,23 @@ impl App {
             }
             Action::QuickSave => self.quick_save(),
             Action::QuickOpen => self.quick_open(),
+            Action::OpenAutosaved => self.open_autosaved(),
             Action::CopyWorkspace => self.copy_workspace(context),
             Action::PasteWorkspace => self.paste_workspace(context),
             Action::Exit => self.ask_exit(context),
             Action::Connect => {
-                self.connect.open = true;
+                self.open_connection_dialog();
+            }
+            Action::Reconnect => {
+                if self.session.pending_transaction {
+                    self.notice("Commit or roll back the open transaction before reconnecting.");
+                } else if !self.reconnect_updated_profile(context) {
+                    if self.session.can_reconnect {
+                        self.submit(Task::Reconnect, "Reconnecting");
+                    } else {
+                        self.open_connection_dialog();
+                    }
+                }
             }
             Action::Disconnect => {
                 if self.session.pending_transaction {
@@ -689,6 +963,7 @@ impl App {
                     !self.preferences.settings.session_statistics;
                 self.persist_preferences();
             }
+            Action::ConfigureStats => self.open_statistics_settings(),
             Action::HaltOnError => {
                 self.preferences.settings.halt_on_error = !self.preferences.settings.halt_on_error;
                 self.persist_preferences();
@@ -711,8 +986,16 @@ impl App {
                     job.label = "Cancellation requested";
                 }
             }
+            Action::AbandonConnection => {
+                if self.job.is_some() || self.session.connection.is_some() {
+                    self.confirm = Some(Confirm::AbandonConnection);
+                }
+            }
             Action::Refresh => self.refresh_objects(),
             Action::Extract => self.extract_schema(),
+            Action::ExtractSettings => {
+                self.extraction_options = Some(self.preferences.settings.extraction)
+            }
             Action::TransformTable => self.transform_selected_table(),
             Action::RecycleBin => {
                 self.show_results = true;
@@ -723,6 +1006,7 @@ impl App {
             }
             Action::FindNext => self.search_editor(0),
             Action::FindPrevious => self.search_editor(3),
+            Action::FindSelected(forward) => self.find_selection(forward),
             Action::NextError | Action::PreviousError => {
                 self.jump_to_error(matches!(action, Action::NextError))
             }
@@ -751,6 +1035,9 @@ impl App {
             }
             Action::Settings => {
                 self.settings_open = true;
+            }
+            Action::Launcher => {
+                self.launcher = Some(launcher::Launcher::open(None, Vec::new()));
             }
             Action::About => {
                 self.about_open = true;
@@ -801,31 +1088,77 @@ impl App {
         if objects.is_empty() {
             self.notice("Load and select objects from the Object List.");
         } else {
-            self.submit(Task::Ddl(objects), "Extracting schema DDL");
+            let options = self.preferences.settings.extraction;
+            self.submit(
+                Task::DdlWithOptions { objects, options },
+                "Extracting schema DDL",
+            );
         }
     }
 
-    fn shortcuts(&mut self, context: &Context) {
-        let modal = self.connect.open
+    fn dialog_open(&self) -> bool {
+        self.connect.open
             || self.find.open
             || self.find.files_open
             || self.confirm.is_some()
             || self.settings_open
             || self.format_options.is_some()
+            || self.extraction_options.is_some()
+            || self.print_dialog.is_some()
+            || self.worksheet_diff.is_some()
+            || self.statistics_dialog.is_some()
+            || self.launcher.is_some()
+            || self.administration_review.is_some()
+            || self.split_lines.is_some()
             || self.about_open
             || self.help_open
             || self.jump.is_some()
             || self.cell_view.is_some()
             || self.substitution.is_some()
-            || self.document().editor.column_dialog_open();
-        if modal {
+            || self.document().results.output_dialog_open()
+            || self.document().editor.column_dialog_open()
+    }
+
+    fn shortcuts(&mut self, context: &Context) {
+        if self.dialog_open() {
             self.key_prefix = None;
+            self.keymap_chord.clear();
+            return;
+        }
+        if self.document().editor_focused(context)
+            && context.input_mut(|input| {
+                editor::consume_exact_key(input, Modifiers::COMMAND | Modifiers::SHIFT, Key::V)
+            })
+        {
+            self.action(Action::PasteRing, context);
+            return;
+        }
+        self.clipboard.observe_input(context);
+        if self.custom_shortcuts(context) {
             return;
         }
         if self.keyboard_chord(context) {
             return;
         }
         if self.handle_grid_find(context) {
+            return;
+        }
+        for (optional, mode) in [
+            (Modifiers::SHIFT, PrintMode::Preview),
+            (Modifiers::NONE, PrintMode::Print),
+        ] {
+            if !context.input_mut(|input| {
+                editor::consume_exact_key(input, Modifiers::COMMAND | optional, Key::P)
+                    || editor::consume_exact_key(input, Modifiers::CTRL | optional, Key::P)
+            }) {
+                continue;
+            }
+            let target = if self.show_results && self.document().results.has_grid_focus(context) {
+                PrintTarget::Grid
+            } else {
+                PrintTarget::Worksheet
+            };
+            self.action(Action::Print(target, mode), context);
             return;
         }
         #[cfg(target_os = "macos")]
@@ -837,6 +1170,7 @@ impl App {
             (Modifiers::COMMAND, Key::N, Action::New),
             (Modifiers::COMMAND, Key::O, Action::Open),
             (Modifiers::COMMAND, Key::S, Action::Save),
+            (Modifiers::ALT | Modifiers::SHIFT, Key::S, Action::SaveAll),
             (
                 Modifiers::COMMAND | Modifiers::SHIFT,
                 Key::S,
@@ -882,6 +1216,18 @@ impl App {
                 Key::F6,
                 Action::Editor(EditorCommand::FocusOtherPane),
             ),
+            (
+                Modifiers::ALT,
+                Key::PageDown,
+                Action::Editor(EditorCommand::FocusOtherPane),
+            ),
+            (
+                Modifiers::ALT,
+                Key::PageUp,
+                Action::Editor(EditorCommand::FocusOtherPane),
+            ),
+            (Modifiers::NONE, Key::F7, Action::CycleResultTab(true)),
+            (Modifiers::SHIFT, Key::F7, Action::CycleResultTab(false)),
             (
                 Modifiers::CTRL | Modifiers::SHIFT,
                 Key::F8,
@@ -930,7 +1276,19 @@ impl App {
             (Modifiers::COMMAND, Key::H, Action::Find),
             (Modifiers::NONE, Key::F3, Action::FindNext),
             (Modifiers::SHIFT, Key::F3, Action::FindPrevious),
+            (Modifiers::CTRL, Key::F3, Action::FindSelected(true)),
+            (
+                Modifiers::CTRL | Modifiers::SHIFT,
+                Key::F3,
+                Action::FindSelected(false),
+            ),
             (Modifiers::COMMAND, Key::R, Action::Redo),
+            (Modifiers::ALT, Key::Backspace, Action::Undo),
+            (
+                Modifiers::CTRL,
+                Key::Y,
+                Action::Editor(EditorCommand::DeleteLine),
+            ),
             (Modifiers::COMMAND, Key::Space, Action::Complete),
             (
                 Modifiers::COMMAND | Modifiers::SHIFT,
@@ -948,6 +1306,11 @@ impl App {
             (Modifiers::CTRL, Key::F11, Action::QuickCount),
             (Modifiers::NONE, Key::F12, Action::FindObject),
             (Modifiers::CTRL, Key::F12, Action::LoadDdl),
+            (
+                Modifiers::CTRL | Modifiers::SHIFT,
+                Key::F12,
+                Action::LoadDdl,
+            ),
             (Modifiers::ALT, Key::F12, Action::LoadDdl),
             (Modifiers::NONE, Key::F4, Action::NextError),
             (Modifiers::SHIFT, Key::F4, Action::PreviousError),
@@ -981,17 +1344,74 @@ impl App {
                 Key::Num9,
                 Action::ShowSide(SideTab::OpenFiles),
             ),
+            (Modifiers::ALT, Key::Num0, Action::ShowSide(SideTab::Files)),
+            (Modifiers::ALT, Key::Num1, Action::ShowSide(SideTab::Viewer)),
+            (
+                Modifiers::ALT,
+                Key::Num7,
+                Action::ShowResults(ResultTab::Find),
+            ),
+            (
+                Modifiers::ALT,
+                Key::Num8,
+                Action::ShowResults(ResultTab::History),
+            ),
+            (
+                Modifiers::CTRL | Modifiers::SHIFT,
+                Key::ArrowDown,
+                Action::Lower,
+            ),
+            (
+                Modifiers::CTRL | Modifiers::SHIFT,
+                Key::ArrowUp,
+                Action::Upper,
+            ),
+            (
+                Modifiers::CTRL,
+                Key::ArrowUp,
+                Action::Editor(EditorCommand::ScrollUp),
+            ),
+            (
+                Modifiers::CTRL,
+                Key::ArrowDown,
+                Action::Editor(EditorCommand::ScrollDown),
+            ),
         ];
         for (modifiers, key, action) in shortcuts {
             if context.input_mut(|input| editor::consume_exact_key(input, modifiers, key)) {
                 self.action(action, context);
             }
         }
+        for (index, key) in [
+            Key::Num0,
+            Key::Num1,
+            Key::Num2,
+            Key::Num3,
+            Key::Num4,
+            Key::Num5,
+            Key::Num6,
+            Key::Num7,
+            Key::Num8,
+            Key::Num9,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if context.input_mut(|input| {
+                editor::consume_exact_key(input, Modifiers::CTRL | Modifiers::SHIFT, key)
+            }) {
+                self.action(Action::SetNumberedBookmark(index), context);
+            } else if context
+                .input_mut(|input| editor::consume_exact_key(input, Modifiers::CTRL, key))
+            {
+                self.action(Action::GoToNumberedBookmark(index), context);
+            }
+        }
     }
 }
 
 impl App {
-    fn keyboard_chord(&mut self, context: &Context) -> bool {
+    fn complete_keyboard_chord(&mut self, context: &Context) -> bool {
         let prefix = self
             .key_prefix
             .filter(|(_, started)| started.elapsed() < Duration::from_secs(2));
@@ -1000,18 +1420,22 @@ impl App {
                 KeyPrefix::Session => &[
                     (Key::C, Action::Connect),
                     (Key::D, Action::Disconnect),
-                    (Key::E, Action::Ping),
+                    (Key::E, Action::Reconnect),
                     (Key::A, Action::Cancel),
                     (Key::T, Action::Commit),
                     (Key::R, Action::Rollback),
                     (Key::O, Action::ReadOnly),
                 ],
                 KeyPrefix::Editor => &[
+                    (Key::C, Action::CopyBookmarks),
+                    (Key::D, Action::DeleteBookmarks),
+                    (Key::X, Action::CutBookmarks),
                     (Key::Q, Action::Duplicate),
                     (Key::F, Action::OpenUnderCursor),
                     (Key::E, Action::Format),
                     (Key::S, Action::Editor(EditorCommand::SortLines)),
                     (Key::J, Action::Editor(EditorCommand::JoinLines)),
+                    (Key::K, Action::Editor(EditorCommand::SplitLine)),
                     (Key::G, Action::Editor(EditorCommand::RemoveBlankLines)),
                     (
                         Key::H,
@@ -1031,17 +1455,53 @@ impl App {
                     (Key::N, Action::Editor(EditorCommand::NormalizeKeywords)),
                     (Key::A, Action::Editor(EditorCommand::Capitalize)),
                     (Key::I, Action::Editor(EditorCommand::InvertCase)),
+                    (Key::OpenBracket, Action::Editor(EditorCommand::ToggleFold)),
+                    (
+                        Key::CloseBracket,
+                        Action::Editor(EditorCommand::ExpandFolds),
+                    ),
                 ],
-                KeyPrefix::Files => &[(Key::R, Action::Reload), (Key::S, Action::Settings)],
+                KeyPrefix::Files => &[
+                    (Key::R, Action::Reload),
+                    (Key::O, Action::RevealFile),
+                    (Key::S, Action::Settings),
+                    (Key::L, Action::ToggleDisplay(DisplayOption::LineNumbers)),
+                    (Key::U, Action::ToggleDisplay(DisplayOption::Ruler)),
+                    (Key::M, Action::ToggleDisplay(DisplayOption::ColumnMarkers)),
+                    (Key::Y, Action::ToggleDisplay(DisplayOption::SyntaxGutter)),
+                    (Key::G, Action::ToggleDisplay(DisplayOption::IndentGuides)),
+                    (Key::I, Action::ToggleDisplay(DisplayOption::VisibleSpaces)),
+                    (Key::B, Action::Editor(EditorCommand::ToggleColumnMode)),
+                    (Key::N, Action::Editor(EditorCommand::SplitEditor)),
+                    (Key::A, Action::About),
+                ],
                 KeyPrefix::Format => &[(Key::E, Action::FormatSettings)],
+                KeyPrefix::Workspace => &[
+                    (Key::A, Action::SaveWorkspaceAs),
+                    (Key::C, Action::CopyWorkspace),
+                    (Key::I, Action::QuickOpen),
+                    (Key::L, Action::ClearWorkspace),
+                    (Key::O, Action::OpenWorkspace),
+                    (Key::Q, Action::QuickSave),
+                    (Key::S, Action::SaveWorkspace),
+                    (Key::T, Action::OpenAutosaved),
+                    (Key::V, Action::PasteWorkspace),
+                ],
             };
             for &(key, action) in commands {
                 let pressed = context.input_mut(|input| {
-                    editor::consume_exact_key(input, Modifiers::NONE, key)
-                        || editor::consume_exact_key(input, Modifiers::CTRL, key)
+                    keymap::consume_chord_key(input, Modifiers::NONE, key)
+                        || keymap::consume_chord_key(input, Modifiers::CTRL, key)
+                        || (matches!(prefix, KeyPrefix::Workspace)
+                            && (keymap::consume_chord_key(input, Modifiers::SHIFT, key)
+                                || keymap::consume_chord_key(
+                                    input,
+                                    Modifiers::CTRL | Modifiers::SHIFT,
+                                    key,
+                                )))
                         || (matches!(prefix, KeyPrefix::Format)
-                            && (editor::consume_exact_key(input, Modifiers::SHIFT, key)
-                                || editor::consume_exact_key(
+                            && (keymap::consume_chord_key(input, Modifiers::SHIFT, key)
+                                || keymap::consume_chord_key(
                                     input,
                                     Modifiers::CTRL | Modifiers::SHIFT,
                                     key,
@@ -1058,6 +1518,13 @@ impl App {
         } else {
             self.key_prefix = None;
         }
+        false
+    }
+
+    fn keyboard_chord(&mut self, context: &Context) -> bool {
+        if self.complete_keyboard_chord(context) {
+            return true;
+        }
         for (key, modifiers, prefix) in [
             (Key::D, Modifiers::CTRL, KeyPrefix::Session),
             (Key::K, Modifiers::CTRL, KeyPrefix::Editor),
@@ -1067,10 +1534,16 @@ impl App {
                 KeyPrefix::Format,
             ),
             (Key::Q, Modifiers::CTRL, KeyPrefix::Files),
+            (
+                Key::W,
+                Modifiers::CTRL | Modifiers::SHIFT,
+                KeyPrefix::Workspace,
+            ),
         ] {
             if context.input_mut(|input| editor::consume_exact_key(input, modifiers, key)) {
                 self.key_prefix = Some((prefix, Instant::now()));
                 context.request_repaint_after(Duration::from_secs(2));
+                self.complete_keyboard_chord(context);
                 return true;
             }
         }
@@ -1080,7 +1553,10 @@ impl App {
 
 impl eframe::App for App {
     fn logic(&mut self, context: &Context, _: &mut eframe::Frame) {
-        self.collect_events();
+        self.collect_events(context);
+        self.collect_connection_password(context);
+        self.collect_source_control();
+        self.collect_print_events(context);
         if let Some(matches) = self
             .file_search
             .as_ref()
@@ -1104,8 +1580,35 @@ impl eframe::App for App {
 }
 
 impl App {
+    fn suspend_background_focus(&mut self, context: &Context) {
+        if !self.dialog_open() {
+            return;
+        }
+        let focused = context.memory(|memory| {
+            memory
+                .top_modal_layer()
+                .is_none()
+                .then(|| memory.focused())
+                .flatten()
+        });
+        if let Some(focused) = focused
+            && context
+                .read_response(focused)
+                .is_none_or(|response| response.layer_id.order < egui::Order::Foreground)
+        {
+            self.dialog_return_focus.get_or_insert(focused);
+            context.memory_mut(|memory| memory.surrender_focus(focused));
+        }
+    }
+
     fn desktop(&mut self, ui: &mut Ui) {
         let context = ui.ctx().clone();
+        if !self.dialog_open()
+            && context.memory(|memory| memory.top_modal_layer().is_none())
+            && let Some(focused) = self.dialog_return_focus.take()
+        {
+            context.memory_mut(|memory| memory.request_focus(focused));
+        }
         ui.painter()
             .rect_filled(ui.max_rect(), 0.0, ui.visuals().extreme_bg_color);
         if context.input(|input| input.viewport().close_requested()) && !self.allow_exit {
@@ -1113,6 +1616,7 @@ impl App {
             self.ask_exit(&context);
         }
         self.shortcuts(&context);
+        self.suspend_background_focus(&context);
         self.receive_workspace_paste(&context);
         let dropped = context.input(|input| {
             input
@@ -1131,18 +1635,26 @@ impl App {
             .resizable(false)
             .frame(bar_frame(ui, 4, 1))
             .show(ui, |ui| self.menu(ui));
-        Panel::top("file-toolbar")
-            .resizable(false)
-            .frame(bar_frame(ui, 4, 2))
-            .show(ui, |ui| self.file_toolbar(ui));
-        Panel::top("session-toolbar")
-            .resizable(false)
-            .frame(bar_frame(ui, 4, 2))
-            .show(ui, |ui| self.toolbar(ui));
-        Panel::bottom("status")
-            .resizable(false)
-            .frame(bar_frame(ui, 7, 2))
-            .show(ui, |ui| self.status(ui));
+        if self.preferences.settings.show_file_toolbar {
+            Panel::top("file-toolbar")
+                .resizable(false)
+                .frame(bar_frame(ui, 4, 2))
+                .show(ui, |ui| self.file_toolbar(ui));
+        }
+        if self.preferences.settings.show_connection_toolbar
+            || self.preferences.settings.show_sql_toolbar
+        {
+            Panel::top("session-toolbar")
+                .resizable(false)
+                .frame(bar_frame(ui, 4, 2))
+                .show(ui, |ui| self.toolbar(ui));
+        }
+        if self.preferences.settings.show_status_bar {
+            Panel::bottom("status")
+                .resizable(false)
+                .frame(bar_frame(ui, 7, 2))
+                .show(ui, |ui| self.status(ui));
+        }
         if self.show_browser {
             Panel::left("browser")
                 .default_size(260.0)
@@ -1163,7 +1675,11 @@ impl App {
         egui::CentralPanel::default()
             .frame(Frame::new().fill(ui.visuals().extreme_bg_color))
             .show(ui, |ui| self.editor_panel(ui));
+        self.suspend_background_focus(&context);
         self.dialogs(&context);
+        if !self.dialog_open() && self.dialog_return_focus.is_some() {
+            context.request_repaint();
+        }
     }
 }
 
@@ -1192,6 +1708,7 @@ impl App {
                     &[
                         ("New", Action::New),
                         ("Open…", Action::Open),
+                        ("Show File Location", Action::RevealFile),
                         ("Reload", Action::Reload),
                         ("Save", Action::Save),
                         ("Save As…", Action::SaveAs),
@@ -1200,6 +1717,9 @@ impl App {
                         ("Close", Action::Close),
                     ],
                 );
+                ui.separator();
+                self.print_menu(ui, PrintTarget::Worksheet);
+                self.menu_entries(ui, &context, &[("Compare Worksheet…", Action::Diff)]);
                 ui.separator();
                 ui.menu_button("Workspace", |ui| {
                     self.menu_entries(
@@ -1220,6 +1740,7 @@ impl App {
                         &[
                             ("Quick Save", Action::QuickSave),
                             ("Open Quick Save…", Action::QuickOpen),
+                            ("Open Autosaved Workspace", Action::OpenAutosaved),
                             ("Copy Workspace", Action::CopyWorkspace),
                             ("Paste Workspace", Action::PasteWorkspace),
                         ],
@@ -1264,12 +1785,33 @@ impl App {
             ui.menu_button("View", |ui| {
                 ui.checkbox(&mut self.show_browser, "Side Panel");
                 ui.checkbox(&mut self.show_results, "Results Panel");
+                ui.menu_button("Code Folding", |ui| {
+                    self.menu_entries(
+                        ui,
+                        &context,
+                        &[
+                            (
+                                "Toggle Fold at Cursor",
+                                Action::Editor(EditorCommand::ToggleFold),
+                            ),
+                            ("Collapse All", Action::Editor(EditorCommand::CollapseFolds)),
+                            ("Expand All", Action::Editor(EditorCommand::ExpandFolds)),
+                        ],
+                    );
+                });
                 let settings = &mut self.preferences.settings;
-                let changed = ui
-                    .checkbox(&mut settings.line_numbers, "Line Numbers")
+                let mut changed = false;
+                for (option, label) in DisplayOption::ITEMS {
+                    changed |= ui.checkbox(option.setting(settings), label).changed();
+                }
+                changed |= ui
+                    .checkbox(&mut settings.show_file_toolbar, "File Toolbar")
                     .changed()
-                    | ui.checkbox(&mut settings.ruler, "Ruler").changed()
-                    | ui.checkbox(&mut settings.column_marker, "Column Markers")
+                    | ui.checkbox(&mut settings.show_sql_toolbar, "SQL Toolbar")
+                        .changed()
+                    | ui.checkbox(&mut settings.show_connection_toolbar, "Connection Toolbar")
+                        .changed()
+                    | ui.checkbox(&mut settings.show_status_bar, "Status Bar")
                         .changed();
                 if changed {
                     self.persist_preferences();
@@ -1301,6 +1843,10 @@ impl App {
                     &context,
                     &[
                         ("Find / Replace…", Action::Find),
+                        ("Find Next", Action::FindNext),
+                        ("Find Previous", Action::FindPrevious),
+                        ("Find Selected", Action::FindSelected(true)),
+                        ("Find Selected Backward", Action::FindSelected(false)),
                         ("Go to Line…", Action::GoTo),
                         ("Find in Files…", Action::FindFiles),
                         ("Find Match", Action::Editor(EditorCommand::FindMatch)),
@@ -1310,8 +1856,30 @@ impl App {
                         ),
                         ("Toggle Bookmark", Action::ToggleBookmark),
                         ("Next Bookmark", Action::NextBookmark),
+                        ("Previous Bookmark", Action::PreviousBookmark),
+                        ("Remove All Bookmarks", Action::ClearBookmarks),
                     ],
-                )
+                );
+                for (title, set) in [
+                    ("Set Numbered Bookmark", true),
+                    ("Go to Numbered Bookmark", false),
+                ] {
+                    ui.menu_button(title, |ui| {
+                        for index in 0..10 {
+                            let action = if set {
+                                Action::SetNumberedBookmark(index)
+                            } else {
+                                Action::GoToNumberedBookmark(index)
+                            };
+                            let label = self.document().sheet.numbered_bookmarks[index]
+                                .map_or_else(
+                                    || index.to_string(),
+                                    |line| format!("{index}   Line {line}"),
+                                );
+                            self.menu_entries(ui, &context, &[(&label, action)]);
+                        }
+                    });
+                }
             });
             ui.menu_button("Text", |ui| {
                 self.menu_entries(
@@ -1325,6 +1893,11 @@ impl App {
                     ],
                 );
                 self.encoding_menu(ui);
+                if let Some(action) =
+                    open_files::line_ending_menu(ui, self.document().sheet.line_ending)
+                {
+                    self.action(action, &context);
+                }
                 self.template_menu(ui);
             });
             ui.menu_button("Text/Format", |ui| {
@@ -1345,6 +1918,7 @@ impl App {
                     &context,
                     &[
                         ("Connect…", Action::Connect),
+                        ("Reconnect", Action::Reconnect),
                         ("Disconnect", Action::Disconnect),
                         ("Test Connection", Action::Ping),
                         ("Commit", Action::Commit),
@@ -1373,7 +1947,9 @@ impl App {
                             },
                             Action::Stats,
                         ),
+                        ("Configure Statistics…", Action::ConfigureStats),
                         ("Cancel", Action::Cancel),
+                        ("Abandon Connection…", Action::AbandonConnection),
                     ],
                 )
             });
@@ -1419,8 +1995,10 @@ impl App {
                     &[
                         ("Refresh Objects", Action::Refresh),
                         ("Extract Schema DDL", Action::Extract),
+                        ("Schema Extraction Settings…", Action::ExtractSettings),
                         ("Table Transformation Helper…", Action::TransformTable),
                         ("Recycle Bin", Action::RecycleBin),
+                        ("Application Launcher…", Action::Launcher),
                         ("Settings…", Action::Settings),
                     ],
                 )
@@ -1447,6 +2025,7 @@ impl App {
                         ("Split", Action::Editor(EditorCommand::SplitEditor)),
                     ],
                 );
+                self.keyboard_menu(ui);
                 ui.separator();
                 let mut active = self.active;
                 for (index, document) in self.documents.iter().enumerate() {
@@ -1509,7 +2088,18 @@ impl App {
                 self.job.is_none()
             }
             Action::Cancel => self.job.is_some(),
-            Action::Reload | Action::Move => self.document().sheet.path.is_some(),
+            Action::Reconnect => self.job.is_none() && self.session.can_reconnect,
+            Action::AbandonConnection => self.job.is_some() || self.session.connection.is_some(),
+            Action::Reload | Action::Move | Action::RevealFile => {
+                self.document().sheet.path.is_some()
+            }
+            Action::OpenAutosaved => self
+                .recovery_file
+                .as_ref()
+                .is_some_and(|file| file.path().is_file()),
+            Action::GoToNumberedBookmark(index) => {
+                self.document().sheet.numbered_bookmarks[index].is_some()
+            }
             Action::CloseOthers => self.documents.len() > 1,
             Action::ArrangeIcons => self.workbook.has_minimized(),
             Action::SwitchWindow(_) => self.documents.len() > 1,
@@ -1576,46 +2166,15 @@ impl App {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 1.0;
-                    for (index, hint, action) in [
-                        (0, "Connect…", Action::Connect),
-                        (1, "Disconnect", Action::Disconnect),
-                        (2, "Test Connection", Action::Ping),
-                    ] {
-                        if self.icons.button(
-                            ui,
-                            Toolbar::Connection,
-                            index,
-                            hint,
-                            self.enabled(action),
-                        ) {
-                            self.action(action, &context);
-                        }
+                    if self.preferences.settings.show_connection_toolbar {
+                        self.connection_toolbar(ui, &context);
                     }
-                    ui.separator();
-                    let description = self
-                        .session
-                        .connection
-                        .as_deref()
-                        .unwrap_or("Not connected");
-                    let response =
-                        ui.add(egui::Button::new(description).min_size(egui::vec2(230.0, 21.0)));
-                    if response
-                        .on_hover_text("Select an Oracle connection")
-                        .clicked()
-                    {
-                        self.action(Action::Connect, &context);
+                    if !self.preferences.settings.show_sql_toolbar {
+                        return;
                     }
-                    ui.separator();
-                    if self.icons.button(
-                        ui,
-                        Toolbar::Connection,
-                        4,
-                        "Read Only",
-                        self.enabled(Action::ReadOnly),
-                    ) {
-                        self.action(Action::ReadOnly, &context);
+                    if self.preferences.settings.show_connection_toolbar {
+                        ui.separator();
                     }
-                    ui.separator();
                     for (index, hint, action) in [
                         (0, "Cancel", Action::Cancel),
                         (1, "Commit", Action::Commit),
@@ -1643,6 +2202,44 @@ impl App {
                     }
                 });
             });
+    }
+
+    fn connection_toolbar(&mut self, ui: &mut Ui, context: &Context) {
+        for (index, hint, action) in [
+            (0, "Connect…", Action::Connect),
+            (1, "Disconnect", Action::Disconnect),
+            (2, "Reconnect", Action::Reconnect),
+        ] {
+            if self
+                .icons
+                .button(ui, Toolbar::Connection, index, hint, self.enabled(action))
+            {
+                self.action(action, context);
+            }
+        }
+        ui.separator();
+        let description = self
+            .session
+            .connection
+            .as_deref()
+            .unwrap_or("Not connected");
+        let response = ui.add(egui::Button::new(description).min_size(egui::vec2(230.0, 21.0)));
+        if response
+            .on_hover_text("Select an Oracle connection")
+            .clicked()
+        {
+            self.action(Action::Connect, context);
+        }
+        ui.separator();
+        if self.icons.button(
+            ui,
+            Toolbar::Connection,
+            4,
+            "Read Only",
+            self.enabled(Action::ReadOnly),
+        ) {
+            self.action(Action::ReadOnly, context);
+        }
     }
 
     fn status(&self, ui: &mut Ui) {
@@ -1682,6 +2279,8 @@ impl App {
                         .small(),
                 );
                 ui.separator();
+                ui.label(self.document().sheet.line_ending.label());
+                ui.separator();
                 ui.label("Oracle");
             });
         });
@@ -1701,20 +2300,113 @@ mod tests {
     }
 
     fn press(app: &mut App, context: &Context, key: Key, modifiers: Modifiers) {
+        shortcut_frame(app, context, vec![key_press(key, modifiers)]);
+    }
+
+    fn key_press(key: Key, modifiers: Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    fn shortcut_frame(app: &mut App, context: &Context, events: Vec<egui::Event>) {
         let raw = egui::RawInput {
-            events: vec![egui::Event::Key {
-                key,
-                physical_key: Some(key),
-                pressed: true,
-                repeat: false,
-                modifiers,
-            }],
+            events,
             ..Default::default()
         };
         context
             .run_ui(raw, |ui| app.shortcuts(ui.ctx()))
             .textures_delta
             .clear();
+    }
+
+    #[test]
+    fn formatting_chords_accept_native_control_flags_and_consume_the_continuation_text() {
+        const SOURCE: &str = "select id from demo;";
+        for source in [
+            None,
+            Some(include_str!("../../assets/classic.keymap")),
+            Some(include_str!("../../assets/classic-microsoft.keymap")),
+        ] {
+            for ctrl in [Modifiers::CTRL, Modifiers::CTRL | Modifiers::COMMAND] {
+                let context = Context::default();
+                let mut app = App::initialize(&context, None, Vec::new());
+                app.keymap = source.map(|source| keymap_settings::load_keymap(source).unwrap().0);
+                app.document_mut().sheet.text = SOURCE.into();
+                shortcut_frame(
+                    &mut app,
+                    &context,
+                    vec![
+                        key_press(Key::K, ctrl | Modifiers::SHIFT),
+                        key_press(Key::E, Modifiers::SHIFT),
+                        egui::Event::Text("E".into()),
+                    ],
+                );
+                assert!(app.format_options.is_some());
+                assert_eq!(app.document().sheet.text, SOURCE);
+                assert!(
+                    !context.input(|input| input.events.contains(&egui::Event::Text("E".into())))
+                );
+
+                app.format_options = None;
+                press(&mut app, &context, Key::K, ctrl);
+                shortcut_frame(
+                    &mut app,
+                    &context,
+                    vec![
+                        key_press(Key::E, Modifiers::NONE),
+                        egui::Event::Text("e".into()),
+                        egui::Event::Text("later input".into()),
+                    ],
+                );
+                assert_eq!(app.document().sheet.text, "select id\nfrom demo;");
+                assert_eq!(
+                    context.input(|input| input.events.clone()),
+                    vec![egui::Event::Text("later input".into())]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn classic_display_chords_update_the_same_settings_as_the_view_menu() {
+        let storage = tempfile::tempdir().unwrap();
+        let modifiers = [Modifiers::CTRL, Modifiers::CTRL | Modifiers::COMMAND];
+        for (index, ctrl) in modifiers.into_iter().enumerate() {
+            let context = Context::default();
+            let path = storage.path().join(index.to_string());
+            std::fs::create_dir(&path).unwrap();
+            let mut app = App::initialize(&context, Some(path.clone()), Vec::new());
+            if index != 0 {
+                let classic = include_str!("../../assets/classic.keymap");
+                app.keymap = Some(keymap_settings::load_keymap(classic).unwrap().0);
+            }
+            for (key, option) in [
+                (Key::L, DisplayOption::LineNumbers),
+                (Key::U, DisplayOption::Ruler),
+                (Key::M, DisplayOption::ColumnMarkers),
+                (Key::Y, DisplayOption::SyntaxGutter),
+                (Key::G, DisplayOption::IndentGuides),
+                (Key::I, DisplayOption::VisibleSpaces),
+            ] {
+                let before = *option.setting(&mut app.preferences.settings);
+                press(&mut app, &context, Key::Q, ctrl);
+                press(&mut app, &context, key, Modifiers::NONE);
+                assert_eq!(*option.setting(&mut app.preferences.settings), !before);
+            }
+            let saved = std::fs::read(path.join("preferences.json")).unwrap();
+            let mut restored: Preferences = serde_json::from_slice(&saved).unwrap();
+            for (option, _) in DisplayOption::ITEMS {
+                assert_eq!(
+                    option.setting(&mut restored.settings),
+                    option.setting(&mut app.preferences.settings)
+                );
+            }
+        }
     }
 
     #[test]
@@ -1768,5 +2460,29 @@ mod tests {
         );
         assert_eq!(app.document().sheet.text, sql);
         assert!(!app.document().sheet.modified);
+    }
+
+    #[test]
+    fn classic_numbered_bookmarks_and_result_tabs_use_their_shortcuts() {
+        let context = Context::default();
+        let mut app = App::initialize(&context, None, Vec::new());
+        let source = "select 1 from dual;\nselect 2 from dual;";
+        app.new_document(source.into(), None);
+        let line = source.find('\n').unwrap() + 1;
+        app.document_mut().editor.select_bytes(source, line..line);
+        press(
+            &mut app,
+            &context,
+            Key::Num9,
+            control_key() | Modifiers::SHIFT,
+        );
+        assert_eq!(app.document().sheet.numbered_bookmarks[9], Some(2));
+        app.document_mut().editor.select_bytes(source, 0..0);
+        press(&mut app, &context, Key::Num9, control_key());
+        assert_eq!(app.document().editor.goto, Some(2));
+        press(&mut app, &context, Key::F7, Modifiers::NONE);
+        assert!(app.document().results.tab == ResultTab::Statistics);
+        press(&mut app, &context, Key::F7, Modifiers::SHIFT);
+        assert!(app.document().results.tab == ResultTab::Query);
     }
 }

@@ -1,7 +1,11 @@
-use std::{error::Error, time::Duration};
+use std::{
+    error::Error,
+    time::{Duration, Instant},
+};
 
 use sqltools_rust::oracle::{
-    Bind, BindType, Cell, Credentials, Event, Grid, ObjectDetails, ObjectRef, Profile, SessionInfo,
+    Bind, BindType, Cell, Credentials, DdlOptions, Event, Grid, Identifier, ObjectAdministration,
+    ObjectDetails, ObjectName, ObjectRef, ObjectResolution, Profile, ResolvedTarget, SessionInfo,
     Task, Transaction, Worker,
 };
 use sqltools_rust::script::{TokenKind, tokens};
@@ -18,6 +22,10 @@ fn invoke(worker: &Worker, task: Task) -> Result<Vec<Event>, Box<dyn Error>> {
             Event::Finished => return error.map_or(Ok(events), Err),
             Event::Error { line, message } => {
                 error.get_or_insert_with(|| format!("Worksheet line {line:?}: {message}").into());
+            }
+            Event::Substitution { .. } | Event::ConnectionPrompt { .. } => {
+                worker.cancel();
+                error.get_or_insert_with(|| "Worksheet requested unexpected input".into());
             }
             event => events.push(event),
         }
@@ -60,17 +68,25 @@ fn status(events: &[Event]) -> Result<&SessionInfo, Box<dyn Error>> {
 
 fn ddl_tokens(worker: &Worker, object: ObjectRef) -> Result<Vec<String>, Box<dyn Error>> {
     let events = invoke(worker, Task::Ddl(vec![object]))?;
-    let ddl = events
+    let ddl = ddl_text(&events)?;
+    Ok(significant_ddl_tokens(ddl))
+}
+
+fn ddl_text(events: &[Event]) -> Result<&str, Box<dyn Error>> {
+    events
         .iter()
         .find_map(|event| match event {
             Event::Ddl { text, .. } => Some(text.as_str()),
             _ => None,
         })
-        .ok_or("Object DDL was absent")?;
-    Ok(tokens(ddl)
+        .ok_or_else(|| "Object DDL was absent".into())
+}
+
+fn significant_ddl_tokens(ddl: &str) -> Vec<String> {
+    tokens(ddl)
         .filter(|token| !matches!(token.kind, TokenKind::Whitespace | TokenKind::Comment))
         .map(|token| ddl[token.bytes].trim_matches('"').to_ascii_uppercase())
-        .collect())
+        .collect()
 }
 
 #[test]
@@ -158,7 +174,73 @@ fn substitution_resumes_same_script_and_cancellation_releases_the_worker()
     Ok(())
 }
 
-fn connected_worker() -> Result<Worker, Box<dyn Error>> {
+#[test]
+fn legacy_script_commands_skip_unsupported_lines_and_render_scalar_binds()
+-> Result<(), Box<dyn Error>> {
+    let worker = Worker::start(|| {})?;
+    let events = run(
+        &worker,
+        "SPOOL scratch.txt\n@@local_child.sql\nWHENEVER SQLERROR EXIT\nDESCRIBE table_name\nSET HEAD OFF\nVAR letter CHAR(2)\nVAR amount BINARY_DOUBLE\nVAR day DATE\nVAR document CLOB\nPRINT letter\nPROMPT continued",
+        2,
+    )?;
+    let outputs: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Output(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        outputs
+            == [
+                "SPOOL is unsupported. Skipped.",
+                "@ is unsupported. Skipped.",
+                "WHENEVER is unsupported. Skipped.",
+                "DESCRIBE is unsupported. Skipped.",
+                "SET is unsupported. Skipped.",
+                "continued"
+            ]
+    );
+    let printed = grid(&events)?;
+    assert!(printed.title == "PRINT LETTER");
+    assert!(printed.columns[0].data_type == "CHAR" && printed.rows[0][0] == Cell::Null);
+    assert!(events.iter().any(|event| matches!(event, Event::Bindings(binds) if binds.iter().any(|(name, bind)| name == "LETTER" && bind.kind == BindType::Char && bind.length == Some(2)))));
+    let invalid = run(&worker, "VARIABLE too_long VARCHAR2(4001)", 2)
+        .err()
+        .ok_or("Oversized declaration succeeded")?;
+    assert!(invalid.to_string().contains("between 1 and 4000"));
+    Ok(())
+}
+
+#[test]
+fn cancelling_an_interactive_connect_stops_the_script() -> Result<(), Box<dyn Error>> {
+    let worker = Worker::start(|| {})?;
+    assert!(worker.submit(
+        worksheet("CONNECT -- choose connection\nPROMPT cannot execute", 7, 1),
+        4
+    ));
+    let wait = Duration::from_secs(5);
+    let (id, prompt) = worker.events.recv_timeout(wait)?;
+    assert_eq!(id, 4);
+    assert!(matches!(prompt, Event::ConnectionPrompt { line: 7 }));
+    assert!(!worker.provide_substitution(String::new()));
+    worker.cancel();
+    let mut cancelled = false;
+    loop {
+        let (id, event) = worker.events.recv_timeout(wait)?;
+        assert_eq!(id, 4);
+        match event {
+            Event::Error { line, .. } => cancelled = line == Some(7),
+            Event::Finished => break,
+            Event::Output(_) => return Err("Script continued after connection cancellation".into()),
+            _ => {}
+        }
+    }
+    assert!(cancelled);
+    Ok(())
+}
+
+fn fixture_credentials() -> Result<Credentials, Box<dyn Error>> {
     let port = std::env::var("SQLTOOLS_TEST_PORT")?.parse()?;
     let password = Zeroizing::new(std::env::var("SQLTOOLS_TEST_PASSWORD")?);
     let profile = Profile {
@@ -167,17 +249,363 @@ fn connected_worker() -> Result<Worker, Box<dyn Error>> {
         port,
         ..Default::default()
     };
+    Ok(Credentials { profile, password })
+}
+
+fn connected_worker() -> Result<Worker, Box<dyn Error>> {
     let worker = Worker::start(|| {})?;
     let session = invoke(
         &worker,
         Task::Connect {
-            credentials: Credentials { profile, password },
+            credentials: fixture_credentials()?,
             timeout: 20,
             dbms_output: false,
         },
     )?;
     assert_eq!(status(&session)?.schema, "SQLTOOLS_TEST");
     Ok(worker)
+}
+
+#[test]
+#[ignore = "requires a disposable Oracle Free database"]
+fn reconnect_preserves_a_session_on_candidate_failure_and_opens_a_fresh_session()
+-> Result<(), Box<dyn Error>> {
+    let observer = connected_worker()?;
+    run(&observer, "ALTER SESSION SET DDL_LOCK_TIMEOUT = 10;", 5)?;
+    let suffix = uuid::Uuid::new_v4().simple().to_string()[..12].to_ascii_uppercase();
+    let table = format!("ST_RECONNECT_{suffix}");
+    let fixtures = [(
+        format!("CREATE TABLE {table} (id NUMBER);"),
+        format!("DROP TABLE {table} PURGE;"),
+    )];
+    let (
+        rejected_login,
+        pending_error,
+        retained,
+        kept_cursor,
+        retained_locks,
+        fresh_identity,
+        cursor_closed,
+        forgets_when_disconnected,
+    ) = with_fixtures(&observer, &fixtures, || {
+        run(
+            &observer,
+            &format!("INSERT INTO {table} VALUES (1);\nCOMMIT;"),
+            5,
+        )?;
+        let worker = connected_worker()?;
+        let generation = status(&invoke(&worker, Task::Ping)?)?.generation;
+        let sid = || -> Result<String, Box<dyn Error>> {
+            let events = run(
+                &worker,
+                "SELECT SYS_CONTEXT('USERENV', 'SID') FROM SYS.DUAL;",
+                1,
+            )?;
+            Ok(grid(&events)?.rows[0][0].text().into())
+        };
+        let old_sid = sid()?;
+        let pending = run(
+            &worker,
+            &format!(
+                "INSERT INTO {table} VALUES (9);\nSELECT LEVEL FROM SYS.DUAL CONNECT BY LEVEL <= 5;"
+            ),
+            1,
+        )?;
+        let cursor = grid(&pending)?.more.ok_or("Expected a pending cursor")?;
+        let pending_error = invoke(&worker, Task::Reconnect)
+            .err()
+            .ok_or("Reconnect accepted pending work")?;
+        let mut wrong = fixture_credentials()?;
+        wrong.password.push_str("-incorrect-fixture");
+        let failed = invoke(
+            &worker,
+            Task::Connect {
+                credentials: wrong,
+                timeout: 1,
+                dbms_output: true,
+            },
+        );
+        let after_error = invoke(&worker, Task::Ping)?;
+        let unchanged = status(&after_error)?;
+        let retained = unchanged.generation == generation
+            && unchanged.pending_transaction
+            && unchanged.can_reconnect;
+        let more = invoke(&worker, Task::Fetch { cursor, rows: 1 })?;
+        let kept_cursor = grid(&more)?.rows[0][0].text() == "2";
+        invoke(&worker, Task::Transaction(Transaction::Rollback))?;
+        let locked = run(
+            &worker,
+            &format!("SELECT id FROM {table} WHERE id = 1 FOR UPDATE;"),
+            1,
+        )?;
+        let retained_locks =
+            status(&locked)?.pending_transaction && invoke(&worker, Task::Reconnect).is_err();
+        invoke(&worker, Task::Transaction(Transaction::Rollback))?;
+        invoke(&worker, Task::DbmsOutput(true))?;
+        invoke(&worker, Task::ReadOnly(true))?;
+        let open_cursor = run(
+            &worker,
+            "SELECT LEVEL FROM SYS.DUAL CONNECT BY LEVEL <= 5;",
+            1,
+        )?;
+        let open_cursor = grid(&open_cursor)?
+            .more
+            .ok_or("Expected a cursor before reconnect")?;
+        let replaced = invoke(&worker, Task::Reconnect)?;
+        let fresh = status(&replaced)?;
+        let fresh_identity = fresh.generation != generation
+            && fresh.can_reconnect
+            && fresh.cursors.is_empty()
+            && fresh.dbms_output
+            && fresh.read_only
+            && !fresh.pending_transaction
+            && sid()? != old_sid;
+        let cursor_closed = invoke(
+            &worker,
+            Task::Fetch {
+                cursor: open_cursor,
+                rows: 1,
+            },
+        )
+        .is_err();
+        let disconnected = invoke(&worker, Task::Disconnect)?;
+        let forgets_when_disconnected =
+            !status(&disconnected)?.can_reconnect && invoke(&worker, Task::Reconnect).is_err();
+        Ok((
+            failed.is_err(),
+            pending_error.to_string(),
+            retained,
+            kept_cursor,
+            retained_locks,
+            fresh_identity,
+            cursor_closed,
+            forgets_when_disconnected,
+        ))
+    })?;
+    assert!(
+        rejected_login,
+        "Fixture should reject the incorrect credentials"
+    );
+    assert!(pending_error.contains("Commit or roll back"));
+    assert!(
+        retained && kept_cursor,
+        "Failed candidate altered the live connection or cursor"
+    );
+    assert!(
+        retained_locks,
+        "Reconnect discarded an open SELECT FOR UPDATE transaction"
+    );
+    assert!(
+        fresh_identity && cursor_closed,
+        "Reconnect reused state from the previous session"
+    );
+    assert!(
+        forgets_when_disconnected,
+        "Explicit Disconnect retained the reconnect credentials"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a disposable Oracle Free database"]
+fn worksheet_fetch_window_keeps_page_boundaries_and_select_output() -> Result<(), Box<dyn Error>> {
+    let worker = connected_worker()?;
+    let stats_available = std::env::var("SQLTOOLS_TEST_STATS_AVAILABLE").as_deref() == Ok("1");
+    if stats_available {
+        invoke(
+            &worker,
+            Task::Run {
+                source: "SELECT 1 FROM SYS.DUAL".into(),
+                start_line: 1,
+                rows: 1,
+                statistics: true,
+                halt_on_error: true,
+            },
+        )?;
+    }
+    let started = Instant::now();
+    let first = invoke(
+        &worker,
+        Task::Run {
+            source: "SELECT LEVEL FROM SYS.DUAL CONNECT BY LEVEL <= 1101".into(),
+            start_line: 1,
+            rows: 1_000,
+            statistics: stats_available,
+            halt_on_error: true,
+        },
+    )?;
+    let elapsed = started.elapsed();
+    let first_page = grid(&first)?;
+    assert!(first_page.rows.len() == 1_000 && first_page.rows[999][0].text() == "1000");
+    if stats_available {
+        let roundtrips = first
+            .iter()
+            .find_map(|event| match event {
+                Event::Statistics(grid) => grid
+                    .rows
+                    .iter()
+                    .find(|row| row[0].text() == "SQL*Net roundtrips to/from client"),
+                _ => None,
+            })
+            .ok_or("Round-trip counter was absent")?[1]
+            .text()
+            .parse::<u32>()?;
+        if std::env::var("SQLTOOLS_TEST_REPORT_TIMINGS").as_deref() == Ok("1") {
+            eprintln!(
+                "Fixture 1,000-row first page: {roundtrips} Oracle round trips, {} ms elapsed",
+                elapsed.as_millis()
+            );
+        }
+        assert!(
+            (1..=6).contains(&roundtrips),
+            "Numeric result required an unexpected number of Oracle round trips"
+        );
+    }
+    let remaining = invoke(
+        &worker,
+        Task::Fetch {
+            cursor: first_page.more.ok_or("Next result page was absent")?,
+            rows: 1_000,
+        },
+    )?;
+    let remaining = grid(&remaining)?;
+    assert!(
+        remaining.rows.len() == 101
+            && remaining.more.is_none()
+            && remaining.rows[0][0].text() == "1001"
+    );
+
+    let suffix = uuid::Uuid::new_v4().simple().to_string()[..12].to_ascii_uppercase();
+    let function = format!("ST_SELECT_OUT_{suffix}");
+    let fixtures = [(
+        format!(
+            "CREATE FUNCTION {function} RETURN NUMBER AS BEGIN SYS.DBMS_OUTPUT.PUT_LINE('fixture select output'); RETURN 1; END;\n/"
+        ),
+        format!("DROP FUNCTION {function};"),
+    )];
+    let result = with_fixtures(&worker, &fixtures, || {
+        invoke(&worker, Task::DbmsOutput(true))?;
+        run(&worker, &format!("SELECT {function}() FROM SYS.DUAL;"), 1)
+    })?;
+    assert!(result.iter().any(
+        |event| matches!(event, Event::Output(text) if text.contains("fixture select output"))
+    ));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a disposable Oracle Free database"]
+fn interactive_connect_resumes_the_same_typed_bind_script() -> Result<(), Box<dyn Error>> {
+    let worker = Worker::start(|| {})?;
+    assert!(worker.submit(worksheet("CONN\nVAR completion BINARY_DOUBLE\nVAR started DATE\nVAR payload CLOB\nBEGIN\n :completion := 1.25;\n :started := DATE '2026-01-02';\n :payload := TO_CLOB('payload');\nEND;\n/\nPRINT completion\nPRINT started\nPRINT payload", 1, 4), 5));
+    let wait = Duration::from_secs(30);
+    let (id, prompt) = worker.events.recv_timeout(wait)?;
+    assert_eq!(id, 5);
+    assert!(matches!(prompt, Event::ConnectionPrompt { line: 1 }));
+    assert!(worker.provide_connection(fixture_credentials()?, 20, false));
+    let mut printed = Vec::new();
+    loop {
+        let (id, event) = worker.events.recv_timeout(wait)?;
+        assert_eq!(id, 5);
+        match event {
+            Event::Grid(grid) => printed.push(grid),
+            Event::Error { line, message } => {
+                return Err(format!("Typed bind worksheet line {line:?}: {message}").into());
+            }
+            Event::Finished => break,
+            _ => {}
+        }
+    }
+    assert!(printed.len() == 3);
+    assert!(printed[0].rows[0][0] == Cell::Number("1.25".into()));
+    assert!(printed[1].rows[0][0].text().starts_with("2026-01-02"));
+    assert!(printed[2].rows[0][0].text() == "payload");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a disposable Oracle Free database"]
+fn session_statistics_have_calibrated_totals_and_never_cross_connections()
+-> Result<(), Box<dyn Error>> {
+    let worker = connected_worker()?;
+    let measure = |source: &str| Task::Run {
+        source: source.into(),
+        start_line: 1,
+        rows: 1,
+        statistics: true,
+        halt_on_error: true,
+    };
+    let events = invoke(&worker, measure("SELECT 1 FROM SYS.DUAL;"))?;
+    let statistics = |events: Vec<Event>| {
+        events.into_iter().find_map(|event| match event {
+            Event::Statistics(grid) => Some(grid),
+            _ => None,
+        })
+    };
+    let has_access_warning = events.iter().any(|event| {
+        matches!(event, Event::Output(message)
+        if message == "Session statistics require access to V$MYSTAT and V$STATNAME.")
+    });
+    let first = statistics(events);
+    match std::env::var("SQLTOOLS_TEST_STATS_AVAILABLE").as_deref() {
+        Ok("1") => assert!(
+            first.is_some(),
+            "Fixture expected permission to read Oracle counters"
+        ),
+        Ok("0") => assert!(
+            has_access_warning,
+            "Fixture expected a missing-permission warning"
+        ),
+        _ => {}
+    }
+    let Some(first) = first else {
+        assert!(
+            has_access_warning,
+            "Absent statistics should report missing privileges"
+        );
+        return Ok(());
+    };
+    assert!(
+        first
+            .columns
+            .iter()
+            .map(|column| column.name.as_str())
+            .collect::<Vec<_>>()
+            == ["Statistic", "Change", "Total"]
+    );
+    assert!(
+        first
+            .rows
+            .iter()
+            .any(|row| row[0].text() == "SQL*Net roundtrips to/from client"
+                && matches!(row[2], Cell::Number(_)))
+    );
+    assert!(first.rows.iter().any(|row| row[1].text() == "0"));
+
+    assert!(worker.submit(measure("CONNECT\nSELECT 2 FROM SYS.DUAL;"), 5));
+    let wait = Duration::from_secs(30);
+    assert!(matches!(
+        worker.events.recv_timeout(wait)?.1,
+        Event::ConnectionPrompt { .. }
+    ));
+    assert!(worker.provide_connection(fixture_credentials()?, 20, false));
+    loop {
+        let (_, event) = worker.events.recv_timeout(wait)?;
+        match event {
+            Event::Statistics(_) => {
+                return Err("Statistics included counters from two Oracle connections".into());
+            }
+            Event::Error { message, .. } => return Err(message.into()),
+            Event::Finished => break,
+            _ => {}
+        }
+    }
+    let after = invoke(&worker, measure("SELECT 3 FROM SYS.DUAL;"))?;
+    assert!(
+        statistics(after).is_some(),
+        "Replacement session must collect its own counters"
+    );
+    Ok(())
 }
 
 fn test_object(name: &str, kind: &str) -> ObjectRef {
@@ -197,6 +625,59 @@ fn describe(worker: &Worker, object: ObjectRef) -> Result<ObjectDetails, Box<dyn
             _ => None,
         })
         .ok_or_else(|| "Object details were absent".into())
+}
+
+fn resolve_name(
+    worker: &Worker,
+    request: ObjectName,
+) -> Result<Option<ObjectResolution>, Box<dyn Error>> {
+    invoke(
+        worker,
+        Task::ResolveObject {
+            name: request.clone(),
+        },
+    )?
+    .into_iter()
+    .find_map(|event| match event {
+        Event::ResolvedObject { name, resolution } if name == request => Some(resolution),
+        _ => None,
+    })
+    .ok_or_else(|| "Object resolution event was absent".into())
+}
+
+fn prepare_administration(
+    worker: &Worker,
+    action: ObjectAdministration,
+    objects: Vec<ObjectRef>,
+) -> Result<String, Box<dyn Error>> {
+    invoke(
+        worker,
+        Task::PrepareObjectAdministration { action, objects },
+    )?
+    .into_iter()
+    .find_map(|event| match event {
+        Event::Ddl { text, .. } => Some(text),
+        _ => None,
+    })
+    .ok_or_else(|| "Object administration draft was absent".into())
+}
+
+fn object_columns(worker: &Worker, object: &ObjectRef) -> Result<Vec<String>, Box<dyn Error>> {
+    invoke(
+        worker,
+        Task::ObjectColumns {
+            object: object.clone(),
+        },
+    )?
+    .into_iter()
+    .find_map(|event| match event {
+        Event::ObjectColumns {
+            object: resolved,
+            columns,
+        } if &resolved == object => Some(columns),
+        _ => None,
+    })
+    .ok_or_else(|| "Object column event was absent".into())
 }
 
 fn section<'a>(details: &'a ObjectDetails, title: &str) -> Result<&'a Grid, Box<dyn Error>> {
@@ -240,6 +721,329 @@ fn with_fixtures<T>(
 }
 
 #[test]
+#[ignore = "requires a disposable Oracle Free database"]
+fn schema_ddl_respects_dependencies_and_preserves_explicit_metadata() -> Result<(), Box<dyn Error>>
+{
+    let worker = connected_worker()?;
+    let suffix = uuid::Uuid::new_v4().simple().to_string()[..12].to_ascii_uppercase();
+    let parent = format!("ST_DDL_PARENT_{suffix}");
+    let child = format!("ST_DDL_CHILD_{suffix}");
+    let view = format!("ST_DDL_VIEW_{suffix}");
+    let next_view = format!("ST_DDL_NEXT_{suffix}");
+    let type_name = format!("ST_DDL_TYPE_{suffix}");
+    let local_index = format!("ST_DDL_LOCAL_{suffix}");
+    let fixtures = [
+        (
+            format!(
+                "CREATE TABLE {parent} (id NUMBER PRIMARY KEY, label VARCHAR2(30)) PARTITION BY RANGE (id) (PARTITION p_low VALUES LESS THAN (5), PARTITION p_high VALUES LESS THAN (MAXVALUE));"
+            ),
+            format!("DROP TABLE {parent} PURGE;"),
+        ),
+        (
+            format!("CREATE TABLE {child} (parent_id NUMBER REFERENCES {parent}(id));"),
+            format!("DROP TABLE {child} PURGE;"),
+        ),
+        (
+            format!(
+                "CREATE INDEX {local_index} ON {parent}(label) LOCAL (PARTITION li_low, PARTITION li_high);"
+            ),
+            format!("DROP INDEX {local_index};"),
+        ),
+        (
+            format!("CREATE VIEW {view} AS SELECT id FROM {parent};"),
+            format!("DROP VIEW {view};"),
+        ),
+        (
+            format!("CREATE VIEW {next_view} AS SELECT id FROM {view};"),
+            format!("DROP VIEW {next_view};"),
+        ),
+        (
+            format!("CREATE TYPE {type_name} AUTHID CURRENT_USER AS OBJECT (id NUMBER);"),
+            format!("DROP TYPE {type_name};"),
+        ),
+    ];
+    let (selection, original_index, raw_type) = with_fixtures(&worker, &fixtures, || {
+        let metadata = format!(
+            "COMMENT ON TABLE {parent} IS 'owner''s fixture';\nCOMMENT ON COLUMN {parent}.label IS 'label comment';\nGRANT SELECT ON {parent} TO PUBLIC;\nGRANT UPDATE (label) ON {parent} TO PUBLIC;"
+        );
+        run(&worker, &metadata, 5)?;
+        let objects = vec![
+            test_object(&next_view, "VIEW"),
+            test_object(&view, "VIEW"),
+            test_object(&local_index, "INDEX"),
+            test_object(&child, "TABLE"),
+            test_object(&type_name, "TYPE"),
+            test_object(&parent, "TABLE"),
+        ];
+        let selection = invoke(
+            &worker,
+            Task::DdlWithOptions {
+                objects,
+                options: DdlOptions {
+                    omit_local_index_partitions: true,
+                    ..DdlOptions::default()
+                },
+            },
+        )?;
+        Ok((
+            ddl_text(&selection)?.to_owned(),
+            ddl_tokens(&worker, test_object(&local_index, "INDEX"))?,
+            ddl_tokens(&worker, test_object(&type_name, "TYPE"))?,
+        ))
+    })?;
+    let tokens = significant_ddl_tokens(&selection);
+    let position = |kind, name| {
+        tokens
+            .windows(4)
+            .position(|span| span == [kind, "SQLTOOLS_TEST", ".", name])
+            .ok_or("Creation statement was missing from schema extraction")
+    };
+    let parent_position = position("TABLE", &parent)?;
+    assert!(parent_position < position("TABLE", &child)?);
+    assert!(parent_position < position("INDEX", &local_index)?);
+    assert!(parent_position < position("VIEW", &view)?);
+    assert!(position("VIEW", &view)? < position("VIEW", &next_view)?);
+    assert!(original_index.iter().any(|token| token == "LI_LOW"));
+    assert!(tokens.iter().any(|token| token == "LOCAL"));
+    assert!(!tokens.iter().any(|token| token == "LI_LOW"));
+    assert!(
+        raw_type
+            .windows(2)
+            .any(|window| window == ["AUTHID", "CURRENT_USER"])
+    );
+    assert!(
+        tokens
+            .windows(2)
+            .any(|window| window == ["AUTHID", "CURRENT_USER"])
+    );
+    assert!(selection.contains("'owner''s fixture'") && selection.contains("'label comment'"));
+    assert!(
+        tokens
+            .windows(3)
+            .any(|window| window == ["GRANT", "SELECT", "ON"])
+    );
+    assert!(
+        tokens
+            .windows(4)
+            .any(|window| window == ["GRANT", "UPDATE", "(", "LABEL"])
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a disposable Oracle Free database"]
+fn prepares_and_runs_constraint_trigger_and_package_administration() -> Result<(), Box<dyn Error>> {
+    use ObjectAdministration::{Compile, Disable, Drop, Enable};
+
+    let worker = connected_worker()?;
+    let suffix = uuid::Uuid::new_v4().simple().to_string()[..12].to_ascii_uppercase();
+    let table = format!("ST_ADMIN_{suffix}");
+    let constraint_prefix = format!("Check_{suffix}");
+    let constraint = format!("{constraint_prefix}&Follow");
+    let trigger = format!("ST_TRIGGER_{suffix}");
+    let package = format!("ST_PACKAGE_{suffix}");
+    let fixtures = [
+        (
+            format!(
+                "CREATE TABLE {table} (amount NUMBER, CONSTRAINT \"{constraint}\" CHECK (amount >= 0));"
+            ),
+            format!("DROP TABLE {table} PURGE;"),
+        ),
+        (
+            format!(
+                "CREATE TRIGGER {trigger} BEFORE INSERT ON {table} FOR EACH ROW\nBEGIN NULL; END;\n/"
+            ),
+            format!("DROP TRIGGER {trigger};"),
+        ),
+        (
+            format!("CREATE PACKAGE {package} AS FUNCTION get_amount RETURN NUMBER; END;\n/"),
+            format!("DROP PACKAGE {package};"),
+        ),
+        (
+            format!(
+                "CREATE PACKAGE BODY {package} AS FUNCTION get_amount RETURN NUMBER IS\nBEGIN RETURN 1; END; END;\n/"
+            ),
+            format!("DROP PACKAGE BODY {package};"),
+        ),
+    ];
+    let selected = || {
+        vec![
+            test_object(&trigger, "TRIGGER"),
+            test_object(&constraint, "CONSTRAINT"),
+        ]
+    };
+    let states = || -> Result<(String, String), Box<dyn Error>> {
+        let events = run(&worker, &format!("SELECT
+            (SELECT status FROM SYS.ALL_TRIGGERS WHERE owner = USER AND trigger_name = '{trigger}'),
+            (SELECT status FROM SYS.ALL_CONSTRAINTS WHERE owner = USER AND constraint_name = ('{constraint_prefix}' || CHR(38) || 'Follow'))
+            FROM SYS.DUAL;"), 5)?;
+        let row = grid(&events)?
+            .rows
+            .first()
+            .ok_or("Object states were absent")?;
+        Ok((row[0].text().to_owned(), row[1].text().to_owned()))
+    };
+    let apply = |source| {
+        invoke(
+            &worker,
+            Task::RunObjectAdministration {
+                source,
+                rows: 5,
+                statistics: false,
+            },
+        )
+    };
+    let (untouched, disabled, enabled, dropped, body, substitution) =
+        with_fixtures(&worker, &fixtures, || {
+            invoke(&worker, Task::SetSubstitution(true))?;
+            let disable = prepare_administration(&worker, Disable, selected())?;
+            let untouched = states()?;
+            let applied = apply(disable)?;
+            let substitution = status(&applied)?.substitution;
+            let disabled = states()?;
+            let enable = prepare_administration(&worker, Enable, selected())?;
+            apply(enable)?;
+            let enabled = states()?;
+            let compile = prepare_administration(
+                &worker,
+                Compile,
+                vec![test_object(&package, "PACKAGE BODY")],
+            )?;
+            apply(compile)?;
+            let body = run(
+                &worker,
+                &format!("SELECT {package}.get_amount() FROM SYS.DUAL;"),
+                5,
+            )?;
+            let drop_constraint = prepare_administration(
+                &worker,
+                Drop,
+                vec![test_object(&constraint, "CONSTRAINT")],
+            )?;
+            apply(drop_constraint)?;
+            let dropped = states()?;
+            let body = grid(&body)?
+                .rows
+                .first()
+                .and_then(|row| row.first())
+                .ok_or("Package return value was absent")?
+                .text()
+                .to_owned();
+            Ok((untouched, disabled, enabled, dropped, body, substitution))
+        })?;
+    assert!(
+        untouched.0 == "ENABLED" && untouched.1 == "ENABLED",
+        "Drafting changed object state"
+    );
+    assert!(disabled.0 == "DISABLED" && disabled.1 == "DISABLED");
+    assert!(enabled == untouched);
+    assert!(dropped.0 == "ENABLED" && dropped.1 == "NULL");
+    assert!(body == "1");
+    assert!(
+        substitution,
+        "Object administration changed the worksheet DEFINE setting"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a disposable Oracle Free database"]
+fn cancel_keeps_transaction_and_abandon_releases_it() -> Result<(), Box<dyn Error>> {
+    let observer = connected_worker()?;
+    run(&observer, "ALTER SESSION SET DDL_LOCK_TIMEOUT = 10;", 5)?;
+    let suffix = uuid::Uuid::new_v4().simple().to_string()[..12].to_ascii_uppercase();
+    let table = format!("ST_ABANDON_{suffix}");
+    let fixtures = [(
+        format!("CREATE TABLE {table} (value NUMBER);"),
+        format!("DROP TABLE {table} PURGE;"),
+    )];
+    let (kept, closed, count) = with_fixtures(&observer, &fixtures, || {
+        let mut worker = connected_worker()?;
+        let events = run(
+            &worker,
+            &format!(
+                "INSERT INTO {table} (value) VALUES (7);\nSELECT LEVEL FROM SYS.DUAL CONNECT BY LEVEL <= 5;"
+            ),
+            1,
+        )?;
+        let info = status(&events)?;
+        if !info.pending_transaction || info.cursors.is_empty() {
+            return Err("Fixture did not open a cursor and pending transaction".into());
+        }
+        invoke(&worker, Task::SetSubstitution(true))?;
+
+        let wait = Duration::from_secs(5);
+        let pending = |worker: &Worker| -> Result<(), Box<dyn Error>> {
+            if !worker.submit(
+                worksheet("PROMPT &value\nPROMPT cannot execute after cancel", 1, 5),
+                2,
+            ) {
+                return Err("Worker did not admit the test worksheet".into());
+            }
+            let (id, event) = worker.events.recv_timeout(wait)?;
+            if id != 2 || !matches!(event, Event::Substitution { .. }) {
+                return Err("Worker did not ask for the substitution variable".into());
+            }
+            Ok(())
+        };
+        pending(&worker)?;
+        worker.cancel();
+        let mut cancelled = false;
+        let mut retained = false;
+        loop {
+            let (id, event) = worker.events.recv_timeout(wait)?;
+            if id != 2 {
+                return Err("Unexpected worksheet event".into());
+            }
+            match event {
+                Event::Error { .. } => cancelled = true,
+                Event::Status(info) => {
+                    retained = info.connection.is_some()
+                        && info.pending_transaction
+                        && !info.cursors.is_empty();
+                }
+                Event::Finished => break,
+                Event::Bindings(_) => {}
+                _ => return Err("Cancelled worksheet emitted an unexpected event".into()),
+            }
+        }
+
+        pending(&worker)?;
+        worker.abandon(|| {})?;
+        let replacement = run(&worker, "PROMPT replacement session", 1)?;
+        let info = status(&replacement)?;
+        let closed =
+            info.connection.is_none() && !info.pending_transaction && info.cursors.is_empty();
+
+        run(
+            &observer,
+            &format!("LOCK TABLE {table} IN EXCLUSIVE MODE WAIT 10;"),
+            5,
+        )?;
+        let result = run(&observer, &format!("SELECT COUNT(*) FROM {table};"), 5);
+        invoke(&observer, Task::Transaction(Transaction::Rollback))?;
+        let count = grid(&result?)?
+            .rows
+            .first()
+            .and_then(|row| row.first())
+            .ok_or("Row count was absent")?
+            .text()
+            .to_owned();
+        Ok((cancelled && retained, closed, count))
+    })?;
+    assert!(
+        kept,
+        "Normal cancellation lost the session, cursor, or transaction"
+    );
+    assert!(
+        closed,
+        "Abandon did not clear connection, cursor, and transaction state"
+    );
+    assert!(count == "0", "Abandoned insert was not rolled back");
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires the disposable Oracle Free service configured in GitHub Actions"]
 fn worksheet_session() -> Result<(), Box<dyn Error>> {
     let worker = connected_worker()?;
@@ -258,7 +1062,8 @@ fn worksheet_session() -> Result<(), Box<dyn Error>> {
         "N".into(),
         Bind {
             kind: BindType::Number,
-            text: Some(number.into())
+            text: Some(number.into()),
+            length: None,
         }
     ));
     let result = run(
@@ -297,6 +1102,8 @@ fn worksheet_session() -> Result<(), Box<dyn Error>> {
             .any(|event| matches!(event, Event::Output(text) if text.contains("worksheet output")))
     );
     assert!(output.iter().any(|event| matches!(event, Event::Bindings(binds) if binds.iter().any(|(name, value)| name == "VALUE" && value.text.as_deref() == Some("42")))));
+    let printed = grid(&output)?;
+    assert!(printed.title == "PRINT VALUE" && printed.rows[0][0] == Cell::Number("42".into()));
     let output = run(
         &worker,
         "DECLARE payload VARCHAR2(32767);\n\
@@ -770,6 +1577,246 @@ fn object_browser_falls_back_to_the_accessible_catalog() -> Result<(), Box<dyn E
 }
 
 #[test]
+#[ignore = "requires a disposable Oracle Free database"]
+fn column_completion_matches_description_and_refreshes_after_ddl() -> Result<(), Box<dyn Error>> {
+    let worker = connected_worker()?;
+    let suffix = uuid::Uuid::new_v4().simple().to_string()[..12].to_ascii_uppercase();
+    let table = format!("ST_COLUMNS_{suffix}");
+    let fixtures = [(
+        format!(
+            "CREATE TABLE {table} (first_visible NUMBER, \"MiXeD\" NUMBER, invisible_note NUMBER INVISIBLE);"
+        ),
+        format!("DROP TABLE {table} PURGE;"),
+    )];
+    let object = test_object(&table, "TABLE");
+    let (initial, details, refreshed) = with_fixtures(&worker, &fixtures, || {
+        let initial = object_columns(&worker, &object)?;
+        let details = describe(&worker, object.clone())?;
+        run(
+            &worker,
+            &format!("ALTER TABLE {table} ADD (last_visible NUMBER);"),
+            5,
+        )?;
+        let refreshed = object_columns(&worker, &object)?;
+        Ok((initial, details, refreshed))
+    })?;
+    let columns = section(&details, "Columns")?;
+    let name = column(columns, "COLUMN_NAME")?;
+    let names: Vec<_> = columns.rows.iter().map(|row| row[name].text()).collect();
+    assert!(
+        initial == ["FIRST_VISIBLE", "MiXeD", "INVISIBLE_NOTE"],
+        "Completion should return visible and user-defined invisible names in catalog order"
+    );
+    assert!(
+        initial == names,
+        "Completion and description column orders differ"
+    );
+    assert!(
+        refreshed == ["FIRST_VISIBLE", "MiXeD", "LAST_VISIBLE", "INVISIBLE_NOTE"],
+        "Completion should include a newly added column before invisible columns"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a disposable Oracle Free database"]
+fn worker_resolves_quoted_names_private_synonyms_and_cached_targets() -> Result<(), Box<dyn Error>>
+{
+    let worker = connected_worker()?;
+    let suffix = uuid::Uuid::new_v4().simple().to_string()[..12].to_ascii_uppercase();
+    let mixed = format!("St_Mixed_{suffix}");
+    let plain = mixed.to_ascii_uppercase();
+    let mixed_sql = oracledb::enquote_name(&mixed, false)?;
+    let first_synonym = format!("ST_FIRST_{suffix}");
+    let second_synonym = format!("ST_SECOND_{suffix}");
+    let link = format!("ST_LINK_{suffix}.INVALID");
+    let remote_synonym = format!("ST_REMOTE_{suffix}");
+    let missing_synonym = format!("ST_MISSING_{suffix}");
+    let missing_table = format!("ST_ABSENT_{suffix}");
+    let cycle_a = format!("ST_CYCLE_A_{suffix}");
+    let cycle_b = format!("ST_CYCLE_B_{suffix}");
+    let fixtures = [
+        (
+            format!("CREATE TABLE {plain} (value NUMBER);"),
+            format!("DROP TABLE {plain} PURGE;"),
+        ),
+        (
+            format!("CREATE TABLE {mixed_sql} (value NUMBER);"),
+            format!("DROP TABLE {mixed_sql} PURGE;"),
+        ),
+        (
+            format!("CREATE SYNONYM {first_synonym} FOR {mixed_sql};"),
+            format!("DROP SYNONYM {first_synonym};"),
+        ),
+        (
+            format!("CREATE SYNONYM {second_synonym} FOR {first_synonym};"),
+            format!("DROP SYNONYM {second_synonym};"),
+        ),
+        (
+            format!("CREATE SYNONYM {remote_synonym} FOR REMOTE_OWNER.REMOTE_TABLE@{link};"),
+            format!("DROP SYNONYM {remote_synonym};"),
+        ),
+        (
+            format!("CREATE SYNONYM {missing_synonym} FOR {missing_table};"),
+            format!("DROP SYNONYM {missing_synonym};"),
+        ),
+        (
+            format!("CREATE SYNONYM {cycle_a} FOR {cycle_b};"),
+            format!("DROP SYNONYM {cycle_a};"),
+        ),
+        (
+            format!("CREATE SYNONYM {cycle_b} FOR {cycle_a};"),
+            format!("DROP SYNONYM {cycle_b};"),
+        ),
+    ];
+    let input = |text: &str, quoted| Identifier {
+        text: text.into(),
+        quoted,
+    };
+    let requested = |owner, text: &str, quoted| ObjectName {
+        owner,
+        name: input(text, quoted),
+    };
+    let (unquoted, quoted, wrong_case, wrong_owner, chain, retargeted, remote, missing, cycle) =
+        with_fixtures(&worker, &fixtures, || {
+            run(
+                &worker,
+                "ALTER SESSION SET NLS_COMP = LINGUISTIC;\nALTER SESSION SET NLS_SORT = BINARY_CI;",
+                5,
+            )?;
+            let unquoted = resolve_name(&worker, requested(None, &mixed, false))?;
+            let quoted = resolve_name(
+                &worker,
+                requested(Some(input("sqltools_test", false)), &mixed, true),
+            )?;
+            let wrong_case =
+                resolve_name(&worker, requested(None, &mixed.to_ascii_lowercase(), true))?;
+            let wrong_owner = resolve_name(
+                &worker,
+                requested(Some(input("sqltools_test", true)), &mixed, true),
+            )?;
+            let chain_request = requested(None, &second_synonym, false);
+            let chain = resolve_name(&worker, chain_request.clone())?;
+            run(
+                &worker,
+                &format!("CREATE OR REPLACE SYNONYM {first_synonym} FOR {plain};"),
+                5,
+            )?;
+            let retargeted = resolve_name(&worker, chain_request)?;
+            let remote = resolve_name(&worker, requested(None, &remote_synonym, false))?;
+            let missing = resolve_name(&worker, requested(None, &missing_synonym, false))?;
+            let cycle = resolve_name(&worker, requested(None, &cycle_a, false))?;
+            Ok((
+                unquoted,
+                quoted,
+                wrong_case,
+                wrong_owner,
+                chain,
+                retargeted,
+                remote,
+                missing,
+                cycle,
+            ))
+        })?;
+    for (result, expected) in [(unquoted, &plain), (quoted, &mixed)] {
+        assert!(matches!(result, Some(result) if result.synonyms.is_empty()
+            && matches!(&result.target, ResolvedTarget::Local(object) if object.name == *expected)));
+    }
+    assert!(wrong_case.is_none());
+    assert!(wrong_owner.is_none());
+    let chain = chain.ok_or("The private synonym chain did not resolve")?;
+    assert_eq!(chain.synonyms.len(), 2);
+    assert!(chain.synonyms[0].name == second_synonym && chain.synonyms[1].name == first_synonym);
+    assert!(matches!(chain.target, ResolvedTarget::Local(object) if object.name == mixed));
+    assert!(
+        matches!(retargeted, Some(result) if matches!(&result.target,
+        ResolvedTarget::Local(object) if object.name == plain))
+    );
+    assert!(matches!(remote, Some(result) if matches!(&result.target,
+        ResolvedTarget::Remote { owner: Some(owner), name, link: target_link }
+        if owner == "REMOTE_OWNER" && name == "REMOTE_TABLE" && target_link == &link)));
+    assert!(matches!(missing, Some(result) if matches!(&result.target,
+        ResolvedTarget::Missing { name, .. } if name == &missing_table)));
+    assert!(matches!(cycle, Some(result) if result.synonyms.len() == 2
+        && matches!(result.target, ResolvedTarget::Cycle)));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a disposable Oracle Free database"]
+fn worker_resolves_public_synonyms_only_without_an_explicit_schema() -> Result<(), Box<dyn Error>> {
+    let worker = connected_worker()?;
+    let name = Identifier {
+        text: "dual".into(),
+        quoted: false,
+    };
+    let public = resolve_name(
+        &worker,
+        ObjectName {
+            owner: None,
+            name: name.clone(),
+        },
+    )?
+    .ok_or("The standard public synonym did not resolve")?;
+    assert!(
+        public
+            .synonyms
+            .iter()
+            .any(|alias| alias.owner == "PUBLIC" && alias.name == "DUAL")
+    );
+    assert!(
+        matches!(public.target, ResolvedTarget::Local(object) if object.owner == "SYS" && object.name == "DUAL")
+    );
+    let suffix = uuid::Uuid::new_v4().simple().to_string()[..12].to_ascii_uppercase();
+    let alias = format!("ST_PUBLIC_{suffix}");
+    let fixtures = [(
+        format!("CREATE SYNONYM {alias} FOR DUAL;"),
+        format!("DROP SYNONYM {alias};"),
+    )];
+    let private_to_public = with_fixtures(&worker, &fixtures, || {
+        resolve_name(
+            &worker,
+            ObjectName {
+                owner: None,
+                name: Identifier {
+                    text: alias.clone(),
+                    quoted: false,
+                },
+            },
+        )
+    })?
+    .ok_or("Private synonym referring to a public synonym was absent")?;
+    assert_eq!(private_to_public.synonyms.len(), 2);
+    assert!(
+        private_to_public.synonyms[0].name == alias
+            && private_to_public.synonyms[1].owner == "PUBLIC"
+    );
+    assert!(
+        matches!(private_to_public.target, ResolvedTarget::Local(object)
+        if object.owner == "SYS" && object.name == "DUAL")
+    );
+    let explicit = resolve_name(
+        &worker,
+        ObjectName {
+            owner: Some(Identifier {
+                text: "SQLTOOLS_TEST".into(),
+                quoted: false,
+            }),
+            name: name.clone(),
+        },
+    )?;
+    assert!(explicit.is_none());
+    run(&worker, "ALTER SESSION SET CURRENT_SCHEMA = SYS;", 5)?;
+    let direct = resolve_name(&worker, ObjectName { owner: None, name })?
+        .ok_or("The current schema table did not resolve")?;
+    assert!(direct.synonyms.is_empty());
+    assert!(
+        matches!(direct.target, ResolvedTarget::Local(object) if object.owner == "SYS" && object.name == "DUAL")
+    );
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires the disposable Oracle Free service configured in GitHub Actions"]
 fn recycle_bin_sums_partition_segments_once_for_each_table_and_index() -> Result<(), Box<dyn Error>>
 {
@@ -777,6 +1824,7 @@ fn recycle_bin_sums_partition_segments_once_for_each_table_and_index() -> Result
     let suffix = uuid::Uuid::new_v4().simple().to_string()[..12].to_ascii_uppercase();
     let table_name = format!("ST_BIN_{suffix}");
     let index_name = format!("ST_BIN_IDX_{suffix}");
+    let region_index_name = format!("ST_BIN_REGION_{suffix}");
     let fixtures = [(
         format!(
             "CREATE TABLE {table_name} (id NUMBER, region VARCHAR2(8))
@@ -805,7 +1853,10 @@ fn recycle_bin_sums_partition_segments_once_for_each_table_and_index() -> Result
         run(&worker, "ALTER SESSION SET RECYCLEBIN = ON;", 5)?;
         run(
             &worker,
-            &format!("CREATE INDEX {index_name} ON {table_name}(id) LOCAL;"),
+            &format!(
+                "CREATE INDEX {index_name} ON {table_name}(id) LOCAL;\n
+                 CREATE INDEX {region_index_name} ON {table_name}(region) LOCAL;"
+            ),
             5,
         )?;
         run(
@@ -821,7 +1872,7 @@ fn recycle_bin_sums_partition_segments_once_for_each_table_and_index() -> Result
             &worker,
             &format!(
                 "SELECT segment_name, SUM(blocks) FROM SYS.USER_SEGMENTS
-                 WHERE segment_name IN ('{table_name}', '{index_name}') GROUP BY segment_name;"
+                 WHERE segment_name IN ('{table_name}', '{index_name}', '{region_index_name}') GROUP BY segment_name;"
             ),
             5,
         )?;
@@ -846,9 +1897,9 @@ fn recycle_bin_sums_partition_segments_once_for_each_table_and_index() -> Result
     let blocks = column(browser, "SPACE_BLOCKS")?;
     let original = column(browser, "ORIGINAL_NAME")?;
     let object = column(browser, "OBJECT_NAME")?;
-    assert_eq!(expected.rows.len(), 2);
+    assert_eq!(expected.rows.len(), 3);
     assert!(
-        catalog.rows.len() > 2,
+        catalog.rows.len() > 3,
         "Fixture failed to recycle partition segments"
     );
     let relevant: Vec<_> = browser
@@ -858,7 +1909,7 @@ fn recycle_bin_sums_partition_segments_once_for_each_table_and_index() -> Result
         .collect();
     assert_eq!(
         relevant.len(),
-        2,
+        3,
         "Recycle bin must display each table and index once"
     );
     for row in relevant {

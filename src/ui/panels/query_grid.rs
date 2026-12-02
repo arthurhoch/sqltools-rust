@@ -1,3 +1,4 @@
+mod printing;
 mod rows;
 mod search;
 mod selection;
@@ -186,6 +187,11 @@ impl GridState {
 
     pub(super) fn open_search(&mut self) {
         self.search.open();
+    }
+
+    pub(super) fn has_focus(&self, context: &egui::Context) -> bool {
+        self.focus_id
+            .is_some_and(|id| context.memory(|memory| memory.has_focus(id)))
     }
 
     pub(super) fn find_shortcuts(&mut self, context: &egui::Context) -> bool {

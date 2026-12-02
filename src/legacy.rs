@@ -9,7 +9,10 @@ use roxmltree::{Document, Node};
 
 use crate::{
     oracle::{Profile, Role, Target},
-    workspace::{DiskVersion, Encoding, Worksheet, Workspace, decode_sql, read_sql},
+    workspace::{
+        DiskVersion, Encoding, LineEnding, Worksheet, Workspace, decode_sql, prepare_editor_text,
+        read_sql,
+    },
 };
 
 pub(crate) const WORKSPACE_SIGNATURE: &[u8] = b"{OpenEditor.Workspace.V1}";
@@ -87,7 +90,7 @@ pub(crate) fn read_workspace(path: &Path, data: &[u8]) -> io::Result<Workspace> 
             .and_then(|column| column.checked_add(1));
         let mut bookmarks: Vec<_> = meta
             .children()
-            .filter(|node| node.has_tag_name("Bookmarks") || node.has_tag_name("RandomBookmark"))
+            .filter(|node| node.has_tag_name("Bookmarks"))
             .flat_map(|node| {
                 node.children()
                     .filter(|child| child.has_tag_name("Bookmark"))
@@ -96,6 +99,21 @@ pub(crate) fn read_workspace(path: &Path, data: &[u8]) -> io::Result<Workspace> 
             .collect();
         bookmarks.sort_unstable();
         bookmarks.dedup();
+        let mut numbered_bookmarks = [None; 10];
+        for bookmark in meta
+            .children()
+            .filter(|node| node.has_tag_name("RandomBookmark"))
+            .flat_map(|node| {
+                node.children()
+                    .filter(|child| child.has_tag_name("Bookmark"))
+            })
+        {
+            if let (Some(id), Some(line)) = (number(bookmark, "id"), number(bookmark, "line"))
+                && let Some(slot) = numbered_bookmarks.get_mut(id)
+            {
+                *slot = line.checked_add(1);
+            }
+        }
 
         next = records.read()?;
         let disk = path
@@ -107,16 +125,17 @@ pub(crate) fn read_workspace(path: &Path, data: &[u8]) -> io::Result<Workspace> 
         } else {
             disk.as_ref().and_then(|sheet| sheet.disk_version)
         };
-        let (text, encoding, file_path, modified) = if next.0 == RecordKind::Data {
+        let (text, encoding, file_path, modified, line_ending) = if next.0 == RecordKind::Data {
             let (text, encoding) = decode_legacy_text(meta, next.1)?;
+            let (text, line_ending) = prepare_editor_text(text);
             next = records.read()?;
             if !saved_path.is_empty() && disk.is_none() {
-                (text, encoding, None, true)
+                (text, encoding, None, true, line_ending)
             } else {
-                (text, encoding, path, modified)
+                (text, encoding, path, modified, line_ending)
             }
         } else if let Some(sheet) = disk {
-            (sheet.text, sheet.encoding, path, false)
+            (sheet.text, sheet.encoding, path, false, sheet.line_ending)
         } else if !saved_path.is_empty() {
             let path = saved_path.replace(['\r', '\n'], " ");
             (
@@ -124,9 +143,16 @@ pub(crate) fn read_workspace(path: &Path, data: &[u8]) -> io::Result<Workspace> 
                 Default::default(),
                 None,
                 false,
+                LineEnding::default(),
             )
         } else {
-            (String::new(), Default::default(), None, false)
+            (
+                String::new(),
+                Default::default(),
+                None,
+                false,
+                LineEnding::default(),
+            )
         };
         if is_active {
             active = worksheets.len();
@@ -138,8 +164,13 @@ pub(crate) fn read_workspace(path: &Path, data: &[u8]) -> io::Result<Workspace> 
             caret_line,
             caret_column,
             encoding,
+            line_ending: meta
+                .attribute("line_ending")
+                .and_then(LineEnding::from_storage)
+                .unwrap_or(line_ending),
             modified,
             bookmarks,
+            numbered_bookmarks,
             disk_version,
         });
     }
@@ -206,11 +237,12 @@ pub(crate) fn write_workspace(
             (Some(path), None) => Cow::Owned(std::path::absolute(path)?),
         };
         let mut description = format!(
-            "<File title=\"{}\" path=\"{}\" modified=\"{}\" active=\"{}\"",
+            "<File title=\"{}\" path=\"{}\" modified=\"{}\" active=\"{}\" line_ending=\"{}\"",
             xml_attribute(sheet.title())?,
             xml_attribute(&path.to_string_lossy())?,
             u8::from(sheet.modified),
             u8::from(index == workspace.active),
+            sheet.line_ending.storage_name(),
         );
         if sheet.modified
             && let Some(stamp) = sheet.disk_version
@@ -248,6 +280,20 @@ pub(crate) fn write_workspace(
             }
             description.push_str("</Bookmarks>");
         }
+        if sheet.numbered_bookmarks.iter().any(Option::is_some) {
+            description.push_str("<RandomBookmark>");
+            for (id, line) in sheet.numbered_bookmarks.iter().enumerate() {
+                if let Some(line) = line {
+                    write!(
+                        description,
+                        "<Bookmark id=\"{id}\" line=\"{}\"/>",
+                        line.saturating_sub(1),
+                    )
+                    .map_err(io::Error::other)?;
+                }
+            }
+            description.push_str("</RandomBookmark>");
+        }
         if let Some(line) = sheet.caret_line {
             write!(
                 description,
@@ -260,7 +306,7 @@ pub(crate) fn write_workspace(
         description.push_str("</File>");
         write_record(output, "{DSC}", description.as_bytes())?;
         if sheet.modified || sheet.path.is_none() || (destination.is_none() && !path.is_file()) {
-            write_record(output, "{DAT}", sheet.text.as_bytes())?;
+            write_record(output, "{DAT}", sheet.saved_text().as_bytes())?;
         }
     }
     write_record(output, "{EOF}", &[])
@@ -522,6 +568,7 @@ mod tests {
         draft.caret_line = Some(1);
         draft.caret_column = Some(8);
         draft.bookmarks = vec![1];
+        draft.numbered_bookmarks[9] = Some(1);
         Workspace::new(1, vec![opened, draft]).save(&path)?;
 
         let raw = std::fs::read(&path)?;
@@ -534,6 +581,8 @@ mod tests {
         assert_eq!(draft.text, "select 'Ålesund';\r\n");
         assert_eq!(draft.caret_column, Some(8));
         assert_eq!(draft.bookmarks, [1]);
+        assert_eq!(draft.numbered_bookmarks[9], Some(1));
+        assert!(draft.numbered_bookmarks[..9].iter().all(Option::is_none));
         assert!(draft.encoding == Encoding::Utf16Le && draft.modified);
         Ok(())
     }

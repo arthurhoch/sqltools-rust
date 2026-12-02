@@ -200,23 +200,25 @@ pub(super) fn align_comments(source: &mut String, start: usize) {
     let mut comment_ranges = Vec::new();
     for token in lex(&source[start..]) {
         offset += token.leading.len();
-        if token.text.starts_with("--")
-            && !previous.is_some_and(|previous| {
-                previous.any_word(&["SELECT", "UPDATE", "DELETE", "INSERT", "MERGE"])
-            })
-        {
+        if token.text.starts_with("--") {
             let line_start = source[start..offset]
                 .rfind('\n')
                 .map_or(start, |offset| start + offset + 1);
             let content = source[line_start..offset].trim_end();
-            if !content.trim_start().is_empty() {
-                comment_ranges.push((line_start + content.len()..offset, line_start));
-            }
+            let follows_command = !token.leading.contains('\n')
+                && previous.is_some_and(|previous| {
+                    previous.any_word(&["SELECT", "UPDATE", "DELETE", "INSERT", "MERGE"])
+                });
+            comment_ranges.push((
+                line_start + content.len()..offset,
+                line_start,
+                !follows_command && offset > line_start,
+            ));
         }
         offset += token.text.len();
         previous = Some(token);
     }
-    if comment_ranges.is_empty() {
+    if !comment_ranges.iter().any(|&(_, _, align)| align) {
         return;
     }
     let max_column = source[start..]
@@ -228,16 +230,21 @@ pub(super) fn align_comments(source: &mut String, start: usize) {
         })
         .map(|(line_start, line)| {
             let content =
-                match comment_ranges.binary_search_by_key(&line_start, |(_, start)| *start) {
-                    Ok(index) => &source[line_start..comment_ranges[index].0.start],
+                match comment_ranges.binary_search_by_key(&line_start, |(_, start, _)| *start) {
+                    Ok(index) if comment_ranges[index].2 => {
+                        &source[line_start..comment_ranges[index].0.start]
+                    }
+                    Ok(_) => "",
                     Err(_) => line.trim_end(),
                 };
             content.chars().count()
         })
         .max()
         .unwrap_or(0);
-    for (range, line_start) in comment_ranges.into_iter().rev() {
-        let column = source[line_start..range.start].chars().count();
-        source.replace_range(range, &" ".repeat(max_column - column + 1));
+    for (range, line_start, align) in comment_ranges.into_iter().rev() {
+        if align {
+            let column = source[line_start..range.start].chars().count();
+            source.replace_range(range, &" ".repeat(max_column - column + 1));
+        }
     }
 }

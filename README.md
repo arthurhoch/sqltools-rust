@@ -10,19 +10,24 @@ The Oracle connection uses the [same thin driver as DB MCP](https://github.com/a
 
 ## Use the worksheet
 
-Select **Session → Connect** for service name, SID, or TNS connections. Use **Save** to store a profile or **Import Profiles** to load a classic connection XML file. Saved profiles omit passwords.
+Select **Session → Connect** for service name, SID, or TNS connections. Use **Save** to create a profile, **Update** to edit the selected profile, or **Import** to load a classic connection XML file. **Save password** stores the password in the system credential store when you save a profile or successfully connect. **Show** reveals the selected profile's saved password on demand. The preferences file stores a credential reference.
+
+Use **Session → Reconnect** or **Ctrl+D**, then **E**, to open a fresh session with the last successful login. Finish any open transaction first. If authentication or initialization fails, the previous connection remains available. After a transport failure, reconnect and submit the worksheet statement again when appropriate.
 
 | Shortcut | Action |
 | --- | --- |
 | **F10** or **Ctrl+Enter** | Execute the statement at the cursor |
 | **F5** | Execute the worksheet |
 | **Ctrl+F5** | Execute from the cursor |
+| **Ctrl+K**, then **E** | Format the worksheet or selection |
+| **Ctrl+Shift+K**, then **E** | Open formatting settings |
 | **F9** | Explain the current statement |
 | **F11** | Query the selected object |
 | **F12** | Open the Object Viewer |
+| **F7** / **Shift+F7** | Next / previous results tab |
 | **Esc** | Request cancellation |
 
-A text or column selection limits what is executed. Put a slash on its own line after a PL/SQL block. Commit and rollback apply to the open Oracle session. Oracle's implicit DDL commit rules still apply. Cancellation stops the script at the next driver boundary and can cancel a substitution prompt immediately.
+A text or column selection limits what is executed. Put a slash on its own line after a PL/SQL block. Commit and rollback apply to the open Oracle session. Oracle's implicit DDL commit rules still apply. Cancellation stops the script at the next driver boundary and can close an interactive prompt immediately. **Session → Abandon Connection** disconnects the worksheet immediately and retires the previous session in the background. Check the database for the outcome of a call that had already been sent.
 
 Use **File → Workspace** to open or save classic `.oe-workspace` files. **Snapshot → Quick Save** writes a dated `.oe-snapshot` with the current tabs and edits. Use the **Grid** menu to copy or export query data. The object browser shows metadata, dependencies, source, and compiler errors, and can open Oracle-generated DDL in a new worksheet.
 
@@ -30,9 +35,19 @@ Use **File → Workspace** to open or save classic `.oe-workspace` files. **Snap
 
 Double-click an object in Object List to open its dictionary properties, or use **Alt+2**. Object Viewer includes package members and their overloads, partition keys, partitions and subpartitions, type attributes, and LOB storage when applicable.
 
-Use **Text/Format → Format SQL** to format a worksheet or selection. Hold **Shift** when choosing the command to open formatting settings. The Cell Viewer offers a native preview for supported HTML and XML values and copies the original cell text.
+Use **File → Compare Worksheet** to compare the current text to its saved file, another tab, or a file on disk. **Print Preview** and **Print** are available from the **File** and **Grid** menus. The preview and PDF export use the same pagination as the printer queue. On macOS and Linux, printer discovery and submission use CUPS.
 
-Use **Ctrl+]** to navigate between matching delimiters and SQL or PL/SQL block markers. **Ctrl+Shift+]** selects the range, and **Ctrl+K**, then **F**, opens the worksheet named at the cursor. Automatic closing and surrounding are configurable under **Tools → Settings**.
+**Tools → Keyboard Shortcuts** loads the classic keymaps or imports a custom `.keymap` file for supported commands. Use **Tools → Application Launcher** to open a classic `sqlt-launcher.xml` configuration. The launcher also accepts `--launcher --config FILE -- ARGUMENTS` on the command line. File context menus can open TortoiseGit and TortoiseSVN dialogs on Windows or display status, diff, history, and blame from installed command-line clients. [TortoiseGit automation](https://tortoisegit.org/docs/tortoisegit/tgit-automation.html) · [TortoiseSVN automation](https://tortoisesvn.net/docs/release/TortoiseSVN_en/tsvn-automation.html)
+
+Use **Text/Format → Format SQL** to format a worksheet or selection. Hold **Shift** when choosing the command to open formatting settings. Expand **PL/SQL blank lines** to adjust spacing around declarations, subprograms, control flow, DML, and comments. The Cell Viewer offers a native preview for supported HTML and XML values and copies the original cell text.
+
+Use **Ctrl+]** to navigate between matching delimiters and SQL or PL/SQL block markers. **Ctrl+Shift+]** selects the range, and **Ctrl+K**, then **F**, opens the worksheet named at the cursor. Use **View → Code Folding** to collapse blocks. **Ctrl+Shift+V** (**Cmd+Shift+V** on macOS) pastes from the worksheet clipboard ring. Repeat the shortcut to cycle through the entries. Automatic closing and surrounding are configurable under **Tools → Settings**.
+
+The classic two-key shortcuts use the physical **Ctrl** key on Windows, macOS, and Linux. After **Ctrl+Q**, press **L** for line numbers, **U** for the ruler, **M** for column markers, **Y** for the syntax gutter, **G** for indent guides, or **I** for visible spaces. The same options are in **View**.
+
+In dialogs, **Tab** and **Shift+Tab** move between enabled controls. **Space** toggles a focused checkbox. Use the arrow keys to select a saved connection from the focused connection list. **Esc** closes the current dialog. In the worksheet, **Tab** and **Shift+Tab** continue to indent and unindent.
+
+**Session → Configure Statistics** selects the classic counter list, all available counters, or a custom list. Measuring execution requires Oracle access to `V$MYSTAT` and `V$STATNAME`.
 
 ## Build and test
 
@@ -49,6 +64,12 @@ CI runs the integration tests against a disposable Oracle Free service. For a lo
 
 ```sh
 cargo test --locked --test oracle_live -- --ignored
+```
+
+Run the credential-store check on an unlocked desktop. It creates and removes a synthetic password.
+
+```sh
+cargo test --locked --lib ui::dialogs::connection::tests -- --ignored
 ```
 
 The [compatibility report](https://github.com/arthurhoch/sqltools-rust/blob/main/docs/compatibility.md) covers differences from SQLTools 2.0. The [original TODO review](https://github.com/arthurhoch/sqltools-rust/blob/main/docs/original-todo.md) tracks items from the build 41 source archive. The [release instructions](https://github.com/arthurhoch/sqltools-rust/blob/main/docs/releases.md) describe publishing. The five [project skills](https://github.com/arthurhoch/sqltools-rust/tree/main/.agents/skills) come from DB MCP.

@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use super::{TokenKind, at_cursor, is_create_modifier, tokens};
+use super::{Command, TokenKind, at_cursor, is_create_modifier, statements, tokens};
 
 pub(crate) struct SyntaxMatch {
     pub target: usize,
@@ -114,35 +114,66 @@ pub(crate) fn matching_token(source: &str, byte: usize) -> Option<SyntaxMatch> {
     if byte < region.start || byte > region.end {
         return None;
     }
-    let text = &source[region.clone()];
     let mut search = Search {
         byte,
         search_interior: true,
         best: None,
     };
-    let syntax: Vec<_> = tokens(text)
+    let syntax = lexemes(source, region, |token| {
+        if token.bytes.contains(&byte)
+            && matches!(
+                token.kind,
+                TokenKind::Comment | TokenKind::Identifier | TokenKind::Literal
+            )
+        {
+            search.search_interior = false;
+        }
+    });
+    scan_scopes(&syntax, |scope, closing| scope.finish(closing, &mut search));
+    search.best.map(|(_, found)| found)
+}
+
+pub(crate) fn folding_ranges(source: &str) -> Vec<Range<usize>> {
+    let mut ranges = Vec::new();
+    for statement in statements(source).filter(|statement| statement.command == Command::Sql) {
+        let text = statement.text(source);
+        if !text.contains('\n') {
+            continue;
+        }
+        let syntax = lexemes(source, statement.bytes.clone(), |_| {});
+        scan_scopes(&syntax, |scope, end| {
+            ranges.push(scope.opening.start..end.end);
+        });
+        ranges.push(statement.bytes);
+    }
+    ranges
+}
+
+fn lexemes(
+    source: &str,
+    region: Range<usize>,
+    mut visit: impl FnMut(&Lexeme<'_>),
+) -> Vec<Lexeme<'_>> {
+    let text = &source[region.clone()];
+    tokens(text)
         .filter_map(|token| {
             let value = &text[token.bytes.clone()];
             let bytes = region.start + token.bytes.start..region.start + token.bytes.end;
-            if bytes.contains(&byte)
-                && matches!(
-                    token.kind,
-                    TokenKind::Comment | TokenKind::Identifier | TokenKind::Literal
-                )
-            {
-                search.search_interior = false;
-            }
-            (!matches!(token.kind, TokenKind::Whitespace | TokenKind::Comment)).then_some(Lexeme {
+            let lexeme = Lexeme {
                 kind: token.kind,
                 value,
                 bytes,
-            })
+            };
+            visit(&lexeme);
+            (!matches!(token.kind, TokenKind::Whitespace | TokenKind::Comment)).then_some(lexeme)
         })
-        .collect();
+        .collect()
+}
 
+fn scan_scopes(syntax: &[Lexeme<'_>], mut finish: impl FnMut(Scope, Range<usize>)) {
     let mut blocks = Vec::<Scope>::new();
     let mut braces = Vec::<Scope>::new();
-    let root_unit = root_unit(&syntax);
+    let root_unit = root_unit(syntax);
     let mut index = 0;
     while let Some(token) = syntax.get(index) {
         if token.kind == TokenKind::Symbol {
@@ -162,7 +193,7 @@ pub(crate) fn matching_token(source: &str, byte: usize) -> Option<SyntaxMatch> {
                     if let Some(scope) = braces.pop() {
                         if matches!(scope.kind, Structure::Delimiter(expected) if token.value.starts_with(expected))
                         {
-                            scope.finish(token.bytes.clone(), &mut search);
+                            finish(scope, token.bytes.clone());
                         } else {
                             braces.clear();
                         }
@@ -212,7 +243,7 @@ pub(crate) fn matching_token(source: &str, byte: usize) -> Option<SyntaxMatch> {
                 && let Some(scope) = blocks.pop()
             {
                 let end = qualifier.map_or(token.bytes.end, |(_, end)| end.bytes.end);
-                scope.finish(token.bytes.start..end, &mut search);
+                finish(scope, token.bytes.start..end);
             }
             index += usize::from(qualifier.is_some());
         } else if let Some(scope) = blocks.last_mut() {
@@ -228,7 +259,6 @@ pub(crate) fn matching_token(source: &str, byte: usize) -> Option<SyntaxMatch> {
         }
         index += 1;
     }
-    search.best.map(|(_, found)| found)
 }
 
 fn root_unit(tokens: &[Lexeme<'_>]) -> Option<usize> {

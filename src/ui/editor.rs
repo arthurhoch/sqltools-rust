@@ -1,7 +1,13 @@
+mod clipboard;
 mod column_ui;
 mod columns;
+mod folding;
 mod pairs;
+mod split_lines;
 mod text_ops;
+
+pub(super) use clipboard::ClipboardRing;
+pub(super) use split_lines::SplitLines;
 
 use std::{
     ops::Range,
@@ -20,15 +26,56 @@ use crate::script::{self, TokenKind};
 use super::{Action, App, Document, accent, bar_frame, workbook::WindowLayout};
 use column_ui::ColumnDialog;
 use columns::{Align, NumberOptions, Position, Selection};
+use folding::{FoldLayout, Folds, VisibleLines};
 use text_ops::{
     TAB_SIZE, line_ending, line_parts, line_range, next_tab_stop, transform, transform_at_column,
     word_range,
 };
 
+pub(super) const TAB_WIDTH: usize = TAB_SIZE;
+
+#[derive(Clone, Copy)]
+pub(super) enum DisplayOption {
+    LineNumbers,
+    Ruler,
+    ColumnMarkers,
+    SyntaxGutter,
+    IndentGuides,
+    VisibleSpaces,
+}
+
+impl DisplayOption {
+    pub(super) const ITEMS: [(Self, &'static str); 6] = [
+        (Self::LineNumbers, "Line Numbers"),
+        (Self::Ruler, "Ruler"),
+        (Self::ColumnMarkers, "Column Markers"),
+        (Self::SyntaxGutter, "Syntax Gutter"),
+        (Self::IndentGuides, "Indent Guides"),
+        (Self::VisibleSpaces, "Visible Spaces"),
+    ];
+
+    pub(super) fn setting(self, settings: &mut crate::workspace::Settings) -> &mut bool {
+        match self {
+            Self::LineNumbers => &mut settings.line_numbers,
+            Self::Ruler => &mut settings.ruler,
+            Self::ColumnMarkers => &mut settings.column_marker,
+            Self::SyntaxGutter => &mut settings.syntax_gutter,
+            Self::IndentGuides => &mut settings.indent_guides,
+            Self::VisibleSpaces => &mut settings.visible_spaces,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum EditorCommand {
     SelectWord,
     SelectLine,
+    SelectAll,
+    DeleteLine,
+    SplitLine,
+    ScrollUp,
+    ScrollCenter,
+    ScrollDown,
     FindMatch,
     SelectMatch,
     StreamMode,
@@ -56,6 +103,9 @@ pub(super) enum EditorCommand {
     AlignColumnRight,
     SplitEditor,
     FocusOtherPane,
+    ToggleFold,
+    CollapseFolds,
+    ExpandFolds,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -63,6 +113,12 @@ enum Pane {
     #[default]
     Top,
     Bottom,
+}
+
+enum ScrollPosition {
+    LineUp,
+    Center,
+    LineDown,
 }
 
 impl Pane {
@@ -90,11 +146,16 @@ pub(super) struct Editor {
     pane: Pane,
     highlights: Option<HighlightCache>,
     completion: Vec<String>,
+    column_completion: bool,
     auto_pairs: pairs::AutoPairs,
     describe_requested: bool,
     columns: Option<Selection>,
     column_dialog: Option<ColumnDialog>,
     column_dialog_error: bool,
+    folds: Folds,
+    fold_layout: FoldLayout,
+    scroll_position: Option<ScrollPosition>,
+    scroll_offset: f32,
 }
 
 impl Default for Editor {
@@ -108,11 +169,16 @@ impl Default for Editor {
             pane: Pane::default(),
             highlights: None,
             completion: Vec::new(),
+            column_completion: false,
             auto_pairs: pairs::AutoPairs::default(),
             describe_requested: false,
             columns: None,
             column_dialog: None,
             column_dialog_error: false,
+            folds: Folds::default(),
+            fold_layout: FoldLayout::default(),
+            scroll_position: None,
+            scroll_offset: 0.0,
         }
     }
 }
@@ -162,27 +228,53 @@ impl Editor {
             }
             self.columns = None;
         });
+        self.folds.update(&sheet.text);
+        self.folds
+            .reveal(goto.unwrap_or(self.line_column.0).saturating_sub(1));
         let text_id = self.widget_id(id);
-        let mut changed = self.column_dialog.is_none()
-            && ui.memory(|memory| memory.has_focus(text_id))
-            && self.handle_editor_input(ui.ctx(), &mut sheet.text, settings);
+        let focused = self.column_dialog.is_none() && ui.memory(|memory| memory.has_focus(text_id));
+        let mut changed = false;
+        if focused {
+            self.skip_folded_lines(ui.ctx(), &sheet.text);
+            changed = self.handle_editor_input(ui.ctx(), &mut sheet.text, settings);
+        }
+        if changed {
+            self.folds.update(&sheet.text);
+        }
         let line_count = sheet.text.bytes().filter(|&byte| byte == b'\n').count() + 1;
+        let folded = self.folds.view().cloned();
+        let displayed = folded.as_deref().map_or(line_count, VisibleLines::len);
+        let visual_line = |line| folded.as_deref().map_or(line, |view| view.visual(line));
+        let source_line = |line| folded.as_deref().map_or(line, |view| view.actual(line));
+        let mut fold_layout = std::mem::take(&mut self.fold_layout);
         let mut scroll = egui::ScrollArea::both()
             .id_salt(("editor-scroll", id, self.pane))
             .auto_shrink([false, false]);
         if let Some(line) = goto {
-            scroll = scroll
-                .vertical_scroll_offset(((line.saturating_sub(2) as f32) * row_height).max(0.0));
+            let visual = visual_line(line.saturating_sub(1));
+            scroll = scroll.vertical_scroll_offset(visual.saturating_sub(1) as f32 * row_height);
+        } else if let Some(position) = self.scroll_position.take() {
+            let offset = match position {
+                ScrollPosition::LineUp => self.scroll_offset - row_height,
+                ScrollPosition::LineDown => self.scroll_offset + row_height,
+                ScrollPosition::Center => {
+                    visual_line(self.line_column.0.saturating_sub(1)) as f32 * row_height
+                        - (height - row_height) / 2.0
+                }
+            };
+            scroll = scroll.vertical_scroll_offset(offset.max(0.0));
         }
-        scroll.show_viewport(ui, |ui, viewport| {
+        let scroll = scroll.show_viewport(ui, |ui, viewport| {
             let gutter = if settings.line_numbers { 45.0 } else { 16.0 };
             let start = ui.cursor().min;
-            let h = height.max(row_height * line_count as f32 + 8.0);
+            let h = height.max(row_height * displayed as f32 + 8.0);
             let gutter_rect = Rect::from_min_size(start, vec2(gutter - 1.0, h));
             ui.painter()
                 .rect_filled(gutter_rect, 0.0, ui.visuals().faint_bg_color);
             if !ui.visuals().dark_mode {
-                let y = start.y + 3.0 + self.line_column.0.saturating_sub(1) as f32 * row_height;
+                let y = start.y
+                    + 3.0
+                    + visual_line(self.line_column.0.saturating_sub(1)) as f32 * row_height;
                 let line = Rect::from_min_max(
                     pos2(start.x + gutter, y),
                     pos2(start.x + justify, y + row_height),
@@ -208,8 +300,9 @@ impl Editor {
             let color = ui.visuals().weak_text_color();
             let first_line = (viewport.top() / row_height).floor().max(0.0) as usize;
             let last_line = (viewport.bottom() / row_height).ceil() as usize + 1;
-            for line in first_line..last_line.min(line_count) {
-                let y = start.y + 4.0 + line as f32 * row_height;
+            for visual in first_line..last_line.min(displayed) {
+                let line = source_line(visual);
+                let y = start.y + 4.0 + visual as f32 * row_height;
                 let is_bookmarked = sheet.bookmarks.contains(&(line + 1));
                 if is_bookmarked {
                     ui.painter()
@@ -229,6 +322,27 @@ impl Editor {
                         color,
                     );
                 }
+                if settings.syntax_gutter && self.folds.can_fold(line) {
+                    let collapsed = self.folds.hidden_count(line);
+                    let margin = if settings.line_numbers { 18.0 } else { 8.0 };
+                    let position = pos2(start.x + margin, y + row_height / 2.0);
+                    ui.painter().text(
+                        position,
+                        Align2::CENTER_CENTER,
+                        if collapsed.is_some() { "+" } else { "−" },
+                        FontId::monospace(font_size - 1.0),
+                        accent(ui),
+                    );
+                    if let Some(count) = collapsed {
+                        let rect = Rect::from_center_size(position, vec2(8.0, row_height));
+                        ui.interact(
+                            rect,
+                            ui.scope_id().with(("fold", id, self.pane, line)),
+                            Sense::hover(),
+                        )
+                        .on_hover_text(format!("{count} folded lines"));
+                    }
+                }
             }
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
@@ -236,13 +350,23 @@ impl Editor {
                 if response.clicked()
                     && let Some(position) = response.interact_pointer_pos()
                 {
-                    let line = ((position.y - rect.top() - 4.0) / row_height)
+                    let visual = ((position.y - rect.top() - 4.0) / row_height)
                         .floor()
-                        .max(0.0) as usize
-                        + 1;
-                    if line <= line_count {
-                        toggle_bookmark(&mut sheet.bookmarks, line);
-                        changed = true;
+                        .max(0.0) as usize;
+                    if visual < displayed {
+                        let line = source_line(visual);
+                        let fold_control = if settings.line_numbers {
+                            position.x >= rect.left() + 12.0 && position.x <= rect.left() + 24.0
+                        } else {
+                            position.x <= rect.left() + 13.0
+                        };
+                        if settings.syntax_gutter && fold_control && self.folds.can_fold(line) {
+                            self.toggle_fold(&sheet.text, line);
+                            ui.ctx().request_repaint();
+                        } else {
+                            toggle_bookmark(&mut sheet.bookmarks, line + 1);
+                            changed = true;
+                        }
                     }
                 }
                 ui.add_space(7.0);
@@ -257,26 +381,35 @@ impl Editor {
                     ui.memory_mut(|memory| memory.request_focus(text_id));
                 }
                 let dark = ui.visuals().dark_mode;
+                let mut frame_base = None;
                 let mut layouter = |ui: &Ui, text: &dyn egui::TextBuffer, _: f32| {
                     let text = text.as_str();
                     let pixels_per_point = ui.ctx().pixels_per_point();
-                    if let Some(cache) = highlights
+                    let base = if let Some(cache) = highlights
                         && cache.font_size == font_size
                         && cache.dark == dark
                         && cache.pixels_per_point == pixels_per_point
                         && cache.galley.text() == text
                     {
-                        return Arc::clone(&cache.galley);
+                        Arc::clone(&cache.galley)
+                    } else {
+                        let job = highlight(text, font_size, dark);
+                        let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+                        *highlights = Some(HighlightCache {
+                            font_size,
+                            dark,
+                            pixels_per_point,
+                            galley: Arc::clone(&galley),
+                        });
+                        galley
+                    };
+                    if let Some(visible) = &folded
+                        && Arc::ptr_eq(frame_base.get_or_insert_with(|| Arc::clone(&base)), &base)
+                    {
+                        fold_layout.project(base, visible)
+                    } else {
+                        base
                     }
-                    let job = highlight(text, font_size, dark);
-                    let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
-                    *highlights = Some(HighlightCache {
-                        font_size,
-                        dark,
-                        pixels_per_point,
-                        galley: Arc::clone(&galley),
-                    });
-                    galley
                 };
                 let column_mode = self.columns.is_some();
                 let output = ui
@@ -297,10 +430,14 @@ impl Editor {
                             .show(ui)
                     })
                     .inner;
+                paint_whitespace(ui, &output, settings, cell_width);
                 if output.response.changed() {
                     sheet.modified = true;
                     self.completion.clear();
                     changed = true;
+                    if folded.is_some() {
+                        ui.ctx().request_repaint();
+                    }
                     if column_mode {
                         self.columns = output.cursor_range.map(|range| {
                             let caret =
@@ -363,6 +500,8 @@ impl Editor {
                 editor_context(output.response.response, ui);
             });
         });
+        self.scroll_offset = scroll.state.clamped_offset().y;
+        self.fold_layout = fold_layout;
         if changed {
             sheet.modified = true;
             self.completion.clear();
@@ -380,6 +519,74 @@ impl Editor {
         self.line_column = status_position(&text[..range.end]);
     }
 
+    fn skip_folded_lines(&mut self, context: &Context, text: &str) {
+        let Some(view) = self.folds.view() else {
+            return;
+        };
+        let line = self.line_column.0.saturating_sub(1);
+        let move_to = context.input_mut(|input| {
+            let mut target = None;
+            input.events.retain(|event| {
+                let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } = event
+                else {
+                    return true;
+                };
+                if modifiers.alt || modifiers.ctrl || modifiers.command {
+                    return true;
+                }
+                let down = match key {
+                    egui::Key::ArrowDown => true,
+                    egui::Key::ArrowUp => false,
+                    _ => return true,
+                };
+                if let Some(next) = view.adjacent(line, down)
+                    && next.abs_diff(line) > 1
+                {
+                    target = Some((next, modifiers.shift));
+                    false
+                } else {
+                    true
+                }
+            });
+            target
+        });
+        if let Some((line, extend)) = move_to {
+            let anchor = if self.caret == self.selection.start {
+                self.selection.end
+            } else {
+                self.selection.start
+            };
+            let column = self.line_column.1.saturating_sub(1);
+            let width = text.lines().nth(line).map_or(0, |row| row.chars().count());
+            let next = line_offset(text, line + 1) + column.min(width);
+            self.cursor = Some(if extend { anchor..next } else { next..next });
+        }
+    }
+
+    pub(super) fn toggle_fold(&mut self, text: &str, line: usize) {
+        self.folds.initialize(text);
+        if self.folds.toggle(line).is_some() {
+            self.move_caret_to_visible_line(text);
+        }
+    }
+
+    fn move_caret_to_visible_line(&mut self, text: &str) {
+        let Some(view) = self.folds.view() else {
+            return;
+        };
+        let line = self.line_column.0.saturating_sub(1);
+        let head = view.actual(view.visual(line));
+        if line != head {
+            let position = script::char_to_byte(text, line_offset(text, head + 1));
+            self.select_bytes(text, position..position);
+        }
+    }
+
     pub(super) fn column_selection_text(&self, text: &str) -> Option<String> {
         self.columns?.copy(text)
     }
@@ -394,6 +601,7 @@ impl Editor {
     }
 
     fn start_columns(&mut self, text: &str) {
+        self.folds.expand_all();
         let caret = Position::from_cursor(text, self.caret);
         let anchor = if self.caret == self.selection.start {
             self.selection.end
@@ -506,6 +714,74 @@ impl Editor {
         text.replace_range(range, &value);
         self.select_bytes(text, start..start + value.len());
         true
+    }
+}
+
+fn paint_whitespace(
+    ui: &Ui,
+    output: &egui::text_edit::TextEditOutput,
+    settings: &crate::workspace::Settings,
+    cell_width: f32,
+) {
+    if !(settings.indent_guides || settings.visible_spaces) {
+        return;
+    }
+    let painter = ui.painter();
+    let clip = painter.clip_rect();
+    let visible = clip.translate(-output.galley_pos.to_vec2());
+    let rows = &output.galley.rows;
+    let first = rows.partition_point(|row| row.rect().bottom() < visible.top());
+    let color = ui.visuals().weak_text_color().gamma_multiply(0.65);
+    for row in rows[first..]
+        .iter()
+        .take_while(|row| row.pos.y <= visible.bottom())
+        .filter(|row| row.size.y > 0.0)
+    {
+        let origin = output.galley_pos + row.pos.to_vec2();
+        let center_y = origin.y + row.size.y * 0.58;
+        if settings.indent_guides {
+            let indent = row
+                .glyphs
+                .iter()
+                .take_while(|glyph| matches!(glyph.chr, ' ' | '\t'))
+                .take_while(|glyph| origin.x + glyph.pos.x < clip.right())
+                .last()
+                .map_or(0.0, |glyph| glyph.max_x());
+            let step = cell_width * TAB_WIDTH as f32;
+            let mut offset = ((clip.left() - origin.x).max(0.0) / step).ceil() * step;
+            offset = offset.max(step);
+            while offset < indent {
+                painter.vline(
+                    origin.x + offset,
+                    origin.y..=origin.y + row.size.y,
+                    Stroke::new(1.0, color),
+                );
+                offset += step;
+            }
+        }
+        if settings.visible_spaces {
+            let glyphs = &row.glyphs;
+            let left = glyphs.partition_point(|glyph| origin.x + glyph.max_x() < clip.left());
+            for glyph in glyphs[left..]
+                .iter()
+                .take_while(|glyph| origin.x + glyph.pos.x < clip.right())
+            {
+                let x = origin.x + glyph.pos.x;
+                if glyph.chr == ' ' {
+                    painter.circle_filled(
+                        pos2(x + glyph.advance_width / 2.0, center_y),
+                        0.85,
+                        color,
+                    );
+                } else if glyph.chr == '\t' && glyph.advance_width >= 4.0 {
+                    painter.arrow(
+                        pos2(x + 1.0, center_y),
+                        vec2(glyph.advance_width - 2.0, 0.0),
+                        Stroke::new(0.8, color),
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -681,6 +957,7 @@ fn layout_tabs(job: &mut LayoutJob) {
 
 impl App {
     pub(super) fn editor_panel(&mut self, ui: &mut Ui) {
+        let first_output = ui.ctx().output(|output| output.commands.len());
         let mut close = None;
         let mut file_action = None;
         bar_frame(ui, 4, 3).show(ui, |ui| {
@@ -728,6 +1005,7 @@ impl App {
                                         ui,
                                         document,
                                         self.documents.len() > 1,
+                                        &self.preferences.settings,
                                     ) {
                                         file_action = Some((index, action));
                                     }
@@ -780,7 +1058,11 @@ impl App {
             let doc = self.document_mut();
             doc.editor.completion.clear();
             if !text.is_empty() {
-                let range = completion_range(&doc.sheet.text, doc.editor.caret);
+                let range = if doc.editor.column_completion {
+                    column_completion_range(&doc.sheet.text, doc.editor.caret)
+                } else {
+                    completion_range(&doc.sheet.text, doc.editor.caret)
+                };
                 replace_range(doc, range, &text);
                 self.dirty_snapshot = true;
             }
@@ -794,6 +1076,7 @@ impl App {
         if std::mem::take(&mut self.document_mut().editor.describe_requested) {
             self.object_at_cursor(Action::FindObject);
         }
+        self.clipboard.record_copies(ui.ctx(), first_output);
     }
 
     pub(super) fn edit_menu(&mut self, ui: &mut Ui, context: &Context) {
@@ -806,8 +1089,20 @@ impl App {
                 ("Cut", Action::Cut),
                 ("Copy", Action::Copy),
                 ("Paste", Action::Paste),
+                ("Paste from Clipboard Ring", Action::PasteRing),
+                ("Cut Bookmarked Lines", Action::CutBookmarks),
+                ("Copy Bookmarked Lines", Action::CopyBookmarks),
+                ("Delete Bookmarked Lines", Action::DeleteBookmarks),
+                ("Delete Line", Action::Editor(EditorCommand::DeleteLine)),
                 ("Select Word", Action::Editor(EditorCommand::SelectWord)),
                 ("Select Line", Action::Editor(EditorCommand::SelectLine)),
+                ("Select All", Action::Editor(EditorCommand::SelectAll)),
+                ("Scroll Up", Action::Editor(EditorCommand::ScrollUp)),
+                (
+                    "Scroll to Center",
+                    Action::Editor(EditorCommand::ScrollCenter),
+                ),
+                ("Scroll Down", Action::Editor(EditorCommand::ScrollDown)),
                 ("Open File Under Cursor", Action::OpenUnderCursor),
                 ("Duplicate Line or Selection", Action::Duplicate),
                 ("Find / Replace…", Action::Find),
@@ -827,6 +1122,7 @@ impl App {
                 ("Indent", Action::Editor(Command::Indent)),
                 ("Unindent", Action::Editor(Command::Unindent)),
                 ("Join Lines", Action::Editor(Command::JoinLines)),
+                ("Split Lines…", Action::Editor(Command::SplitLine)),
                 (
                     "Remove Blank Lines",
                     Action::Editor(Command::RemoveBlankLines),
@@ -904,6 +1200,10 @@ impl App {
     pub(super) fn editor_command(&mut self, command: EditorCommand, context: &Context) {
         use EditorCommand as Command;
 
+        if matches!(command, Command::SplitLine) {
+            self.open_split_lines();
+            return;
+        }
         let document = self.document_mut();
         if matches!(command, Command::SplitEditor) {
             document.toggle_split(context);
@@ -926,6 +1226,14 @@ impl App {
         let at = script::char_to_byte(text, editor.caret);
         let mut changed = false;
         match command {
+            Command::ToggleFold => editor.toggle_fold(text, editor.line_column.0.saturating_sub(1)),
+            Command::CollapseFolds => {
+                editor.folds.initialize(text);
+                editor.folds.collapse_all();
+                editor.columns = None;
+                editor.move_caret_to_visible_line(text);
+            }
+            Command::ExpandFolds => editor.folds.expand_all(),
             Command::StreamMode => {
                 editor.columns = None;
             }
@@ -936,6 +1244,19 @@ impl App {
             }
             Command::SelectWord => editor.select_bytes(text, word_range(text, at)),
             Command::SelectLine => editor.select_bytes(text, line_range(text, at..at)),
+            Command::SelectAll => editor.select_bytes(text, 0..text.len()),
+            Command::DeleteLine => {
+                let range = line_range(text, at..at);
+                if !range.is_empty() {
+                    let first = range.start;
+                    text.replace_range(range, "");
+                    editor.select_bytes(text, first..first);
+                    changed = true;
+                }
+            }
+            Command::ScrollUp => editor.scroll_position = Some(ScrollPosition::LineUp),
+            Command::ScrollCenter => editor.scroll_position = Some(ScrollPosition::Center),
+            Command::ScrollDown => editor.scroll_position = Some(ScrollPosition::LineDown),
             Command::FindMatch | Command::SelectMatch => {
                 let Some(found) = script::matching_token(text, at) else {
                     self.notice("Matching token not found.");
@@ -1270,6 +1591,9 @@ impl App {
     }
 
     fn complete(&mut self) {
+        if self.lookup_column_completions() {
+            return;
+        }
         let document = self.document();
         let range = completion_range(&document.sheet.text, document.editor.caret);
         let prefix = document.sheet.text[range].to_ascii_uppercase();
@@ -1317,11 +1641,78 @@ impl App {
             self.notice("No matching completions.");
         } else {
             self.document_mut().editor.completion = choices;
+            self.document_mut().editor.column_completion = false;
         }
     }
 }
 
 impl Document {
+    pub(super) fn set_column_completions<'a>(&mut self, names: impl Iterator<Item = &'a str>) {
+        let text = &self.sheet.text;
+        let at = script::char_to_byte(text, self.editor.caret);
+        let range = column_completion_range(text, self.editor.caret);
+        let raw = &text[range.start..at.min(range.end)];
+        let quoted = raw.starts_with('"');
+        let prefix = if quoted {
+            let raw = &raw[1..];
+            let raw = if at >= range.end {
+                raw.strip_suffix('"').unwrap_or(raw)
+            } else {
+                raw
+            };
+            raw.replace("\"\"", "\"")
+        } else {
+            raw.to_uppercase()
+        };
+        let mut seen = std::collections::HashSet::new();
+        self.editor.column_completion = true;
+        self.editor.completion = names
+            .filter(|name| {
+                !name.is_empty()
+                    && (if quoted {
+                        name.starts_with(&prefix)
+                    } else {
+                        name.to_uppercase().starts_with(&prefix)
+                    })
+                    && seen.insert(*name)
+            })
+            .map(|name| {
+                if !quoted
+                    && !script::is_keyword(name)
+                    && name.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
+                    && name.bytes().all(|byte| {
+                        byte.is_ascii_uppercase()
+                            || byte.is_ascii_digit()
+                            || matches!(byte, b'_' | b'$' | b'#')
+                    })
+                {
+                    name.to_owned()
+                } else {
+                    crate::oracle::quote_identifier(name)
+                }
+            })
+            .take(20)
+            .collect();
+    }
+
+    pub(super) fn selected_search_text(&self) -> Option<String> {
+        let text = &self.sheet.text;
+        let source = self.editor.column_selection_text(text);
+        let range = stream_selection(text, &self.editor.selection);
+        let range = if range.is_empty() {
+            word_range(text, script::char_to_byte(text, self.editor.caret))
+        } else {
+            range
+        };
+        source
+            .as_deref()
+            .unwrap_or(&text[range])
+            .lines()
+            .next()
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+    }
+
     pub(super) fn focus_editor(&self, context: &Context) {
         context.memory_mut(|memory| memory.request_focus(self.editor.widget_id(self.id)));
     }
@@ -1435,6 +1826,24 @@ fn completion_range(text: &str, caret: usize) -> Range<usize> {
     start..at
 }
 
+fn column_completion_range(text: &str, caret: usize) -> Range<usize> {
+    let at = script::char_to_byte(text, caret);
+    let Some(statement) = script::at_cursor(text, at) else {
+        return at..at;
+    };
+    let start = statement.bytes.start;
+    for token in script::tokens(statement.text(text)) {
+        let range = start + token.bytes.start..start + token.bytes.end;
+        if range.start >= at {
+            break;
+        }
+        if at <= range.end && matches!(token.kind, TokenKind::Word | TokenKind::Identifier) {
+            return range;
+        }
+    }
+    at..at
+}
+
 fn stream_selection(text: &str, selection: &Range<usize>) -> Range<usize> {
     script::char_to_byte(text, selection.start)..script::char_to_byte(text, selection.end)
 }
@@ -1460,6 +1869,63 @@ pub(super) fn replace_range(document: &mut super::Document, range: Range<usize>,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folded_editor_navigates_visible_lines_and_preserves_hidden_text() {
+        let context = Context::default();
+        let mut app = App::initialize(&context, None, Vec::new());
+        let source = "select\n  q'[😀]'\nfrom dual;\nselect 2 from dual;";
+        app.new_document(source.into(), None);
+        app.document_mut().editor.select_bytes(source, 0..0);
+        let draw = |app: &mut App, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut frame = context.run_ui(input, |ui| app.desktop(ui));
+            frame.textures_delta.clear();
+        };
+        app.document().focus_editor(&context);
+        app.editor_command(EditorCommand::CollapseFolds, &context);
+        draw(&mut app, Vec::new());
+        draw(
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::ArrowDown,
+                physical_key: Some(egui::Key::ArrowDown),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert_eq!(app.document().editor.line_column.0, 4);
+        assert!(app.document().editor.folds.view().is_some());
+        draw(&mut app, vec![egui::Event::Text("-- ".into())]);
+        assert_eq!(
+            app.document().sheet.text,
+            "select\n  q'[😀]'\nfrom dual;\n-- select 2 from dual;"
+        );
+        app.document_mut().editor.goto = Some(2);
+        draw(&mut app, Vec::new());
+        assert_eq!(app.document().editor.line_column.0, 2);
+        assert!(app.document().editor.folds.view().is_none());
+    }
+
+    #[test]
+    fn projected_completion_replaces_quoted_identifier_and_preserves_case() {
+        let context = Context::default();
+        let mut app = App::initialize(&context, None, Vec::new());
+        let text = "select e.\"Job\" from (select job as \"Job Title\", \"job role\" from emp) e";
+        app.new_document(text.into(), None);
+        let document = app.document_mut();
+        let caret = text.find("Job").unwrap() + 3;
+        document.editor.select_bytes(text, caret..caret);
+        assert!(app.lookup_column_completions());
+        let document = app.document();
+        assert_eq!(document.editor.completion, ["\"Job Title\""]);
+        let range = column_completion_range(text, caret);
+        assert_eq!(&text[range], "\"Job\"");
+    }
 
     #[test]
     fn alt_click_describes_and_alt_drag_selects_columns() {

@@ -1,0 +1,314 @@
+mod sources;
+
+use std::ops::Range;
+
+use crate::{
+    oracle::{Identifier, ObjectName},
+    script::{self, TokenKind},
+};
+
+use sources::QuerySources;
+
+pub(super) struct ColumnSource {
+    pub names: Vec<String>,
+    pub catalog: Option<ObjectName>,
+}
+
+pub(super) fn name_at(source: &str, byte: usize) -> Option<ObjectName> {
+    let tokens = nearby_tokens(source, byte)?;
+    let index = token_at(&tokens, byte)?;
+    let start = reference_start(&tokens, index)?;
+    let (name, end) = qualified_name(&tokens, start)?;
+    let is_declaration = start
+        .checked_sub(1)
+        .is_some_and(|prior| source_word(&tokens[prior]));
+    if tokens.get(end).is_some_and(|token| token.value == "@") {
+        return None;
+    }
+    if !is_declaration && !tokens.get(end).is_some_and(|token| token.value == ".") {
+        let alias = name.owner.as_ref().unwrap_or(&name.name);
+        if let Some(columns) = QuerySources::new(&tokens).find(index, alias) {
+            return columns.catalog;
+        }
+    }
+    if index >= end && !tokens.get(end).is_some_and(|token| token.value == ".") {
+        return None;
+    }
+    Some(name)
+}
+
+pub(super) fn completion_source(source: &str, byte: usize) -> Option<ColumnSource> {
+    let tokens = nearby_tokens(source, byte)?;
+    let index = token_at(&tokens, byte)?;
+    let dot = if tokens[index].value == "." && tokens[index].bytes.end <= byte {
+        index
+    } else if matches!(tokens[index].kind, TokenKind::Identifier | TokenKind::Word) {
+        index
+            .checked_sub(1)
+            .filter(|&prior| tokens[prior].value == ".")?
+    } else {
+        return None;
+    };
+    let qualifier = dot.checked_sub(1)?;
+    let start = reference_start(&tokens, qualifier)?;
+    let (name, end) = qualified_name(&tokens[..dot], start)?;
+    if end != dot {
+        return None;
+    }
+    if name.owner.is_none()
+        && let Some(target) = QuerySources::new(&tokens).find(qualifier, &name.name)
+    {
+        return Some(target);
+    }
+    Some(ColumnSource {
+        names: Vec::new(),
+        catalog: Some(name),
+    })
+}
+
+struct Lexeme<'a> {
+    value: &'a str,
+    kind: TokenKind,
+    bytes: Range<usize>,
+    scope: Option<usize>,
+    close: Option<usize>,
+}
+
+impl Lexeme<'_> {
+    fn word(&self, value: &str) -> bool {
+        self.kind == TokenKind::Word && self.value.eq_ignore_ascii_case(value)
+    }
+
+    fn identifier(&self) -> Option<Identifier> {
+        let text = match self.kind {
+            TokenKind::Identifier => self
+                .value
+                .strip_prefix('"')?
+                .strip_suffix('"')?
+                .replace("\"\"", "\""),
+            TokenKind::Word if self.value.chars().next()?.is_alphabetic() => self.value.to_owned(),
+            _ => return None,
+        };
+        Some(Identifier {
+            text,
+            quoted: self.kind == TokenKind::Identifier,
+        })
+    }
+}
+
+fn nearby_tokens(source: &str, byte: usize) -> Option<Vec<Lexeme<'_>>> {
+    let statement = script::at_cursor(source, byte)?;
+    if byte < statement.bytes.start || byte > statement.bytes.end {
+        return None;
+    }
+    let mut open = Vec::<usize>::new();
+    let mut tokens: Vec<Lexeme<'_>> = Vec::new();
+    let text = statement.text(source);
+    for token in script::tokens(text)
+        .filter(|token| !matches!(token.kind, TokenKind::Whitespace | TokenKind::Comment))
+    {
+        let value = &text[token.bytes.clone()];
+        if value == ")"
+            && let Some(start) = open.pop()
+        {
+            let end = tokens.len();
+            tokens[start].close = Some(end);
+        }
+        let scope = open.last().copied();
+        if value == "(" {
+            open.push(tokens.len());
+        }
+        tokens.push(Lexeme {
+            value,
+            kind: token.kind,
+            bytes: statement.bytes.start + token.bytes.start
+                ..statement.bytes.start + token.bytes.end,
+            scope,
+            close: None,
+        });
+    }
+    Some(tokens)
+}
+
+fn token_at(tokens: &[Lexeme<'_>], byte: usize) -> Option<usize> {
+    let index = tokens.partition_point(|token| token.bytes.end <= byte);
+    if tokens
+        .get(index)
+        .is_some_and(|token| token.bytes.contains(&byte))
+    {
+        return Some(index);
+    }
+    index
+        .checked_sub(1)
+        .filter(|&previous| tokens[previous].bytes.end == byte)
+}
+
+fn reference_start(tokens: &[Lexeme<'_>], mut index: usize) -> Option<usize> {
+    if tokens[index].value == "." {
+        index = index.checked_sub(1)?;
+    }
+    tokens[index].identifier()?;
+    while index >= 2 && tokens[index - 1].value == "." && tokens[index - 2].identifier().is_some() {
+        index -= 2;
+    }
+    Some(index)
+}
+
+fn qualified_name(tokens: &[Lexeme<'_>], start: usize) -> Option<(ObjectName, usize)> {
+    let first = tokens.get(start)?.identifier()?;
+    if tokens.get(start + 1).is_some_and(|dot| dot.value == ".")
+        && let Some(name) = tokens.get(start + 2).and_then(Lexeme::identifier)
+    {
+        return Some((
+            ObjectName {
+                owner: Some(first),
+                name,
+            },
+            start + 3,
+        ));
+    }
+    Some((
+        ObjectName {
+            owner: None,
+            name: first,
+        },
+        start + 1,
+    ))
+}
+
+fn source_word(token: &Lexeme<'_>) -> bool {
+    ["FROM", "JOIN", "UPDATE", "INTO", "USING"]
+        .into_iter()
+        .any(|word| token.word(word))
+}
+
+fn same_identifier(left: &Identifier, right: &Identifier) -> bool {
+    match (left.quoted, right.quoted) {
+        (true, true) => left.text == right.text,
+        (false, false) => left.text.eq_ignore_ascii_case(&right.text),
+        (true, false) => left.text == right.text.to_uppercase(),
+        (false, true) => left.text.to_uppercase() == right.text,
+    }
+}
+
+fn is_clause_word(token: &Lexeme<'_>) -> bool {
+    source_word(token)
+        || [
+            "WHERE",
+            "ON",
+            "GROUP",
+            "ORDER",
+            "HAVING",
+            "RETURNING",
+            "SET",
+            "CONNECT",
+            "START",
+            "FETCH",
+            "FOR",
+            "OFFSET",
+            "INNER",
+            "OUTER",
+            "LEFT",
+            "RIGHT",
+            "FULL",
+            "CROSS",
+            "NATURAL",
+            "UNION",
+            "INTERSECT",
+            "MINUS",
+            "EXCEPT",
+            "VALUES",
+            "WHEN",
+            "MODEL",
+            "PIVOT",
+            "UNPIVOT",
+            "USING",
+            "PARTITION",
+            "SUBPARTITION",
+            "AS",
+        ]
+        .into_iter()
+        .any(|word| token.word(word))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aliases_and_quoted_names_resolve_to_the_correct_catalog_input() {
+        let text = "select b.column_name from \"HR Owner\".\"A\"\"B\" b";
+        let name = name_at(text, text.find("column_name").unwrap()).unwrap();
+        assert!(
+            name.owner
+                .is_some_and(|owner| owner.quoted && owner.text == "HR Owner")
+        );
+        assert!(name.name.quoted);
+        assert_eq!(name.name.text, "A\"B");
+
+        let text = "select a. from catalog_table a";
+        let end = text.find("a.").unwrap() + 2;
+        let qualifier = completion_source(text, end).unwrap().catalog.unwrap();
+        assert_eq!(qualifier.name.text, "catalog_table");
+    }
+
+    #[test]
+    fn nested_scopes_do_not_leak_sibling_aliases_or_names_inside_literals() {
+        let text = "select q.id, (select q.ref from inner_tab q where q.code = q'[q.id]') from outer_tab q";
+        assert_eq!(
+            name_at(text, text.find("q.id").unwrap()).unwrap().name.text,
+            "outer_tab"
+        );
+        assert_eq!(
+            name_at(text, text.find("q.ref").unwrap())
+                .unwrap()
+                .name
+                .text,
+            "inner_tab"
+        );
+        let quoted = text.rfind("q.id").unwrap();
+        assert!(name_at(text, quoted).is_none());
+        let text = "select global_schema.orders.id from global_schema.orders";
+        let name = name_at(text, text.find(".id").unwrap() + 1).unwrap();
+        assert!(
+            name.owner
+                .is_some_and(|owner| owner.text == "global_schema")
+        );
+        assert_eq!(name.name.text, "orders");
+    }
+
+    #[test]
+    fn resolves_comma_sources_and_wildcards_through_nested_queries_and_ctes() {
+        let text = "select d. from emp e, (select d1.* from hr.dept d1) d";
+        let source = completion_source(text, text.find("d.").unwrap() + 2).unwrap();
+        let target = source.catalog.unwrap();
+        assert_eq!(target.owner.unwrap().text, "hr");
+        assert_eq!(target.name.text, "dept");
+
+        let text = "with e1 as (select * from emp), e2 as (select * from e1), e3 as (select * from e2) select e. from e3 e";
+        let target = completion_source(text, text.find("e.").unwrap() + 2)
+            .unwrap()
+            .catalog
+            .unwrap();
+        assert_eq!(target.name.text, "emp");
+
+        let text = "select e. from remote_emp@sydney.example.com e";
+        let source = completion_source(text, text.find("e.").unwrap() + 2).unwrap();
+        assert!(source.catalog.is_none() && source.names.is_empty());
+    }
+
+    #[test]
+    fn completes_projected_names_offline_without_leaking_other_union_branches() {
+        let text = "with names (employee_num, \"Job Title\") as (select empno, job from emp) select e. from names e";
+        let source = completion_source(text, text.find("e.").unwrap() + 2).unwrap();
+        assert_eq!(source.names, ["EMPLOYEE_NUM", "Job Title"]);
+        assert!(source.catalog.is_none());
+        let text = "select e. from (select d.id, 'x' as \"Text Display\", sum(d.count) total from dept d) e";
+        let source = completion_source(text, text.find("e.").unwrap() + 2).unwrap();
+        assert_eq!(source.names, ["ID", "Text Display", "TOTAL"]);
+        assert!(source.catalog.is_none());
+        let text = "select e. from emp e union select e. from dept e";
+        let source = completion_source(text, text.rfind("e.").unwrap() + 2).unwrap();
+        assert_eq!(source.catalog.unwrap().name.text, "dept");
+    }
+}
