@@ -284,6 +284,7 @@ impl App {
 
     pub(super) fn close_worksheets(&mut self, keep: Option<u64>) {
         self.documents.retain(|doc| Some(doc.id) == keep);
+        self.browser.outline.retain_only(keep);
         self.workbook.clear_positions();
         self.active = 0;
         if self.documents.is_empty() {
@@ -294,6 +295,7 @@ impl App {
 
     pub(super) fn close_document(&mut self, index: usize) {
         let document = self.documents.remove(index);
+        self.browser.outline.forget(document.id);
         self.workbook.forget(document.id);
         if self.documents.is_empty() {
             self.new_document(String::new(), None);
@@ -346,6 +348,7 @@ impl App {
 
     pub(super) fn restore(&mut self, workspace: Workspace) {
         self.documents.clear();
+        self.browser.outline.retain_only(None);
         self.workbook.clear_positions();
         self.active = 0;
         for sheet in workspace.worksheets {

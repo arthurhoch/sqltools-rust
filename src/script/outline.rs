@@ -130,8 +130,8 @@ pub(crate) fn outline_items(source: &str) -> Vec<OutlineItem> {
             depth: 0,
             label,
         });
-        if unit.is_some() {
-            append_members(&mut header, &mut items);
+        if let Some((kind, _)) = unit {
+            append_members(&mut header, &mut items, kind == "TYPE");
         }
     }
     items
@@ -219,15 +219,16 @@ fn object_name<'a>(
 }
 
 enum Scope {
-    RoutineDeclaration,
+    RoutineDeclaration(Option<usize>),
     AnonymousDeclaration,
-    Executable,
+    Executable(Option<usize>),
     Case,
 }
 
 fn append_members<'a>(
     tokens: &mut Peekable<impl Iterator<Item = OutlineToken<'a>>>,
     items: &mut Vec<OutlineItem>,
+    type_specification: bool,
 ) {
     let mut scopes = Vec::new();
     let mut declaration_boundary = false;
@@ -241,23 +242,24 @@ fn append_members<'a>(
             {
                 let is_routine = matches!(keyword.as_str(), "PROCEDURE" | "FUNCTION");
                 let (header_end, has_body) = if is_routine {
-                    read_routine_header(tokens, name_end)
+                    read_routine_header(tokens, name_end, type_specification)
                 } else {
                     (name_end, false)
                 };
-                if scopes
+                let visible = scopes
                     .iter()
-                    .all(|scope| matches!(scope, Scope::RoutineDeclaration))
-                {
+                    .all(|scope| matches!(scope, Scope::RoutineDeclaration(_)));
+                let item = visible.then(|| {
                     items.push(OutlineItem {
                         line: token.line,
                         bytes: token.bytes.start..header_end,
                         depth: scopes.len() + 1,
                         label: format!("{keyword} {name}"),
                     });
-                }
+                    items.len() - 1
+                });
                 if has_body {
-                    scopes.push(Scope::RoutineDeclaration);
+                    scopes.push(Scope::RoutineDeclaration(item));
                 }
                 declaration_boundary = is_routine;
                 continue;
@@ -267,11 +269,14 @@ fn append_members<'a>(
         if token.word("DECLARE") {
             scopes.push(Scope::AnonymousDeclaration);
         } else if token.word("BEGIN") {
-            match scopes.last_mut() {
-                Some(scope @ (Scope::RoutineDeclaration | Scope::AnonymousDeclaration)) => {
-                    *scope = Scope::Executable;
+            if let Some(scope) = scopes.last_mut() {
+                match scope {
+                    Scope::RoutineDeclaration(item) => *scope = Scope::Executable(*item),
+                    Scope::AnonymousDeclaration => *scope = Scope::Executable(None),
+                    _ => scopes.push(Scope::Executable(None)),
                 }
-                _ => scopes.push(Scope::Executable),
+            } else {
+                scopes.push(Scope::Executable(None));
             }
         } else if token.word("CASE") {
             scopes.push(Scope::Case);
@@ -280,8 +285,17 @@ fn append_members<'a>(
                 .next_if(|next| next.word("IF") || next.word("LOOP"))
                 .is_none()
         {
-            tokens.next_if(|next| next.word("CASE"));
-            scopes.pop();
+            let end_case = tokens.next_if(|next| next.word("CASE"));
+            if let Some(Scope::Executable(Some(index))) = scopes.pop()
+                && end_case.is_none()
+            {
+                tokens.next_if(|next| matches!(next.kind, TokenKind::Word | TokenKind::Identifier));
+                if let Some(semicolon) = tokens.next_if(|next| next.text == ";") {
+                    items[index].bytes.end = semicolon.bytes.end;
+                    declaration_boundary = true;
+                    continue;
+                }
+            }
         }
 
         declaration_boundary = matches!(token.text, ";" | "(" | ",")
@@ -294,19 +308,24 @@ fn append_members<'a>(
 fn read_routine_header<'a>(
     tokens: &mut Peekable<impl Iterator<Item = OutlineToken<'a>>>,
     mut end: usize,
+    type_specification: bool,
 ) -> (usize, bool) {
     let mut parentheses = 0_usize;
-    while let Some(token) = tokens.next() {
+    while let Some(token) = tokens.next_if(|token| {
+        !type_specification || parentheses != 0 || !matches!(token.text, "," | ")")
+    }) {
         end = token.bytes.end;
         match token.text {
             "(" => parentheses += 1,
             ")" => parentheses = parentheses.saturating_sub(1),
             ";" if parentheses == 0 => break,
-            _ if parentheses == 0 && (token.word("IS") || token.word("AS")) => {
-                let has_body = tokens
+            _ if parentheses == 0
+                && (token.word("IS") || token.word("AS"))
+                && tokens
                     .peek()
-                    .is_some_and(|next| !next.word("LANGUAGE") && !next.word("EXTERNAL"));
-                return (end, has_body);
+                    .is_some_and(|next| !next.word("LANGUAGE") && !next.word("EXTERNAL")) =>
+            {
+                return (end, true);
             }
             _ => {}
         }
@@ -406,6 +425,37 @@ mod tests {
                 (1, "FUNCTION detail"),
                 (0, "TYPE BODY thing"),
                 (1, "FUNCTION detail"),
+            ]
+        );
+    }
+
+    #[test]
+    fn finds_each_object_type_method_without_selecting_adjacent_signatures() {
+        let source = concat!(
+            "create type inventory authid current_user as object (\n",
+            "  units number,\n",
+            "  member function cost(base number, tax number) return number,\n",
+            "  member procedure replenish(amount number),\n",
+            "  static function empty return inventory\n",
+            ");\n/\n",
+        );
+        let members: Vec<_> = outline_items(source)
+            .into_iter()
+            .skip(1)
+            .map(|item| (item.label, &source[item.bytes]))
+            .collect();
+        assert_eq!(
+            members,
+            [
+                (
+                    "FUNCTION cost".into(),
+                    "function cost(base number, tax number) return number",
+                ),
+                (
+                    "PROCEDURE replenish".into(),
+                    "procedure replenish(amount number)",
+                ),
+                ("FUNCTION empty".into(), "function empty return inventory"),
             ]
         );
     }

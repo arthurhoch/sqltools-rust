@@ -10,7 +10,7 @@
 - Added individual cell selection and a drag preview. Delimited and markup exports retain selected column positions.
 - Matched both original PL/SQL reference profiles for declarations, routines, control flow, conditional compilation, and expression wrapping. Added configurable PL/SQL blank lines and preserved unrecognized directive bodies.
 - Matched all 41 SELECT statements in both original formatting profiles, including recursive queries, nested CASE aliases, and comment placement.
-- Retained the last complete Code Outline while edits leave quoted text, brackets, or PL/SQL units unfinished.
+- Added expandable declarations and selection from the Code Outline. Each worksheet retains its expansion and last complete outline while edits are unfinished.
 - Restored the classic editor display chords and kept the format chords available with either classic keymap. Chord continuations are consumed before reaching the worksheet.
 - Increased checkbox and field contrast in both themes. Tab stays in the active dialog, and the connection list supports keyboard selection.
 - Added matching-token navigation, automatic closing and surrounding, template tooltips, and opening a worksheet path from the cursor.

@@ -142,7 +142,7 @@ pub(super) struct Editor {
     pub caret: usize,
     pub line_column: (usize, usize),
     pub goto: Option<usize>,
-    cursor: Option<Range<usize>>,
+    cursor: Option<(Range<usize>, bool)>,
     pane: Pane,
     highlights: Option<HighlightCache>,
     completion: Vec<String>,
@@ -224,7 +224,7 @@ impl Editor {
         let goto = self.goto.take().inspect(|&line| {
             let character = line_offset(&sheet.text, line);
             if self.cursor.is_none() {
-                self.cursor = Some(character..character);
+                self.cursor = Some((character..character, true));
             }
             self.columns = None;
         });
@@ -370,7 +370,7 @@ impl Editor {
                     }
                 }
                 ui.add_space(7.0);
-                if let Some(range) = self.cursor.take() {
+                if let Some((range, focus)) = self.cursor.take() {
                     let mut state =
                         egui::TextEdit::load_state(ui.ctx(), text_id).unwrap_or_default();
                     state.cursor.set_char_range(Some(CCursorRange::two(
@@ -378,7 +378,9 @@ impl Editor {
                         CCursor::new(range.start),
                     )));
                     state.store(ui.ctx(), text_id);
-                    ui.memory_mut(|memory| memory.request_focus(text_id));
+                    if focus {
+                        ui.memory_mut(|memory| memory.request_focus(text_id));
+                    }
                 }
                 let dark = ui.visuals().dark_mode;
                 let mut frame_base = None;
@@ -510,10 +512,14 @@ impl Editor {
     }
 
     pub(super) fn select_bytes(&mut self, text: &str, range: Range<usize>) {
+        self.select_bytes_with_focus(text, range, true);
+    }
+
+    pub(super) fn select_bytes_with_focus(&mut self, text: &str, range: Range<usize>, focus: bool) {
         self.columns = None;
         let start = text[..range.start].chars().count();
         let end = start + text[range.clone()].chars().count();
-        self.cursor = Some(start..end);
+        self.cursor = Some((start..end, focus));
         self.selection = start..end;
         self.caret = end;
         self.line_column = status_position(&text[..range.end]);
@@ -564,7 +570,8 @@ impl Editor {
             let column = self.line_column.1.saturating_sub(1);
             let width = text.lines().nth(line).map_or(0, |row| row.chars().count());
             let next = line_offset(text, line + 1) + column.min(width);
-            self.cursor = Some(if extend { anchor..next } else { next..next });
+            let range = if extend { anchor..next } else { next..next };
+            self.cursor = Some((range, true));
         }
     }
 
@@ -618,7 +625,7 @@ impl Editor {
     fn sync_column_cursor(&mut self, text: &str) {
         if let Some(columns) = self.columns {
             let caret = columns.caret.cursor(text);
-            self.cursor = Some(caret..caret);
+            self.cursor = Some((caret..caret, true));
             self.selection = caret..caret;
             self.caret = caret;
             self.line_column = (columns.caret.line + 1, columns.caret.column + 1);
