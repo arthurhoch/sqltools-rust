@@ -1,3 +1,4 @@
+pub(crate) mod diagram;
 mod grid;
 mod objects;
 mod session;

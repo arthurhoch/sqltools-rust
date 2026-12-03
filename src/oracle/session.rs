@@ -31,6 +31,15 @@ const PLAN_NODES: u32 = 4_096;
 const QUERY_FETCH_BATCH: usize = 256;
 const FIRST_RESULT_ROWS: usize = 64;
 
+pub(super) fn open_catalog_connection(
+    mut request: ConnectionReply,
+    cancel: &AtomicBool,
+) -> Result<Connection> {
+    request.credentials.profile.read_only = true;
+    request.dbms_output = false;
+    Ok(connect::Candidate::open(&request, cancel)?.connection)
+}
+
 #[derive(Clone, Copy)]
 struct QueryFetch {
     rows: usize,

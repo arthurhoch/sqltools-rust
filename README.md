@@ -54,6 +54,10 @@ Query results show a first batch while the rest of the current page loads. The Q
 
 Double-click an object in Object List to open its dictionary properties, or use **Alt+2**. Object Viewer includes package members and their overloads, partition keys, partitions and subpartitions, type attributes, and LOB storage when applicable.
 
+Use **Tools → Schema Diagram** to view tables and their foreign-key relationships for the schema selected in **Object List**. Select tables in the diagram sidebar to rearrange the view automatically. Drag the canvas to pan, scroll to zoom, or use **Fit** to frame the selection. Use **Locate** to center a table and read its comments and column details. Click a table or column in the diagram to open the same details. The diagram uses a separate read-only connection to load metadata and keeps the selection and layout in memory until you close the window.
+
+For dense selections, the overview shows the tables and total relationship count. Hover over a table or use **Locate** to draw its incoming and outgoing links. In the **Relationships** tab, filter the related tables and select one to jump to it.
+
 Use **File → Compare Worksheet** to compare the current text to its saved file, another tab, or a file on disk. **Print Preview** and **Print** are available from the **File** and **Grid** menus. The preview and PDF export use the same pagination as the printer queue. On macOS and Linux, printer discovery and submission use CUPS.
 
 **Tools → Keyboard Shortcuts** loads the classic keymaps or imports a custom `.keymap` file for supported commands. Use **Tools → Application Launcher** to open a classic `sqlt-launcher.xml` configuration. The launcher also accepts `--launcher --config FILE -- ARGUMENTS` on the command line. File context menus can open TortoiseGit and TortoiseSVN dialogs on Windows or display status, diff, history, and blame from installed command-line clients. [TortoiseGit automation](https://tortoisegit.org/docs/tortoisegit/tgit-automation.html) · [TortoiseSVN automation](https://tortoisesvn.net/docs/release/TortoiseSVN_en/tsvn-automation.html)

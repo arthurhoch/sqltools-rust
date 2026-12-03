@@ -1,0 +1,640 @@
+mod canvas;
+mod layout;
+
+use std::collections::BTreeSet;
+
+use eframe::egui::{
+    self, Align, CentralPanel, Context, Frame, Layout as UiLayout, Panel, RichText, ScrollArea,
+    TextEdit, Ui, ViewportBuilder, ViewportClass, ViewportCommand, ViewportId,
+};
+
+use crate::oracle::{
+    Error, Worker,
+    diagram::{Catalog, CatalogLoad},
+};
+
+use self::{
+    canvas::{Camera, Selection},
+    layout::Layout,
+};
+
+const INITIAL_TABLE_LIMIT: usize = 12;
+
+#[derive(Default)]
+pub(super) struct Diagram {
+    window: Option<Window>,
+    pending: Option<CatalogLoad>,
+}
+
+impl Diagram {
+    pub fn can_open(&self) -> bool {
+        self.window.is_some() || self.pending.is_none()
+    }
+
+    pub fn open(
+        &mut self,
+        worker: &Worker,
+        schema: String,
+        selected: BTreeSet<String>,
+        context: &Context,
+    ) {
+        if self.window.is_some() {
+            context.send_viewport_cmd_to(viewport(), ViewportCommand::Focus);
+            return;
+        }
+        if self.pending.is_some() {
+            return;
+        }
+        let wake = context.clone();
+        let state = match worker.load_diagram_catalog(schema.clone(), move || {
+            wake.request_repaint_of(ViewportId::ROOT);
+        }) {
+            Ok(load) => {
+                self.pending = Some(load);
+                LoadState::Loading(selected)
+            }
+            Err(error) => LoadState::Failed(catalog_error(error)),
+        };
+        self.window = Some(Window { schema, state });
+    }
+
+    pub fn close(&mut self) {
+        self.window = None;
+        if let Some(load) = &self.pending {
+            load.cancel();
+        }
+    }
+
+    pub fn show(&mut self, context: &Context) {
+        if let Some(result) = self.pending.as_ref().and_then(CatalogLoad::poll) {
+            self.pending = None;
+            if let Some(window) = &mut self.window {
+                window.state = match result {
+                    Ok(catalog) => {
+                        let LoadState::Loading(selected) = &window.state else {
+                            return;
+                        };
+                        LoadState::Ready(Box::new(Model::new(catalog, selected)))
+                    }
+                    Err(error) => LoadState::Failed(catalog_error(error)),
+                };
+            }
+        }
+        let Some(window) = &mut self.window else {
+            return;
+        };
+        let builder = ViewportBuilder::default()
+            .with_title(format!("Schema Diagram — {}", window.schema))
+            .with_inner_size([1050.0, 720.0])
+            .with_min_inner_size([730.0, 410.0]);
+        let closed = context.show_viewport_immediate(viewport(), builder, |ui, class| {
+            let native_close = class != ViewportClass::EmbeddedWindow
+                && ui.input(|input| input.viewport().close_requested());
+            native_close || window.show(ui)
+        });
+        if closed {
+            self.close();
+            context.request_repaint();
+        }
+    }
+}
+
+fn viewport() -> ViewportId {
+    ViewportId::from_hash_of("sqltools-schema-diagram")
+}
+
+fn catalog_error(error: Error) -> String {
+    match error {
+        Error::Timeout => "Reading the diagram catalog timed out.".into(),
+        Error::Lost => "The diagram connection was lost.".into(),
+        Error::Database { code, .. } => {
+            format!("Oracle returned ORA-{code:05} while opening the diagram.")
+        }
+        error => error.to_string(),
+    }
+}
+
+struct Window {
+    schema: String,
+    state: LoadState,
+}
+
+enum LoadState {
+    Loading(BTreeSet<String>),
+    Failed(String),
+    Ready(Box<Model>),
+}
+
+impl Window {
+    fn show(&mut self, ui: &mut Ui) -> bool {
+        let mut close = false;
+        Panel::top("schema-diagram-toolbar")
+            .resizable(false)
+            .frame(Frame::new().fill(ui.visuals().panel_fill).inner_margin(8))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.heading(&self.schema);
+                    if let LoadState::Ready(model) = &mut self.state {
+                        ui.separator();
+                        if ui
+                            .button("Fit")
+                            .on_hover_text("Fit selected tables")
+                            .clicked()
+                        {
+                            model.camera.fit();
+                        }
+                        if ui.button("−").on_hover_text("Zoom out").clicked() {
+                            model.camera.zoom(0.83);
+                        }
+                        ui.label(format!("{}%", model.camera.percent()));
+                        if ui.button("+").on_hover_text("Zoom in").clicked() {
+                            model.camera.zoom(1.2);
+                        }
+                    }
+                    ui.with_layout(UiLayout::right_to_left(Align::Center), |ui| {
+                        close = ui.button("Close").clicked();
+                    });
+                });
+            });
+
+        match &mut self.state {
+            LoadState::Ready(model) => model.show(ui),
+            LoadState::Loading(_) => status(ui, "Loading table relationships…"),
+            LoadState::Failed(message) => status(ui, message),
+        }
+        close
+    }
+}
+
+fn status(ui: &mut Ui, message: &str) {
+    CentralPanel::default().show(ui, |ui| {
+        ui.centered_and_justified(|ui| ui.label(message));
+    });
+}
+
+struct Model {
+    catalog: Catalog,
+    matches: Vec<String>,
+    selected: Vec<bool>,
+    filter: String,
+    layout: Layout,
+    camera: Camera,
+    details: Option<Selection>,
+    show_relationships: bool,
+    relationship_filter: String,
+    scroll_to_column: bool,
+}
+
+impl Model {
+    fn new(catalog: Catalog, initial: &BTreeSet<String>) -> Self {
+        let show_all = initial.is_empty() && catalog.tables.len() <= INITIAL_TABLE_LIMIT;
+        let selected: Vec<_> = catalog
+            .tables
+            .iter()
+            .map(|table| show_all || initial.contains(&table.name))
+            .collect();
+        let layout = Layout::arrange(&catalog, &selected);
+        let matches = catalog
+            .tables
+            .iter()
+            .map(|table| table.name.to_lowercase())
+            .collect();
+        Self {
+            catalog,
+            matches,
+            selected,
+            filter: String::new(),
+            layout,
+            camera: Camera::default(),
+            details: None,
+            show_relationships: false,
+            relationship_filter: String::new(),
+            scroll_to_column: false,
+        }
+    }
+
+    fn show(&mut self, ui: &mut Ui) {
+        if self.catalog.tables.is_empty() {
+            status(ui, "No visible tables in this schema.");
+            return;
+        }
+        Panel::left("schema-diagram-tables")
+            .resizable(true)
+            .default_size(238.0)
+            .size_range(170.0..=330.0)
+            .frame(Frame::new().fill(ui.visuals().panel_fill).inner_margin(10))
+            .show(ui, |ui| {
+                let (changed, locate) = self.table_picker(ui);
+                if changed {
+                    self.layout = Layout::arrange(&self.catalog, &self.selected);
+                    self.camera.fit();
+                }
+                if let Some(table) = locate {
+                    self.focus(Selection {
+                        table,
+                        column: None,
+                    });
+                } else if self
+                    .details
+                    .is_some_and(|details| !self.selected[details.table])
+                {
+                    self.details = None;
+                }
+            });
+        self.inspector(ui);
+        Panel::bottom("schema-diagram-legend")
+            .resizable(false)
+            .frame(Frame::new().fill(ui.visuals().panel_fill).inner_margin(8))
+            .show(ui, |ui| {
+                let relationships = self.layout.relationship_count();
+                let label = if self.layout.focuses_relationships() {
+                    format!("{relationships} relationships in selection. Hover or locate a table to see its links.")
+                } else {
+                    format!("Relationships shown: {relationships}    PK  Primary key    FK  Foreign key")
+                };
+                ui.label(
+                    RichText::new(label).small(),
+                )
+                .on_hover_text(
+                    "Arrows point to referenced tables. Click a table or column for details.",
+                );
+            });
+        CentralPanel::default().frame(Frame::NONE).show(ui, |ui| {
+            if let Some(selection) = self
+                .camera
+                .show(ui, &self.catalog, &self.layout, self.details)
+            {
+                self.focus(selection);
+                ui.ctx().request_repaint();
+            }
+        });
+    }
+
+    fn focus(&mut self, selection: Selection) {
+        if let Some(rect) = self.layout.cards[selection.table] {
+            if self
+                .details
+                .is_none_or(|details| details.table != selection.table)
+            {
+                self.relationship_filter.clear();
+            }
+            if selection.column.is_some() {
+                self.show_relationships = false;
+            }
+            self.camera.locate(rect);
+            self.details = Some(selection);
+            self.scroll_to_column = selection.column.is_some();
+        }
+    }
+
+    fn inspector(&mut self, ui: &mut Ui) {
+        let Some(selection) = self.details else {
+            return;
+        };
+        let jump = std::mem::take(&mut self.scroll_to_column);
+        let mut close = false;
+        let mut locate = None;
+        Panel::right("schema-diagram-details")
+            .resizable(true)
+            .default_size(314.0)
+            .size_range(210.0..=440.0)
+            .frame(Frame::new().fill(ui.visuals().panel_fill).inner_margin(12))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.strong("Details");
+                    ui.with_layout(UiLayout::right_to_left(Align::Center), |ui| {
+                        close = ui.small_button("Close details").clicked()
+                    });
+                });
+                ui.heading(&self.catalog.tables[selection.table].name);
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.show_relationships, false, "Comments");
+                    ui.selectable_value(&mut self.show_relationships, true, "Relationships");
+                });
+                ui.separator();
+                if self.show_relationships {
+                    locate = self.related_tables(ui, selection.table);
+                } else {
+                    self.comments(ui, selection, jump);
+                }
+            });
+        if close {
+            self.details = None;
+        } else if let Some(table) = locate {
+            self.focus(Selection {
+                table,
+                column: None,
+            });
+            ui.ctx().request_repaint();
+        }
+    }
+
+    fn comments(&self, ui: &mut Ui, selection: Selection, jump: bool) {
+        let table = &self.catalog.tables[selection.table];
+        ScrollArea::vertical()
+            .id_salt(&table.name)
+            .auto_shrink([false; 2])
+            .show(ui, |ui| {
+                if self.layout.focuses_relationships() {
+                    ui.label(format!(
+                        "{} relationships in selection",
+                        self.layout.table_relationship_count(selection.table)
+                    ));
+                }
+                ui.label(RichText::new("Table comment").strong());
+                show_comment(ui, table.comment.as_deref());
+                ui.add_space(6.0);
+                ui.separator();
+                ui.strong("Columns");
+                for (index, column) in table.columns.iter().enumerate() {
+                    let active = selection.column == Some(index);
+                    let fill = if active {
+                        ui.visuals().selection.bg_fill
+                    } else {
+                        ui.visuals().panel_fill
+                    };
+                    let response = Frame::new()
+                        .fill(fill)
+                        .inner_margin(6)
+                        .show(ui, |ui| {
+                            ui.monospace(RichText::new(&column.name).strong());
+                            let key = match (column.primary, column.foreign) {
+                                (true, true) => " · PK / FK",
+                                (true, false) => " · PK",
+                                (false, true) => " · FK",
+                                (false, false) => "",
+                            };
+                            ui.label(format!("{}{key}", column.data_type));
+                            show_comment(ui, column.comment.as_deref());
+                        })
+                        .response;
+                    if active && jump {
+                        response.scroll_to_me(Some(Align::Center));
+                    }
+                    ui.separator();
+                }
+            });
+    }
+
+    fn related_tables(&mut self, ui: &mut Ui, table: usize) -> Option<usize> {
+        let count = self.layout.table_relationship_count(table);
+        ui.label(format!("{count} relationships in selection"));
+        ui.add(
+            TextEdit::singleline(&mut self.relationship_filter)
+                .hint_text("Filter related tables…")
+                .desired_width(f32::INFINITY),
+        );
+        let filter = self.relationship_filter.trim().to_lowercase();
+        let mut related: Vec<_> = self
+            .layout
+            .table_relationships(table)
+            .map(|link| {
+                if link.child == table {
+                    (link.parent, true)
+                } else {
+                    (link.child, false)
+                }
+            })
+            .filter(|(other, _)| self.matches[*other].contains(&filter))
+            .collect();
+        related.sort_unstable();
+        if related.is_empty() {
+            ui.weak("No matching relationships.");
+        }
+        let height = ui.spacing().interact_size.y;
+        let mut locate = None;
+        ScrollArea::vertical()
+            .id_salt(("schema-diagram-relationships", table))
+            .auto_shrink([false; 2])
+            .show_rows(ui, height, related.len(), |ui, rows| {
+                for &(other, outgoing) in &related[rows] {
+                    ui.push_id((other, outgoing), |ui| {
+                        let direction = if outgoing {
+                            "References"
+                        } else {
+                            "Referenced by"
+                        };
+                        let name = &self.catalog.tables[other].name;
+                        let entry = egui::Button::selectable(false, format!("{direction} {name}"))
+                            .truncate();
+                        if ui
+                            .add(entry)
+                            .on_hover_text(format!("{direction} {name}. Locate table"))
+                            .clicked()
+                        {
+                            locate = Some(other);
+                        }
+                    });
+                }
+            });
+        locate
+    }
+
+    fn table_picker(&mut self, ui: &mut Ui) -> (bool, Option<usize>) {
+        let shown = self.selected.iter().filter(|&&selected| selected).count();
+        ui.label(
+            RichText::new(format!(
+                "Tables · {shown} of {} shown",
+                self.catalog.tables.len()
+            ))
+            .strong(),
+        );
+        ui.add_space(3.0);
+        let filter = ui.add(
+            TextEdit::singleline(&mut self.filter)
+                .hint_text("Filter tables…")
+                .desired_width(f32::INFINITY),
+        );
+        if ui.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
+            filter.request_focus();
+        }
+        let needle = self.filter.trim().to_lowercase();
+        let visible: Vec<_> = self
+            .matches
+            .iter()
+            .enumerate()
+            .filter_map(|(index, name)| name.contains(&needle).then_some(index))
+            .collect();
+        let mut changed = false;
+        let mut locate = None;
+        if filter.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+            locate = visible.first().copied();
+        }
+        ui.horizontal_wrapped(|ui| {
+            let show = if needle.is_empty() {
+                "Show all"
+            } else {
+                "Show matches"
+            };
+            if ui
+                .add_enabled(
+                    visible.iter().any(|&index| !self.selected[index]),
+                    egui::Button::new(show),
+                )
+                .clicked()
+            {
+                for &index in &visible {
+                    self.selected[index] = true;
+                }
+                changed = true;
+            }
+            if ui
+                .add_enabled(shown > 0, egui::Button::new("Clear"))
+                .clicked()
+            {
+                self.selected.fill(false);
+                changed = true;
+            }
+        });
+        ui.separator();
+        if visible.is_empty() {
+            ui.label("No matching tables.");
+        }
+        let height = ui.spacing().interact_size.y;
+        ScrollArea::vertical().auto_shrink([false; 2]).show_rows(
+            ui,
+            height,
+            visible.len(),
+            |ui, rows| {
+                for &index in &visible[rows] {
+                    let name = &self.catalog.tables[index].name;
+                    ui.push_id(index, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.with_layout(UiLayout::right_to_left(Align::Center), |ui| {
+                                if ui
+                                    .small_button("Locate")
+                                    .on_hover_text(format!("Locate {name} and open details"))
+                                    .clicked()
+                                {
+                                    locate = Some(index);
+                                }
+                                let label = egui::WidgetText::from(name.as_str()).into_galley(
+                                    ui,
+                                    Some(egui::TextWrapMode::Truncate),
+                                    (ui.available_width() - 27.0).max(10.0),
+                                    egui::TextStyle::Body,
+                                );
+                                ui.with_layout(UiLayout::left_to_right(Align::Center), |ui| {
+                                    changed |= ui
+                                        .checkbox(&mut self.selected[index], label)
+                                        .on_hover_text(name)
+                                        .changed();
+                                });
+                            });
+                        });
+                    });
+                }
+            },
+        );
+        if let Some(table) = locate {
+            changed |= !self.selected[table];
+            self.selected[table] = true;
+        }
+        (changed, locate)
+    }
+}
+
+fn show_comment(ui: &mut Ui, comment: Option<&str>) {
+    if let Some(comment) = comment.filter(|text| !text.trim().is_empty()) {
+        ui.add(egui::Label::new(comment).wrap().selectable(true));
+    } else {
+        ui.weak("No comment");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Shape, vec2};
+
+    use super::*;
+    use crate::oracle::diagram::{Column, Relationship, Table};
+
+    #[test]
+    fn unchecking_a_table_removes_its_relationship_from_the_canvas() {
+        let context = Context::default();
+        let catalog = Catalog {
+            tables: ["CUSTOMERS", "ORDERS"]
+                .into_iter()
+                .map(|name| Table {
+                    name: name.into(),
+                    comment: Some(format!("Notes for {name}")),
+                    columns: vec![Column {
+                        name: "ID".into(),
+                        data_type: "NUMBER".into(),
+                        comment: Some("Primary identifier".into()),
+                        primary: true,
+                        foreign: false,
+                    }],
+                })
+                .collect(),
+            relationships: vec![Relationship {
+                child: 1,
+                parent: 0,
+            }],
+        };
+        let mut diagram = Diagram {
+            window: Some(Window {
+                schema: "SHOP".into(),
+                state: LoadState::Ready(Box::new(Model::new(catalog, &BTreeSet::new()))),
+            }),
+            pending: None,
+        };
+        let mut paint = |events| {
+            let mut frame = context.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 850.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| diagram.show(ui.ctx()),
+            );
+            frame.textures_delta.clear();
+            frame.shapes
+        };
+        let _ = paint(Vec::new());
+        let _ = paint(Vec::new());
+        let initial = paint(Vec::new());
+        assert!(
+            initial
+                .iter()
+                .any(|item| matches!(item.shape, Shape::CubicBezier(_)))
+        );
+        let checkbox = initial
+            .iter()
+            .filter_map(|item| match &item.shape {
+                Shape::Text(text) if text.galley.text() == "ORDERS" => {
+                    Some(text.pos + text.galley.rect.center().to_vec2())
+                }
+                _ => None,
+            })
+            .min_by(|a, b| a.x.total_cmp(&b.x))
+            .expect("ORDERS checkbox");
+        let _ = paint(vec![Event::PointerMoved(checkbox)]);
+        let _ = paint(vec![Event::PointerButton {
+            pos: checkbox,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        }]);
+        let _ = paint(vec![Event::PointerButton {
+            pos: checkbox,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }]);
+        let after = paint(Vec::new());
+        assert!(
+            !after
+                .iter()
+                .any(|item| matches!(item.shape, Shape::CubicBezier(_)))
+        );
+        let Some(Window {
+            state: LoadState::Ready(model),
+            ..
+        }) = &diagram.window
+        else {
+            panic!("Expected the diagram to remain open");
+        };
+        assert_eq!(model.selected, [true, false]);
+    }
+}

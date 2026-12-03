@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.0
+
+- Added **Tools → Schema Diagram** with table selection, automatic layout, zoom, and Oracle table and column comments. The diagram loads metadata through a separate read-only connection and keeps selections in memory for the life of the window.
+- Dense diagrams show the total number of relationships and draw incoming and outgoing links for the focused table. Filter the **Relationships** tab and select an entry to jump to a related table.
+- Fixed the Windows login cancellation test to wait for socket closure in blocking mode, regardless of the listener’s mode.
+
 ## 0.3.0
 
 - Added per-profile autocommit, off by default. Scripts can switch modes with `SET AUTOCOMMIT ON` and `SET AUTOCOMMIT OFF`. The status bar shows the active mode and flags writes that Oracle did not confirm before a connection loss.

@@ -1,3 +1,4 @@
+mod diagram;
 mod dialogs;
 mod diff;
 mod editor;
@@ -155,6 +156,7 @@ enum Action {
     AbandonConnection,
     Refresh,
     Extract,
+    SchemaDiagram,
     ExtractSettings,
     TransformTable,
     RecycleBin,
@@ -247,6 +249,7 @@ pub(super) struct App {
     print_dialog: Option<PrintDialog>,
     worksheet_diff: Option<diff::DiffDialog>,
     statistics_dialog: Option<statistics::StatisticsDialog>,
+    diagram: diagram::Diagram,
     launcher: Option<launcher::Launcher>,
     administration_review: Option<object_administration::AdministrationReview>,
     source_control_job: Option<source_control::Pending>,
@@ -329,6 +332,7 @@ impl App {
             print_dialog: None,
             worksheet_diff: None,
             statistics_dialog: None,
+            diagram: diagram::Diagram::default(),
             launcher: None,
             administration_review: None,
             source_control_job: None,
@@ -502,6 +506,7 @@ impl App {
         self.connect.forget_session_profile();
         self.binds.clear();
         self.browser.clear_connection();
+        self.diagram.close();
         for document in &mut self.documents {
             document.results.retain_cursors(&[]);
         }
@@ -599,6 +604,9 @@ impl App {
                 Event::Status(status) => {
                     if self.session.can_reconnect && !status.can_reconnect {
                         self.connect.forget_session_profile();
+                    }
+                    if status.connection.is_none() || status.generation != self.session.generation {
+                        self.diagram.close();
                     }
                     if status.connection.is_none()
                         || status.generation != self.session.generation
@@ -1119,6 +1127,7 @@ impl App {
             }
             Action::Refresh => self.refresh_objects(),
             Action::Extract => self.extract_schema(),
+            Action::SchemaDiagram => self.open_schema_diagram(context),
             Action::ExtractSettings => {
                 self.extraction_options = Some(self.preferences.settings.extraction)
             }
@@ -1220,6 +1229,26 @@ impl App {
                 "Extracting schema DDL",
             );
         }
+    }
+
+    fn open_schema_diagram(&mut self, context: &Context) {
+        let Some(worker) = &self.worker else {
+            return;
+        };
+        let schema = if self.browser.schema.trim().is_empty() {
+            self.session.schema.as_str()
+        } else {
+            self.browser.schema.trim()
+        };
+        let selected = self
+            .browser
+            .selected
+            .iter()
+            .filter_map(|&index| self.browser.objects.get(index))
+            .filter(|object| object.owner == schema && object.kind == "TABLE")
+            .map(|object| object.name.clone())
+            .collect();
+        self.diagram.open(worker, schema.into(), selected, context);
     }
 
     fn dialog_open(&self) -> bool {
@@ -1854,6 +1883,7 @@ impl App {
             .show(ui, |ui| self.editor_panel(ui));
         self.suspend_background_focus(&context);
         self.dialogs(&context);
+        self.diagram.show(&context);
         if !self.dialog_open() && self.dialog_return_focus.is_some() {
             context.request_repaint();
         }
@@ -2176,6 +2206,7 @@ impl App {
                     &context,
                     &[
                         ("Refresh Objects", Action::Refresh),
+                        ("Schema Diagram…", Action::SchemaDiagram),
                         ("Extract Schema DDL", Action::Extract),
                         ("Schema Extraction Settings…", Action::ExtractSettings),
                         ("Table Transformation Helper…", Action::TransformTable),
@@ -2251,6 +2282,9 @@ impl App {
     fn enabled(&self, action: Action) -> bool {
         match action {
             Action::ToggleSubstitution => self.job.is_none(),
+            Action::SchemaDiagram => {
+                self.job.is_none() && self.session.connection.is_some() && self.diagram.can_open()
+            }
             Action::Commit
             | Action::Rollback
             | Action::ReadOnly
