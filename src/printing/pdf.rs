@@ -1,5 +1,12 @@
-use std::{borrow::Cow, collections::HashMap, ops::RangeInclusive, path::PathBuf, sync::Arc};
+use std::{
+    borrow::Cow,
+    collections::HashMap,
+    ops::RangeInclusive,
+    path::PathBuf,
+    sync::{Arc, LazyLock},
+};
 
+use eframe::egui;
 use hayro::{PixmapSettings, RenderCache, RenderSettings, hayro_syntax::Pdf};
 use krilla::{
     color::rgb,
@@ -222,15 +229,29 @@ struct Typography {
     size: f32,
 }
 
+// Use the same font data as the UI. Referencing the TTF constants again from
+// this crate can embed a second copy of each file in the Windows executable.
+static BUNDLED_TEXT_FACES: LazyLock<(Blob<u8>, Blob<u8>)> = LazyLock::new(|| {
+    let defaults = egui::FontDefinitions::default();
+    let primary = |family| {
+        let name = &defaults.families[&family][0];
+        Blob::new(Arc::clone(&defaults.font_data[name].font))
+    };
+    (
+        primary(egui::FontFamily::Monospace),
+        primary(egui::FontFamily::Proportional),
+    )
+});
+
 impl Typography {
     fn new(sources: &PrintFonts, size: f32) -> Self {
         let mut fonts = FontContext::new();
         let collection = &mut fonts.collection;
-        let mut register = |sources: &[Blob<u8>], builtin: &'static [u8]| {
+        let mut register = |sources: &[Blob<u8>], builtin: Blob<u8>| {
             sources
                 .iter()
                 .cloned()
-                .chain([Blob::new(Arc::new(builtin))])
+                .chain([builtin])
                 .flat_map(|font| {
                     collection
                         .register_fonts(font, None)
@@ -239,9 +260,13 @@ impl Typography {
                 })
                 .collect::<Vec<_>>()
         };
-        let monospace = register(&sources.monospace, epaint_default_fonts::HACK_REGULAR);
-        let proportional = register(&sources.proportional, epaint_default_fonts::UBUNTU_LIGHT);
-        let fallback = register(&sources.fallback, epaint_default_fonts::NOTO_EMOJI_REGULAR);
+        let (mono, sans) = &*BUNDLED_TEXT_FACES;
+        let monospace = register(&sources.monospace, mono.clone());
+        let proportional = register(&sources.proportional, sans.clone());
+        let fallback = register(
+            &sources.fallback,
+            Blob::new(Arc::new(epaint_default_fonts::NOTO_EMOJI_REGULAR)),
+        );
         collection.set_generic_families(
             GenericFamily::Monospace,
             monospace.into_iter().chain(fallback.iter().copied()),
@@ -448,6 +473,13 @@ mod tests {
             local_time: "16:32:00".into(),
             time_24h: "16:32:00".into(),
         }
+    }
+
+    #[test]
+    fn print_fallbacks_use_the_original_typefaces() {
+        let (mono, sans) = &*BUNDLED_TEXT_FACES;
+        assert_eq!(mono.as_ref(), epaint_default_fonts::HACK_REGULAR);
+        assert_eq!(sans.as_ref(), epaint_default_fonts::UBUNTU_LIGHT);
     }
 
     #[test]

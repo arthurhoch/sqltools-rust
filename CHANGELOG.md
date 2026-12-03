@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.2
+
+- The interface and PDF exporter share the bundled Hack and Ubuntu Light fonts, eliminating duplicate font data on Windows.
+- macOS release executables omit local linker symbols.
+
 ## 0.4.1
 
 - Added **Tools → Schema Diagram** with table selection, automatic layout, zoom, and Oracle table and column comments. The diagram loads metadata through a separate read-only connection and keeps selections in memory for the life of the window.

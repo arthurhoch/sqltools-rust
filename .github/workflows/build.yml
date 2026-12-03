@@ -64,6 +64,9 @@ jobs:
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --all-targets --locked
       - run: cargo build --release --locked
+      - name: Verify release executable
+        if: runner.os == 'Windows' || runner.os == 'macOS'
+        run: cargo test --release --locked --test release_binary
       - name: Package desktop application
         env:
           PLATFORM: ${{ matrix.platform }}
