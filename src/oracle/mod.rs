@@ -736,7 +736,10 @@ mod tests {
         let deadline = Instant::now() + wait;
         loop {
             match listener.accept() {
-                Ok((socket, _)) => return Ok(socket),
+                Ok((socket, _)) => {
+                    socket.set_nonblocking(false)?;
+                    return Ok(socket);
+                }
                 Err(error)
                     if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
                 {
