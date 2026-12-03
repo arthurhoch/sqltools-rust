@@ -5636,9 +5636,9 @@ dependencies = [
 
 [[package]]
 name = "winprint"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2ca299b4fa5b1092da7b966a098f53239d1e7634fcf22927b7b2027a56cd451d"
+checksum = "65c7ef28549436499618bb12373239666830503ea0c1d8b171a1b5f89461c3a2"
 dependencies = [
  "fmt-derive",
  "scopeguard",
