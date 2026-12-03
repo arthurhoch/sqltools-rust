@@ -650,7 +650,7 @@ mod tests {
     use std::{
         io,
         net::{Ipv4Addr, TcpListener, TcpStream},
-        sync::mpsc,
+        sync::{Mutex, mpsc},
         thread,
         time::{Duration, Instant},
     };
@@ -718,6 +718,9 @@ mod tests {
         Ok(())
     }
 
+    // These tests deliberately occupy the same process-wide login permits.
+    static LOGIN_TESTS: Mutex<()> = Mutex::new(());
+
     fn silent_listener() -> io::Result<(TcpListener, Credentials)> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         listener.set_nonblocking(true)?;
@@ -755,6 +758,7 @@ mod tests {
     fn silent_logins_close_their_sockets_and_allow_a_fourth_connection()
     -> Result<(), Box<dyn std::error::Error>> {
         use std::io::Read;
+        let _serial = LOGIN_TESTS.lock().unwrap();
         let (listener, credentials) = silent_listener()?;
         let worker = Worker::start(|| {})?;
         let wait = Duration::from_secs(5);
@@ -763,11 +767,12 @@ mod tests {
                 Task::TestConnection {
                     credentials: credentials.clone(),
                     timeout: 30,
-                    connect_timeout: if attempt == 4 { 30 } else { 1 },
+                    connect_timeout: if attempt == 4 { 30 } else { 2 },
                 },
                 attempt
             ));
-            let mut socket = accept_handshake(&listener, wait)?;
+            let mut socket = accept_handshake(&listener, wait)
+                .map_err(|error| format!("Login {attempt} did not open a socket: {error}"))?;
             let expected = if attempt == 4 {
                 worker.cancel();
                 Error::Cancelled
@@ -789,7 +794,9 @@ mod tests {
             match socket.read_to_end(&mut Vec::new()) {
                 Ok(_) => (),
                 Err(error) if error.kind() == io::ErrorKind::ConnectionReset => (),
-                Err(error) => return Err(error.into()),
+                Err(error) => {
+                    return Err(format!("Login {attempt} did not close its socket: {error}").into());
+                }
             }
         }
         Ok(())
@@ -798,6 +805,7 @@ mod tests {
     #[test]
     fn busy_reconnect_opens_a_new_socket_before_the_old_handshake_returns()
     -> Result<(), Box<dyn std::error::Error>> {
+        let _serial = LOGIN_TESTS.lock().unwrap();
         for use_edited_profile in [false, true] {
             let (old_listener, old_credentials) = silent_listener()?;
             let (new_listener, last_credentials) = silent_listener()?;
