@@ -160,7 +160,7 @@ pub(super) struct Results {
     pub(super) plan_tree: Option<super::plan::PlanTree>,
     pub(super) statistics: super::statistics::Statistics,
     output: Vec<(Option<usize>, String)>,
-    grids: Vec<Grid>,
+    grids: Vec<ResultGrid>,
     active: usize,
     pivot: bool,
     query_grid: GridState,
@@ -169,6 +169,11 @@ pub(super) struct Results {
     bind_value: String,
     bind_kind: BindType,
     bind_null: bool,
+}
+
+struct ResultGrid {
+    grid: Grid,
+    query: Option<String>,
 }
 
 impl Results {
@@ -197,11 +202,12 @@ impl Results {
             .get(self.active)
             .ok_or(crate::printing::PrintError::EmptyGrid)?;
         self.query_grid
-            .print_table(GridView::new(grid, self.pivot), selection)
+            .print_table(GridView::new(&grid.grid, self.pivot), selection)
     }
 
     pub(super) fn retain_cursors(&mut self, active: &[u64]) {
-        for grid in &mut self.grids {
+        for result in &mut self.grids {
+            let grid = &mut result.grid;
             if grid.more.is_some_and(|cursor| !active.contains(&cursor)) {
                 grid.more = None;
             }
@@ -225,10 +231,11 @@ impl Results {
         self.output.push((line, text));
     }
 
-    pub(super) fn add_grid(&mut self, mut grid: Grid, fetch: Option<usize>) {
+    pub(super) fn add_grid(&mut self, mut grid: Grid, fetch: Option<usize>, query: Option<String>) {
         if let Some(index) = fetch
             && let Some(existing) = self.grids.get_mut(index)
         {
+            let existing = &mut existing.grid;
             existing.rows.append(&mut grid.rows);
             existing.more = grid.more;
             if self.active != index {
@@ -242,7 +249,7 @@ impl Results {
             if self.grids.len() == 8 {
                 self.grids.remove(0);
             }
-            self.grids.push(grid);
+            self.grids.push(ResultGrid { grid, query });
             self.active = self.grids.len() - 1;
             self.query_grid.reset_view();
             self.pending_output = None;
@@ -1142,7 +1149,11 @@ impl App {
                                     .selectable_value(
                                         &mut results.active,
                                         index,
-                                        format!("{} {}", index + 1, results.grids[index].title),
+                                        format!(
+                                            "{} {}",
+                                            index + 1,
+                                            results.grids[index].grid.title
+                                        ),
                                     )
                                     .changed()
                                 {
@@ -1152,7 +1163,7 @@ impl App {
                             }
                         });
                 }
-                let grid = &results.grids[results.active];
+                let grid = &results.grids[results.active].grid;
                 ui.label(format!("{} rows", grid.rows.len()));
                 if let Some(cursor) = grid.more
                     && ui
@@ -1167,6 +1178,11 @@ impl App {
                 let view = GridView::new(grid, results.pivot);
                 if ui.small_button("Find…").clicked() {
                     results.query_grid.open_search();
+                }
+                if ui.small_button("Copy As…").clicked() {
+                    event = Some(GridEvent::Output(
+                        results.query_grid.copy_as(view, settings),
+                    ));
                 }
                 for (label, operation) in [("Copy", Transfer::Copy), ("Export…", Transfer::Export)]
                 {
@@ -1187,7 +1203,7 @@ impl App {
                 }
             });
         });
-        let view = GridView::new(&results.grids[results.active], results.pivot);
+        let view = GridView::new(&results.grids[results.active].grid, results.pivot);
         let orientation = if results.pivot {
             "query-pivot"
         } else {
@@ -1234,7 +1250,7 @@ impl App {
             ui.label("Execute a query to work with the grid.");
             return;
         };
-        let view = GridView::new(grid, results.pivot);
+        let view = GridView::new(&grid.grid, results.pivot);
         let request = query_grid::output_menu(ui, view, &results.query_grid, options);
         if ui.button("Copy Column Header").clicked() {
             ui.ctx()
@@ -1295,6 +1311,13 @@ impl App {
     fn perform_grid_output(&mut self, context: &egui::Context, mut request: OutputRequest) {
         if std::mem::take(&mut request.choose_format) {
             let results = &mut self.documents[self.active].results;
+            if let Some(query) = results
+                .grids
+                .get(results.active)
+                .and_then(|result| result.query.as_deref())
+            {
+                request.table = object_reference::query_table(query).unwrap_or_default();
+            }
             results.pending_output = Some(request);
             results.tab = ResultTab::Query;
             self.show_results = true;
@@ -1317,7 +1340,7 @@ impl App {
         } else {
             None
         };
-        let text = match request.render(grid) {
+        let text = match request.render_result(&grid.grid, grid.query.as_deref()) {
             Ok(text) => text,
             Err(error) => {
                 self.notice(error.to_string());
@@ -1339,9 +1362,14 @@ impl App {
     }
 
     fn grid_output_dialog(&mut self, context: &egui::Context) {
-        let Some(mut request) = self.documents[self.active].results.pending_output.take() else {
+        let results = &mut self.documents[self.active].results;
+        let Some(mut request) = results.pending_output.take() else {
             return;
         };
+        let has_query = results
+            .grids
+            .get(results.active)
+            .is_some_and(|result| result.query.is_some());
         let mut options = OutputOptions {
             format: request.format,
             headers: request.headers,
@@ -1351,14 +1379,33 @@ impl App {
         let modal = egui::Modal::new(Id::unique("query-grid-output")).show(context, |ui| {
             ui.heading(request.operation.label());
             grid_options(ui, &mut options);
+            ui.add_enabled_ui(has_query, |ui| {
+                ui.checkbox(&mut request.include_query, "Include Query");
+            });
+            ui.checkbox(&mut request.include_table, "Include Table Name");
+            if request.include_table {
+                ui.horizontal(|ui| {
+                    ui.label("Table Name");
+                    ui.text_edit_singleline(&mut request.table);
+                });
+            }
+            let valid_table = !request.include_table
+                || if options.format == GridFormat::SqlInserts {
+                    object_reference::qualified_table(&request.table)
+                } else {
+                    !request.table.trim().is_empty()
+                };
             ui.horizontal(|ui| {
-                accept = ui.button(request.operation.label()).clicked();
+                accept = ui
+                    .add_enabled(valid_table, egui::Button::new(request.operation.label()))
+                    .clicked();
                 cancel = ui.button("Cancel").clicked();
             });
         });
         request.format = options.format;
         request.headers = options.headers;
         if accept {
+            request.explicit_options = true;
             self.perform_grid_output(context, request);
         } else if !cancel && !modal.should_close() {
             self.documents[self.active].results.pending_output = Some(request);
@@ -1792,6 +1839,65 @@ mod tests {
     use super::*;
 
     #[test]
+    fn copying_a_result_uses_its_own_query_after_worksheet_edits_and_result_switches() {
+        let context = egui::Context::default();
+        let mut app = App::initialize(&context, None, Vec::new());
+        let grid = |number: &str| Grid {
+            title: "Query".into(),
+            columns: vec![oracle::Column {
+                name: "ID".into(),
+                data_type: "NUMBER".into(),
+            }],
+            rows: vec![vec![Cell::Number(number.into())], vec![Cell::Null]],
+            more: None,
+        };
+        let query = "select id from previous_result";
+        let results = &mut app.document_mut().results;
+        results.add_grid(grid("1"), None, Some(query.into()));
+        results.add_grid(grid("2"), None, Some("select id from last_result".into()));
+        results.active = 0;
+        let view = GridView::new(&results.grids[0].grid, false);
+        let request = results.query_grid.copy_as(
+            view,
+            OutputOptions {
+                format: GridFormat::Json,
+                headers: true,
+            },
+        );
+        app.document_mut().sheet.text = "select current_worksheet".into();
+        app.perform_grid_output(&context, request);
+
+        let mut request = app.document_mut().results.pending_output.take().unwrap();
+        assert_eq!(request.table, "previous_result");
+        request.explicit_options = true;
+        request.include_query = true;
+        request.include_table = true;
+        let mut request = Some(request);
+        let mut frame = context.run_ui(egui::RawInput::default(), |ui| {
+            if let Some(request) = request.take() {
+                app.perform_grid_output(ui.ctx(), request);
+            }
+        });
+        frame.textures_delta.clear();
+        let copied = frame
+            .platform_output
+            .commands
+            .iter()
+            .find_map(|command| match command {
+                egui::OutputCommand::CopyText(text) => Some(text),
+                _ => None,
+            })
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_str(copied).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "query": query, "table": "previous_result", "columns": ["ID"], "rows": [[1], [null]],
+            })
+        );
+    }
+
+    #[test]
     fn fetching_preserves_early_rows_after_large_results() {
         let page = |start: usize| Grid {
             title: "Query".into(),
@@ -1805,10 +1911,12 @@ mod tests {
             more: (start < 20_000).then_some(1),
         };
         let mut results = Results::default();
-        results.add_grid(page(0), None);
-        results.add_grid(page(10_000), Some(0));
-        results.add_grid(page(20_000), Some(0));
-        let grid = &results.grids[0];
+        results.add_grid(page(0), None, Some("select id from demo".into()));
+        results.add_grid(page(10_000), Some(0), None);
+        results.add_grid(page(20_000), Some(0), None);
+        let result = &results.grids[0];
+        assert_eq!(result.query.as_deref(), Some("select id from demo"));
+        let grid = &result.grid;
         assert_eq!(grid.rows.len(), 30_000);
         assert_eq!(grid.rows[0][0].text(), "0");
         assert_eq!(grid.rows[29_999][0].text(), "29999");

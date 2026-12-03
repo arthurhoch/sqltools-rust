@@ -176,6 +176,61 @@ fn qualified_name(tokens: &[Lexeme<'_>], start: usize) -> Option<(ObjectName, us
     ))
 }
 
+pub(super) fn query_table(query: &str) -> Option<String> {
+    let first = script::tokens(query)
+        .find(|token| !matches!(token.kind, TokenKind::Comment | TokenKind::Whitespace))?;
+    let tokens = nearby_tokens(query, first.bytes.start)?;
+    if !tokens.first()?.word("SELECT") {
+        return None;
+    }
+    let top_level = |token: &&Lexeme<'_>| token.scope.is_none();
+    if tokens.iter().filter(top_level).any(|token| {
+        ["UNION", "INTERSECT", "MINUS", "EXCEPT"]
+            .iter()
+            .any(|word| token.word(word))
+    }) {
+        return None;
+    }
+    let start = tokens
+        .iter()
+        .position(|token| token.scope.is_none() && token.word("FROM"))?
+        + 1;
+    let (_, mut end) = qualified_name(&tokens, start)?;
+    let table: String = tokens[start..end].iter().map(|token| token.value).collect();
+    if let Some(alias) = tokens.get(end)
+        && !is_clause_word(alias)
+        && alias.identifier().is_some()
+    {
+        end += 1;
+    }
+    if let Some(next) = tokens.get(end)
+        && next.value != ";"
+        && ![
+            "WHERE", "GROUP", "ORDER", "HAVING", "CONNECT", "START", "FETCH", "OFFSET", "FOR",
+        ]
+        .iter()
+        .any(|word| next.word(word))
+    {
+        return None;
+    }
+    Some(table)
+}
+
+pub(super) fn qualified_table(source: &str) -> bool {
+    let source = source.trim();
+    let Some(tokens) = nearby_tokens(source, source.len()) else {
+        return false;
+    };
+    qualified_name(&tokens, 0).is_some_and(|(_, end)| {
+        end == tokens.len()
+            && tokens.first().is_some_and(|token| token.bytes.start == 0)
+            && tokens
+                .last()
+                .is_some_and(|token| token.bytes.end == source.len())
+            && script::tokens(source).all(|token| token.kind != TokenKind::Comment)
+    })
+}
+
 fn source_word(token: &Lexeme<'_>) -> bool {
     ["FROM", "JOIN", "UPDATE", "INTO", "USING"]
         .into_iter()
@@ -234,6 +289,27 @@ fn is_clause_word(token: &Lexeme<'_>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_defaults_to_a_single_named_query_source() {
+        assert_eq!(
+            query_table("-- note\nselect emp.id from \"HR Team\".employees emp where exists (select 1 from t);").as_deref(),
+            Some("\"HR Team\".employees")
+        );
+        for query in [
+            "select * from first, second",
+            "select * from first f join second s on f.id = s.id",
+            "select * from employees@remote",
+            "select * from employees union all select * from contractors",
+            "with c as (select * from employees) select * from c",
+            "select * from (select * from employees)",
+        ] {
+            assert_eq!(query_table(query), None, "{query}");
+        }
+        assert!(qualified_table("  \"HR Team\".\"MixedCase\"  "));
+        assert!(!qualified_table("HR.EMP; drop table HR.SALARY"));
+        assert!(!qualified_table("HR/* comment */.EMP"));
+    }
 
     #[test]
     fn aliases_and_quoted_names_resolve_to_the_correct_catalog_input() {

@@ -702,7 +702,7 @@ impl Session {
                 self.info.pending_transaction = true;
             }
             let cursor = statement.query_named(&refs)?;
-            self.deliver_cursor("Query".into(), cursor, rows, cancel, emit)?
+            self.deliver_cursor("Query".into(), cursor, rows, cancel, emit, Some(source))?
         } else {
             // An interrupted DML/PLSQL call may still have changed the open transaction.
             if !session_control && !transaction_end && !rollback_to {
@@ -754,7 +754,7 @@ impl Session {
                 }
             }
             for (name, cursor) in result_cursors {
-                self.deliver_cursor(name, cursor, rows, cancel, emit)?;
+                self.deliver_cursor(name, cursor, rows, cancel, emit, None)?;
             }
             if schema_change {
                 self.info.schema = self
@@ -794,6 +794,7 @@ impl Session {
         rows: usize,
         cancel: &AtomicBool,
         emit: &impl Fn(Event),
+        query: Option<&str>,
     ) -> Result<String> {
         self.cursor_id = self.cursor_id.wrapping_add(1);
         let mut fetch = Fetch::new(self.cursor_id, title, cursor);
@@ -813,7 +814,13 @@ impl Session {
             }
             self.cursors.push_back(fetch);
         }
-        emit(Event::Grid(grid));
+        emit(match query {
+            Some(query) => Event::QueryResult {
+                grid,
+                query: query.to_owned(),
+            },
+            None => Event::Grid(grid),
+        });
         Ok(summary)
     }
 

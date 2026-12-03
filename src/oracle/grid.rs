@@ -1,5 +1,6 @@
 mod output;
 
+pub(crate) use output::GridOutput;
 pub use output::{GridArea, GridFormat, GridView};
 
 use std::{fmt, io::Read, sync::atomic::AtomicBool};

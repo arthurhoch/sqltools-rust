@@ -124,9 +124,15 @@ pub(crate) fn outline_items(source: &str) -> Vec<OutlineItem> {
             || statement_excerpt(statement.text(source)),
             |(kind, name)| format!("{kind} {name}"),
         );
+        let tail = &source[statement.bytes.end..];
+        let end = if tail.trim_start().starts_with(';') {
+            statement.bytes.end + tail.len() - tail.trim_start().len() + 1
+        } else {
+            statement.bytes.end
+        };
         items.push(OutlineItem {
             line: statement.line,
-            bytes: statement.bytes.clone(),
+            bytes: statement.bytes.start..end,
             depth: 0,
             label,
         });

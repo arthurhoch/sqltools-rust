@@ -68,6 +68,8 @@ pub(super) fn is_fragment(tokens: &[Lexeme<'_>]) -> bool {
                 "IF",
                 "ELSIF",
                 "ELSE",
+                "END",
+                "EXCEPTION",
                 "CASE",
                 "WHEN",
                 "LOOP",
@@ -81,6 +83,21 @@ pub(super) fn is_fragment(tokens: &[Lexeme<'_>]) -> bool {
         })
         || is_unit(tokens)
         || outer_tokens(tokens).any(|index| tokens[index].text == ":=")
+}
+
+pub(super) fn format_fragment(
+    tokens: &[Lexeme<'_>],
+    eol: &'static str,
+    base: usize,
+    options: FormatOptions,
+) -> Option<String> {
+    let first = tokens.iter().find(|token| !token.comment())?;
+    if first.any_word(&["CURSOR", "TYPE", "SUBTYPE", "PRAGMA"])
+        && !outer_tokens(tokens).any(|index| tokens[index].text == ";")
+    {
+        return None;
+    }
+    format_sequence(tokens, eol, base, options, true, 0)
 }
 
 fn create_header<'a>(mut tokens: impl Iterator<Item = Lexeme<'a>>) -> Option<Header> {
@@ -191,18 +208,30 @@ fn format_sequence(
         }
         let forall = layout.header == Some(Header::Forall) && layout.parentheses == 0;
         if (forall || layout.at_boundary && layout.header.is_none()) && sql::starts_dml(token) {
-            let end = statement_end(tokens, index, None)?;
+            let Some(end) = statement_end(tokens, index, None) else {
+                return layout.finish_fragment_with(&tokens[index..]);
+            };
             let gap = if forall || layout.cursor_query {
                 Gap::Line
             } else {
                 layout.item_gap(Item::Dml)
             };
-            sql::emit(
+            let written = layout.writer.output.len();
+            if sql::emit(
                 &tokens[index..end],
                 &mut layout.writer,
                 layout.level + usize::from(layout.cursor_query || forall),
                 gap,
-            )?;
+            )
+            .is_none()
+            {
+                if !fragment {
+                    return None;
+                }
+                // An incomplete DML clause can be rejected after a partial write.
+                layout.writer.output.truncate(written);
+                return layout.finish_fragment_with(&tokens[index..]);
+            }
             layout.next_statement();
             index = end;
             continue;
@@ -256,7 +285,24 @@ fn format_sequence(
             return None;
         }
         if layout.is_opaque(token) {
-            let end = statement_end(tokens, index, layout.frames.last().map(|frame| frame.kind))?;
+            let end = if let Some(end) =
+                statement_end(tokens, index, layout.frames.last().map(|frame| frame.kind))
+            {
+                end
+            } else if fragment
+                && index == 0
+                && let Some(semicolon) = tokens.iter().position(|token| token.text == ";")
+            {
+                // The selection can start after the opening delimiter of a statement.
+                index = semicolon + 1;
+                layout
+                    .writer
+                    .verbatim(&tokens[..index], layout.level, layout.gap);
+                layout.next_statement();
+                continue;
+            } else {
+                return layout.finish_fragment_with(&tokens[index..]);
+            };
             let statement = &tokens[index..end];
             let declaration_scope = layout.frames.last().is_some_and(|frame| {
                 matches!(
@@ -352,9 +398,8 @@ fn format_sequence(
         layout.token(token, next)?;
         index += 1;
     }
-    if layout.parentheses != 0
-        || layout.expression_cases != 0
-        || !fragment && !layout.frames.is_empty()
+    if !fragment
+        && (layout.parentheses != 0 || layout.expression_cases != 0 || !layout.frames.is_empty())
     {
         return None;
     }
@@ -376,6 +421,17 @@ struct Layout<'a> {
 }
 
 impl<'a> Layout<'a> {
+    fn finish_fragment_with(mut self, tokens: &[Lexeme<'a>]) -> Option<String> {
+        if !self.fragment {
+            return None;
+        }
+        for token in tokens {
+            self.writer.output.push_str(token.leading);
+            self.writer.output.push_str(token.text);
+        }
+        Some(self.writer.finish())
+    }
+
     fn wrap_condition(&mut self, tokens: &[Lexeme<'a>]) -> Option<usize> {
         let previous = self.writer.previous?;
         let closer = match self.header {
@@ -610,10 +666,10 @@ impl<'a> Layout<'a> {
             self.open(token, FrameKind::Block, gap);
         } else if self.at_boundary
             && token.word("EXCEPTION")
-            && frame.is_some_and(|frame| frame.kind == FrameKind::Block)
+            && (frame.is_some_and(|frame| frame.kind == FrameKind::Block)
+                || self.fragment && frame.is_none())
         {
-            let frame = self.frames.pop()?;
-            self.level = frame.level;
+            self.level = self.frames.pop().map_or(0, |frame| frame.level);
             self.open(token, FrameKind::Exception, Gap::Line);
         } else if self.at_boundary && token.word("IF") {
             let gap = self.item_gap(Item::ControlFlow);
@@ -726,18 +782,25 @@ impl<'a> Layout<'a> {
                 self.next_statement();
             }
         } else if self.at_boundary && token.word("END") {
-            let frame = self.frames.pop()?;
-            let qualifier = match frame.kind {
-                FrameKind::If => "IF",
-                FrameKind::Case => "CASE",
-                FrameKind::Loop => "LOOP",
-                _ => "",
-            };
-            if !qualifier.is_empty() && !next.is_some_and(|next| next.word(qualifier)) {
+            let frame = self.frames.pop();
+            if let Some(frame) = frame {
+                let qualifier = match frame.kind {
+                    FrameKind::If => "IF",
+                    FrameKind::Case => "CASE",
+                    FrameKind::Loop => "LOOP",
+                    _ => "",
+                };
+                if !qualifier.is_empty()
+                    && !(next.is_some_and(|next| next.word(qualifier))
+                        || self.fragment && next.is_none())
+                {
+                    return None;
+                }
+            } else if !self.fragment {
                 return None;
             }
-            self.level = frame.level;
-            let gap = if frame.kind == FrameKind::Package
+            self.level = frame.map_or(0, |frame| frame.level);
+            let gap = if frame.is_some_and(|frame| frame.kind == FrameKind::Package)
                 && self.writer.options.plsql.blank_after_unit_header
             {
                 Gap::BlankLine

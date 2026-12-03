@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Added JSON to result copying and export, with optional query, table name, and column names in Copy As.
+- Added cursor tracking to the Code Outline, including automatic expansion and scrolling to the current declaration.
+- Formatted incomplete PL/SQL selections while preserving unfinished expressions and the text outside the selection.
 - Restored the classic connection layout and added profile updates, saved passwords in the system credential store, and explicit password reveal.
 - Reconnect authenticates and initializes a candidate session before replacing the current session. An open transaction must be resolved before reconnecting.
 - Reduced Oracle first-page fetch trips by batching rows and reusing the final statistics calibration sample.

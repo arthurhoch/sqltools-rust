@@ -93,9 +93,6 @@ pub fn format_sql_selection_with_options(
     let Some(selection) = source.get(range.clone()) else {
         return String::new();
     };
-    if range.start == 0 && range.end == source.len() {
-        return format_sql_with_options(source, options);
-    }
     let cuts_token = tokens(source)
         .take_while(|token| token.bytes.start < range.end)
         .filter(|token| token.kind != TokenKind::Whitespace)
@@ -103,7 +100,7 @@ pub fn format_sql_selection_with_options(
             token.bytes.start < range.start && range.start < token.bytes.end
                 || token.bytes.start < range.end && range.end < token.bytes.end
         });
-    if cuts_token {
+    if cuts_token || splits_operator(source, range.start) || splits_operator(source, range.end) {
         return selection.to_owned();
     }
 
@@ -111,21 +108,78 @@ pub fn format_sql_selection_with_options(
     let start = selection.len() - selection.trim_start().len();
     if !inner.is_empty() {
         let lexemes = lex(inner);
-        if plsql::is_fragment(&lexemes)
-            && let Some(formatted) = plsql::format(
+        if range.start == 0
+            && range.end == source.len()
+            && plsql::is_unit(&lexemes)
+            && super::outline_is_complete(source)
+        {
+            return format_sql_with_options(source, options);
+        }
+        let offset = range.start + start;
+        let end = offset + inner.len();
+        let in_unit = statements(source)
+            .take_while(|statement| statement.bytes.start <= offset)
+            .any(|statement| {
+                statement.command == Command::Sql
+                    && statement.bytes.end >= end
+                    && (statement.bytes.start < offset || statement.bytes.end > end)
+                    && super::significant_tokens(statement.text(source))
+                        .next()
+                        .is_some_and(|first| {
+                            let text = statement.text(source);
+                            matches!(
+                                super::terminator(first, &text[first.len()..]),
+                                super::Terminator::PlSql
+                            )
+                        })
+            });
+        if in_unit || plsql::is_fragment(&lexemes) {
+            if let Some(formatted) = plsql::format_fragment(
                 &lexemes,
                 line_ending(source),
-                indentation(source, range.start + start),
+                indentation(source, offset),
                 options,
-                true,
             )
-            && same_tokens(&lexemes, &formatted, options)
-        {
-            let end = start + inner.len();
-            return format!("{}{formatted}{}", &selection[..start], &selection[end..]);
+            .filter(|formatted| same_tokens(&lexemes, formatted, options))
+            {
+                return format!(
+                    "{}{formatted}{}",
+                    &selection[..start],
+                    &source[end..range.end]
+                );
+            }
+            if in_unit {
+                return selection.to_owned();
+            }
         }
     }
     format_statements(selection, source, range.start, options)
+}
+
+fn splits_operator(source: &str, offset: usize) -> bool {
+    offset
+        .checked_sub(1)
+        .and_then(|start| source.get(start..=offset))
+        .is_some_and(compound_symbol)
+}
+
+fn compound_symbol(symbol: &str) -> bool {
+    matches!(
+        symbol,
+        ":=" | "=>"
+            | "||"
+            | "<="
+            | ">="
+            | "<>"
+            | "!="
+            | "~="
+            | "^="
+            | ".."
+            | "**"
+            | "<<"
+            | ">>"
+            | "@@"
+    )
 }
 
 fn format_statements(
@@ -287,22 +341,7 @@ fn lex(source: &str) -> Vec<Lexeme<'_>> {
             && let Some(previous) = result
                 .last_mut()
                 .filter(|item| item.kind == TokenKind::Symbol)
-            && matches!(
-                &source[last_start..end],
-                ":=" | "=>"
-                    | "||"
-                    | "<="
-                    | ">="
-                    | "<>"
-                    | "!="
-                    | "~="
-                    | "^="
-                    | ".."
-                    | "**"
-                    | "<<"
-                    | ">>"
-                    | "@@"
-            )
+            && compound_symbol(&source[last_start..end])
         {
             previous.text = &source[last_start..end];
         } else {
@@ -898,6 +937,47 @@ mod tests {
             format_sql_selection(&document, 8..8 + cursor.len()),
             "cursor c is\n  select department_id\n  from emp;"
         );
+    }
+
+    #[test]
+    fn formats_complete_parts_of_a_partial_block_without_closing_the_fragment() {
+        let fragment = "arg   ); if  flag then n  :=  1;\r\n      process(  unfinished";
+        let source = format!(
+            "begin\r\n  process(first, {fragment}\r\n      , 2);\r\n  end if;\r\nend;\r\n/"
+        );
+        let start = source.find(fragment).unwrap();
+        let end = start + fragment.len();
+        let replacement = format_sql_selection(&source, start..end);
+        assert_eq!(
+            replacement,
+            "arg   );\r\n  if flag then\r\n    n := 1;\r\n      process(  unfinished"
+        );
+        let mut edited = source.clone();
+        edited.replace_range(start..end, &replacement);
+        assert!(edited.starts_with(&source[..start]));
+        assert!(edited.ends_with(&source[end..]));
+    }
+
+    #[test]
+    fn formats_orphan_clauses_and_preserves_partial_declarations_and_operators() {
+        let branch = "elsif  present then value   :=  1; end if";
+        let source = format!("begin\n  if missing then null;\n  {branch};\nend;\n/");
+        let start = source.find(branch).unwrap();
+        assert_eq!(
+            format_sql_selection(&source, start..start + branch.len()),
+            "elsif present then\n    value := 1;\n  end if"
+        );
+        let declaration = "cursor c is select    x from t";
+        let source = format!("declare\n  {declaration};\nbegin null; end;\n/");
+        let start = source.find(declaration).unwrap();
+        assert_eq!(
+            format_sql_selection(&source, start..start + declaration.len()),
+            declaration
+        );
+        let source = "begin x := a ||  b; end;";
+        let start = source.find("||").unwrap() + 1;
+        let end = source.find(';').unwrap() + 1;
+        assert_eq!(format_sql_selection(source, start..end), "|  b;");
     }
 
     #[test]

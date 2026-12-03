@@ -50,7 +50,7 @@ fn grid(events: &[Event]) -> Result<&Grid, Box<dyn Error>> {
     events
         .iter()
         .find_map(|event| match event {
-            Event::Grid(grid) => Some(grid),
+            Event::Grid(grid) | Event::QueryResult { grid, .. } => Some(grid),
             _ => None,
         })
         .ok_or_else(|| "No query result was emitted".into())
@@ -424,10 +424,11 @@ fn worksheet_fetch_window_keeps_page_boundaries_and_select_output() -> Result<()
         )?;
     }
     let started = Instant::now();
+    let query = "SELECT LEVEL FROM SYS.DUAL CONNECT BY LEVEL <= 1101";
     let first = invoke(
         &worker,
         Task::Run {
-            source: "SELECT LEVEL FROM SYS.DUAL CONNECT BY LEVEL <= 1101".into(),
+            source: query.into(),
             start_line: 1,
             rows: 1_000,
             statistics: stats_available,
@@ -435,6 +436,9 @@ fn worksheet_fetch_window_keeps_page_boundaries_and_select_output() -> Result<()
         },
     )?;
     let elapsed = started.elapsed();
+    assert!(first.iter().any(
+        |event| matches!(event, Event::QueryResult { query: submitted, .. } if submitted == query)
+    ));
     let first_page = grid(&first)?;
     assert!(first_page.rows.len() == 1_000 && first_page.rows[999][0].text() == "1000");
     if stats_available {

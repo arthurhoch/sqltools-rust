@@ -11,6 +11,7 @@ pub enum GridFormat {
     PlainText,
     Csv,
     Tsv,
+    Json,
     XmlElements,
     XmlAttributes,
     Html,
@@ -21,10 +22,11 @@ pub enum GridFormat {
 }
 
 impl GridFormat {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::PlainText,
         Self::Csv,
         Self::Tsv,
+        Self::Json,
         Self::XmlElements,
         Self::XmlAttributes,
         Self::Html,
@@ -39,6 +41,7 @@ impl GridFormat {
             Self::PlainText => "Plain Text",
             Self::Csv => "CSV",
             Self::Tsv => "Tab Delimited",
+            Self::Json => "JSON",
             Self::XmlElements => "XML Elements",
             Self::XmlAttributes => "XML Attributes",
             Self::Html => "HTML",
@@ -54,11 +57,61 @@ impl GridFormat {
             Self::PlainText => "txt",
             Self::Csv => "csv",
             Self::Tsv => "tsv",
+            Self::Json => "json",
             Self::XmlElements | Self::XmlAttributes => "xml",
             Self::Html => "html",
             Self::SqlValues | Self::SqlExpression | Self::SqlInList | Self::SqlInserts => "sql",
         }
     }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct GridOutput<'a> {
+    pub headers: bool,
+    pub query: Option<&'a str>,
+    pub table: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct JsonResult<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    table: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    query: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    columns: Option<Vec<Cow<'a, str>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    row_labels: Option<Vec<Cow<'a, str>>>,
+    rows: Vec<Vec<JsonCell<'a>>>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum JsonCell<'a> {
+    Null,
+    Boolean(bool),
+    Number(serde_json::Number),
+    Text(&'a str),
+}
+
+fn with_text_metadata(data: String, options: GridOutput<'_>) -> String {
+    if options.table.is_none() && options.query.is_none() {
+        return data;
+    }
+    let mut output = String::new();
+    if let Some(table) = options.table {
+        for line in table.lines() {
+            let _ = writeln!(output, "-- Table: {line}");
+        }
+    }
+    if let Some(query) = options.query {
+        output.push_str("-- Query:\n");
+        for line in query.split_terminator(['\r', '\n']) {
+            let _ = writeln!(output, "-- {line}");
+        }
+    }
+    output.push_str(&data);
+    output
 }
 
 /// Coordinates in the displayed grid, where transposing exchanges rows and columns.
@@ -174,12 +227,36 @@ impl<'a> GridView<'a> {
         format: GridFormat,
         include_headers: bool,
     ) -> io::Result<String> {
+        let headers = match format {
+            GridFormat::Html
+            | GridFormat::XmlAttributes
+            | GridFormat::XmlElements
+            | GridFormat::SqlInserts => true,
+            GridFormat::Json => include_headers,
+            _ => include_headers && !(area.rows.len() == 1 && area.columns.len() == 1),
+        };
+        self.export_with(
+            area,
+            format,
+            GridOutput {
+                headers,
+                ..Default::default()
+            },
+        )
+    }
+
+    pub(crate) fn export_with(
+        self,
+        area: &GridArea,
+        format: GridFormat,
+        options: GridOutput<'_>,
+    ) -> io::Result<String> {
         use GridFormat::*;
         let (rows, columns) = self.size();
         if area.rows.end > rows || area.columns.end > columns {
             return Err(io::Error::other("The result selection no longer exists."));
         }
-        if area.columns.is_empty() {
+        if area.columns.is_empty() && format != Json {
             return Ok(String::new());
         }
         if self.included.is_some()
@@ -189,13 +266,16 @@ impl<'a> GridView<'a> {
                 "Choose a rectangular selection for SQL output.",
             ));
         }
-        let headers = include_headers && !(area.rows.len() == 1 && area.columns.len() == 1);
         match format {
-            PlainText => Ok(self.plain_text(area, headers)),
-            Csv | Tsv => self.delimited(area, headers, if format == Csv { b',' } else { b'\t' }),
-            Html => Ok(self.html(area)),
-            XmlElements | XmlAttributes => Ok(self.xml(area, format == XmlAttributes)),
-            SqlValues | SqlExpression | SqlInList | SqlInserts => self.sql(area, format),
+            Json => self.json(area, options),
+            PlainText => Ok(with_text_metadata(
+                self.plain_text(area, options.headers),
+                options,
+            )),
+            Csv | Tsv => self.delimited(area, options, if format == Csv { b',' } else { b'\t' }),
+            Html => Ok(self.html(area, options)),
+            XmlElements | XmlAttributes => Ok(self.xml(area, format == XmlAttributes, options)),
+            SqlValues | SqlExpression | SqlInList | SqlInserts => self.sql(area, format, options),
         }
     }
 
@@ -274,11 +354,23 @@ impl<'a> GridView<'a> {
         out
     }
 
-    fn delimited(self, area: &GridArea, headers: bool, delimiter: u8) -> io::Result<String> {
+    fn delimited(
+        self,
+        area: &GridArea,
+        options: GridOutput<'_>,
+        delimiter: u8,
+    ) -> io::Result<String> {
         let mut writer = csv::WriterBuilder::new()
             .delimiter(delimiter)
+            .flexible(options.table.is_some() || options.query.is_some())
             .from_writer(Vec::new());
-        if headers && !self.transposed {
+        if let Some(table) = options.table {
+            writer.write_record(["Table", table])?;
+        }
+        if let Some(query) = options.query {
+            writer.write_record(["Query", query])?;
+        }
+        if options.headers && !self.transposed {
             writer.write_record(
                 area.columns
                     .clone()
@@ -286,7 +378,7 @@ impl<'a> GridView<'a> {
             )?;
         }
         for row in area.rows.clone() {
-            let label = (headers && self.transposed).then(|| self.row_label(row));
+            let label = (options.headers && self.transposed).then(|| self.row_label(row));
             writer.write_record(
                 label
                     .as_deref()
@@ -301,11 +393,66 @@ impl<'a> GridView<'a> {
         String::from_utf8(bytes).map_err(io::Error::other)
     }
 
-    fn html(self, area: &GridArea) -> String {
+    fn json(self, area: &GridArea, options: GridOutput<'_>) -> io::Result<String> {
+        let rows: Vec<Vec<_>> = area
+            .rows
+            .clone()
+            .map(|row| {
+                area.columns
+                    .clone()
+                    .map(|column| match self.cell(row, column) {
+                        None | Some(Cell::Null) => JsonCell::Null,
+                        Some(Cell::Number(value)) => value
+                            .parse()
+                            .map_or(JsonCell::Text(value), JsonCell::Number),
+                        Some(Cell::Text(value))
+                            if self
+                                .metadata(row, column)
+                                .data_type
+                                .eq_ignore_ascii_case("BOOLEAN") =>
+                        {
+                            if value.eq_ignore_ascii_case("true") {
+                                JsonCell::Boolean(true)
+                            } else if value.eq_ignore_ascii_case("false") {
+                                JsonCell::Boolean(false)
+                            } else {
+                                JsonCell::Text(value)
+                            }
+                        }
+                        Some(cell) => JsonCell::Text(cell.text()),
+                    })
+                    .collect()
+            })
+            .collect();
+        if !options.headers && options.query.is_none() && options.table.is_none() {
+            return serde_json::to_string_pretty(&rows).map_err(io::Error::other);
+        }
+        let result = JsonResult {
+            table: options.table,
+            query: options.query,
+            columns: options.headers.then(|| {
+                area.columns
+                    .clone()
+                    .map(|column| self.header(column))
+                    .collect()
+            }),
+            row_labels: (options.headers && self.transposed)
+                .then(|| area.rows.clone().map(|row| self.row_label(row)).collect()),
+            rows,
+        };
+        serde_json::to_string_pretty(&result).map_err(io::Error::other)
+    }
+
+    fn html(self, area: &GridArea, options: GridOutput<'_>) -> String {
         let mut out = String::from(
             "<!DOCTYPE html>\n<html lang=\"en\"><meta charset=\"utf-8\"><title>Query Result</title>\n<table>\n",
         );
-        if !self.transposed {
+        if let Some(table) = options.table {
+            out.push_str("<caption>");
+            markup(&mut out, table, false);
+            out.push_str("</caption>\n");
+        }
+        if options.headers && !self.transposed {
             out.push_str("  <tr>");
             for col in area.columns.clone() {
                 out.push_str("<th>");
@@ -316,7 +463,7 @@ impl<'a> GridView<'a> {
         }
         for row in area.rows.clone() {
             out.push_str("  <tr>");
-            if self.transposed {
+            if options.headers && self.transposed {
                 out.push_str("<th>");
                 markup(&mut out, &self.row_label(row), false);
                 out.push_str("</th>");
@@ -328,18 +475,31 @@ impl<'a> GridView<'a> {
             }
             out.push_str("</tr>\n");
         }
-        out.push_str("</table>\n</html>\n");
+        out.push_str("</table>\n");
+        if let Some(query) = options.query {
+            out.push_str("<pre>");
+            markup(&mut out, query, false);
+            out.push_str("</pre>\n");
+        }
+        out.push_str("</html>\n");
         out
     }
 
-    fn xml(self, area: &GridArea, attributes: bool) -> String {
+    fn xml(self, area: &GridArea, attributes: bool, options: GridOutput<'_>) -> String {
         let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<data>\n");
+        for (tag, content) in [("table-name", options.table), ("query", options.query)] {
+            if let Some(content) = content {
+                let _ = write!(out, "  <{tag}>");
+                markup(&mut out, content, false);
+                let _ = writeln!(out, "</{tag}>");
+            }
+        }
         let mut used = BTreeSet::new();
         let names: Vec<_> = area
             .columns
             .clone()
             .map(|column| {
-                let name = if self.transposed {
+                let name = if self.transposed || !options.headers {
                     format!("Column-{}", column + 1)
                 } else {
                     xml_name(&self.header(column))
@@ -380,7 +540,12 @@ impl<'a> GridView<'a> {
         out
     }
 
-    fn sql(self, area: &GridArea, format: GridFormat) -> io::Result<String> {
+    fn sql(
+        self,
+        area: &GridArea,
+        format: GridFormat,
+        options: GridOutput<'_>,
+    ) -> io::Result<String> {
         if area.rows.is_empty() {
             return Ok(String::new());
         }
@@ -388,11 +553,25 @@ impl<'a> GridView<'a> {
             return Err(io::Error::other("Turn off Pivot to generate SQL INSERTs."));
         }
         let multiple = area.columns.len() > 1;
-        let names = matches!(format, GridFormat::SqlInList | GridFormat::SqlInserts)
+        let names = (format == GridFormat::SqlInList
+            || format == GridFormat::SqlInserts && options.headers)
             .then(|| self.column_list(area));
-        let mut out = String::new();
+        let table = options.table;
+        let mut out = with_text_metadata(
+            String::new(),
+            GridOutput {
+                table: if format == GridFormat::SqlInserts {
+                    None
+                } else {
+                    table
+                },
+                ..options
+            },
+        );
         if format == GridFormat::SqlInserts {
-            out.push_str("-- Replace target_table with the destination table.\n");
+            if table.is_none() {
+                out.push_str("-- Replace target_table with the destination table.\n");
+            }
         } else if let (GridFormat::SqlInList, false, Some(names)) =
             (format, self.transposed, &names)
         {
@@ -447,12 +626,11 @@ impl<'a> GridView<'a> {
                     out.push('\n');
                 }
                 (GridFormat::SqlInserts, false) => {
-                    let names = names.as_deref().unwrap_or_default();
-                    let _ = writeln!(
-                        out,
-                        "INSERT INTO target_table ({names})\n  VALUES ({});",
-                        values.join(", ")
-                    );
+                    let _ = write!(out, "INSERT INTO {}", table.unwrap_or("target_table"));
+                    if let Some(names) = &names {
+                        let _ = write!(out, " ({names})");
+                    }
+                    let _ = writeln!(out, "\n  VALUES ({});", values.join(", "));
                 }
                 _ => {
                     out.push_str(&values.join(", "));
@@ -630,5 +808,81 @@ mod tests {
             "Name & label\tD'A<&\t\nName + label\t\"line\nnext\"\t\"\"\"quoted\"\"\""
         );
         assert!(view.export(&area, GridFormat::SqlInserts, true).is_err());
+    }
+
+    #[test]
+    fn json_keeps_result_types_and_includes_only_requested_metadata() {
+        let mut grid = result();
+        grid.columns[2].name = grid.columns[1].name.clone();
+        grid.columns[3].data_type = "BOOLEAN".into();
+        grid.rows[0][3] = Cell::Text("true".into());
+        let view = GridView::new(&grid, false);
+        let area = view.area();
+        let query = "select *\nfrom \"Example Schema\".items";
+        let options = GridOutput {
+            headers: true,
+            query: Some(query),
+            table: Some("\"Example Schema\".items"),
+        };
+        let text = view.export_with(&area, GridFormat::Json, options).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(json["query"], query);
+        assert_eq!(json["table"], "\"Example Schema\".items");
+        assert_eq!(json["columns"][1], json["columns"][2]);
+        assert_eq!(
+            json["rows"][0][0].to_string(),
+            "123456789012345678901234567890123456789"
+        );
+        assert_eq!(json["rows"][0][2], "line\nnext");
+        assert_eq!(json["rows"][0][3], true);
+        assert!(json["rows"][1][1].is_null());
+
+        let text = view.export(&area, GridFormat::Json, false).unwrap();
+        let data: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(data, json["rows"]);
+        let empty = GridArea {
+            rows: 0..0,
+            columns: 0..0,
+        };
+        assert_eq!(view.export(&empty, GridFormat::Json, false).unwrap(), "[]");
+    }
+
+    #[test]
+    fn csv_quotes_query_metadata_and_inserts_use_the_requested_table_and_headers() {
+        let grid = result();
+        let view = GridView::new(&grid, false);
+        let area = view.area();
+        let query = "select id, \"Name & label\"\nfrom demo";
+        let options = GridOutput {
+            headers: true,
+            query: Some(query),
+            table: Some("HR.demo"),
+        };
+        let csv = view.export_with(&area, GridFormat::Csv, options).unwrap();
+        let mut reader = csv::ReaderBuilder::new()
+            .has_headers(false)
+            .flexible(true)
+            .from_reader(csv.as_bytes());
+        let rows = reader.records().collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(&rows[0], &["Table", "HR.demo"][..]);
+        assert_eq!(&rows[1], &["Query", query][..]);
+        assert_eq!(
+            &rows[2],
+            &["ID", "Name & label", "Name + label", "Created"][..]
+        );
+
+        let inserts = view
+            .export_with(
+                &area,
+                GridFormat::SqlInserts,
+                GridOutput {
+                    headers: false,
+                    ..options
+                },
+            )
+            .unwrap();
+        assert!(inserts.starts_with("-- Query:\n-- select id, \"Name & label\"\n-- from demo\n"));
+        assert!(inserts.contains("INSERT INTO HR.demo\n  VALUES"));
+        assert!(!inserts.contains("target_table"));
     }
 }

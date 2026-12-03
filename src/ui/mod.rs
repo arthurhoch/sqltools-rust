@@ -550,7 +550,14 @@ impl App {
                             .as_mut()
                             .filter(|job| job.document == id)
                             .and_then(|job| job.fetching.take());
-                        self.documents[index].results.add_grid(grid, fetch);
+                        self.documents[index].results.add_grid(grid, fetch, None);
+                    }
+                }
+                Event::QueryResult { grid, query } => {
+                    if let Some(index) = document {
+                        self.documents[index]
+                            .results
+                            .add_grid(grid, None, Some(query));
                     }
                 }
                 Event::Plan(plan) => {

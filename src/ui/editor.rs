@@ -1509,16 +1509,19 @@ impl App {
                         }
                     }
                 } else {
-                    let range = if selection.is_empty() {
-                        0..text.len()
+                    let (range, formatted) = if selection.is_empty() {
+                        (
+                            0..text.len(),
+                            script::format_sql_with_options(text, format_options),
+                        )
                     } else {
-                        selection
+                        let formatted = script::format_sql_selection_with_options(
+                            text,
+                            selection.clone(),
+                            format_options,
+                        );
+                        (selection, formatted)
                     };
-                    let formatted = script::format_sql_selection_with_options(
-                        text,
-                        range.clone(),
-                        format_options,
-                    );
                     if formatted != text[range.clone()] {
                         replace_range(document, range, &formatted);
                     }

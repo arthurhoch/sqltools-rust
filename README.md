@@ -33,6 +33,8 @@ Use **File → Workspace** to open or save classic `.oe-workspace` files. **Snap
 
 **View → Open Files** (**Alt+9**) lists worksheets by name. Its context menu can save, close, or copy the location of each worksheet. Use **Window** to cascade or tile worksheets and **Ctrl+Tab** to return to the previous worksheet. In a focused query result, **Ctrl+F** (**Cmd+F** on macOS) searches loaded rows, and **F3** and **Shift+F3** move between matches. Open a column heading's menu to sort the result.
 
+Use **Copy As…** in the Query pane to copy selected cells or all fetched rows when there is no selection. Choose JSON, CSV, tab-delimited text, HTML, XML, or SQL and select which metadata to include. SQLTools suggests the table name for a query against a single named source. The table name is editable. JSON includes metadata and rows in separate fields. CSV and tab-delimited output put optional table and query information in leading records.
+
 Double-click an object in Object List to open its dictionary properties, or use **Alt+2**. Object Viewer includes package members and their overloads, partition keys, partitions and subpartitions, type attributes, and LOB storage when applicable.
 
 Use **File → Compare Worksheet** to compare the current text to its saved file, another tab, or a file on disk. **Print Preview** and **Print** are available from the **File** and **Grid** menus. The preview and PDF export use the same pagination as the printer queue. On macOS and Linux, printer discovery and submission use CUPS.
@@ -40,6 +42,8 @@ Use **File → Compare Worksheet** to compare the current text to its saved file
 **Tools → Keyboard Shortcuts** loads the classic keymaps or imports a custom `.keymap` file for supported commands. Use **Tools → Application Launcher** to open a classic `sqlt-launcher.xml` configuration. The launcher also accepts `--launcher --config FILE -- ARGUMENTS` on the command line. File context menus can open TortoiseGit and TortoiseSVN dialogs on Windows or display status, diff, history, and blame from installed command-line clients. [TortoiseGit automation](https://tortoisegit.org/docs/tortoisegit/tgit-automation.html) · [TortoiseSVN automation](https://tortoisesvn.net/docs/release/TortoiseSVN_en/tsvn-automation.html)
 
 Use **Text/Format → Format SQL** to format a worksheet or selection. Hold **Shift** when choosing the command to open formatting settings. Expand **PL/SQL blank lines** to adjust spacing around declarations, subprograms, control flow, DML, and comments. The Cell Viewer offers a native preview for supported HTML and XML values and copies the original cell text.
+
+When formatting a PL/SQL selection, the formatter preserves unfinished expressions it cannot interpret and formats the surrounding statements it recognizes. **View → Code Outline** highlights and reveals the most specific statement or declaration at the worksheet cursor.
 
 Use **Ctrl+]** to navigate between matching delimiters and SQL or PL/SQL block markers. **Ctrl+Shift+]** selects the range, and **Ctrl+K**, then **F**, opens the worksheet named at the cursor. Use **View → Code Folding** to collapse blocks. **Ctrl+Shift+V** (**Cmd+Shift+V** on macOS) pastes from the worksheet clipboard ring. Repeat the shortcut to cycle through the entries. Automatic closing and surrounding are configurable under **Tools → Settings**.
 

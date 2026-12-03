@@ -10,7 +10,7 @@ use eframe::egui::{
     Sense, Stroke, Ui, Vec2, pos2, vec2,
 };
 
-use crate::oracle::{Cell, Grid, GridArea, GridFormat, GridView};
+use crate::oracle::{Cell, Grid, GridArea, GridFormat, GridOutput, GridView};
 
 use super::{GridDrop, grid_font};
 use rows::{SortColumn, SortedRows};
@@ -47,6 +47,10 @@ pub(super) struct OutputRequest {
     pub headers: bool,
     pub area: GridArea,
     pub choose_format: bool,
+    pub explicit_options: bool,
+    pub include_query: bool,
+    pub include_table: bool,
+    pub table: String,
     transposed: bool,
     order: Option<Rc<[usize]>>,
     cells: Option<CellMask>,
@@ -54,12 +58,30 @@ pub(super) struct OutputRequest {
 
 impl OutputRequest {
     pub(super) fn render(&self, grid: &Grid) -> io::Result<String> {
+        self.render_result(grid, None)
+    }
+
+    pub(super) fn render_result(&self, grid: &Grid, query: Option<&str>) -> io::Result<String> {
         let view = GridView::new(grid, self.transposed).with_order(self.order.as_deref());
+        let render = |view: GridView<'_>| {
+            if self.explicit_options {
+                view.export_with(
+                    &self.area,
+                    self.format,
+                    GridOutput {
+                        headers: self.headers,
+                        query: query.filter(|_| self.include_query),
+                        table: self.include_table.then_some(self.table.trim()),
+                    },
+                )
+            } else {
+                view.export(&self.area, self.format, self.headers)
+            }
+        };
         if let Some(cells) = &self.cells {
-            view.with_mask(&|row, column| cells.contains(row, column))
-                .export(&self.area, self.format, self.headers)
+            render(view.with_mask(&|row, column| cells.contains(row, column)))
         } else {
-            view.export(&self.area, self.format, self.headers)
+            render(view)
         }
     }
 }
@@ -229,6 +251,15 @@ impl GridState {
         handled
     }
 
+    pub(super) fn copy_as(&self, view: GridView<'_>, options: OutputOptions) -> OutputRequest {
+        let scope = if self.selection_explicit {
+            Scope::Selection
+        } else {
+            Scope::All
+        };
+        self.request_scope(view, Transfer::Copy, options, scope, true)
+    }
+
     pub(super) fn request(
         &self,
         view: GridView<'_>,
@@ -299,6 +330,10 @@ impl GridState {
             headers: options.headers,
             area,
             choose_format,
+            explicit_options: false,
+            include_query: false,
+            include_table: false,
+            table: String::new(),
             transposed: view.transposed,
             order: records.map(Rc::from).or(order),
             cells,
@@ -967,6 +1002,11 @@ pub(super) fn output_menu(
     }
     ui.add_enabled_ui(has_data, |ui| {
         ui.menu_button("Copy As", |ui| {
+            if ui.button("Copy with Options…").clicked() {
+                request = Some(state.copy_as(view, options));
+                ui.close();
+            }
+            ui.separator();
             for format in GridFormat::ALL {
                 if ui.button(format.label()).clicked() {
                     request = Some(state.request(

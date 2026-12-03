@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
+pub(crate) use grid::GridOutput;
 pub use grid::{Cell, Column, Grid, GridArea, GridFormat, GridView};
 pub use objects::{
     DdlOptions, Identifier, OBJECT_TYPES, ObjectAdministration, ObjectDetails, ObjectName,
@@ -198,6 +199,10 @@ pub struct PlanNode {
 pub enum Event {
     Status(SessionInfo),
     Grid(Grid),
+    QueryResult {
+        grid: Grid,
+        query: String,
+    },
     Plan(Grid),
     PlanTree {
         nodes: Vec<PlanNode>,

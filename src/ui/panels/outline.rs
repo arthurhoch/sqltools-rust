@@ -26,6 +26,7 @@ impl OutlineCache {
 
     pub(super) fn show(&mut self, ui: &mut Ui, document: &mut Document) {
         let outline = self.update(document.id, &document.sheet.text);
+        outline.follow_caret(document.editor.caret);
         let Some(action) = outline.show(ui, document.id) else {
             return;
         };
@@ -66,6 +67,7 @@ impl OutlineCache {
             }
             Action::ToggleBranch(index) => outline.toggle(index),
             Action::SetExpansion(expansion) => outline.set_expansion(expansion),
+            Action::Highlight(index) => outline.highlighted = Some(index),
         }
     }
 }
@@ -77,6 +79,7 @@ enum Action {
     ToggleEditorFold(usize),
     ToggleBranch(usize),
     SetExpansion(Expansion),
+    Highlight(usize),
 }
 
 #[derive(Clone, Copy)]
@@ -88,6 +91,7 @@ enum Expansion {
 
 struct Branch {
     id: Id,
+    parent: Option<usize>,
     end: usize,
     expanded: bool,
 }
@@ -100,6 +104,10 @@ struct WorksheetOutline {
     branches: Vec<Branch>,
     visible: Vec<usize>,
     has_children: bool,
+    previous_caret: Option<usize>,
+    highlighted: Option<usize>,
+    scroll_to_highlight: bool,
+    scroll_offset: f32,
 }
 
 impl WorksheetOutline {
@@ -108,6 +116,7 @@ impl WorksheetOutline {
             return;
         }
         self.source = Arc::from(source);
+        self.previous_caret = None;
         if self.items.is_empty() || script::outline_is_complete(source) {
             let items = script::outline_items(source);
             let same_structure = self.items.len() == items.len()
@@ -119,6 +128,7 @@ impl WorksheetOutline {
             self.items = items;
             self.snapshot = Arc::clone(&self.source);
             if !same_structure {
+                self.highlighted = None;
                 self.rebuild_branches();
             }
         }
@@ -139,9 +149,10 @@ impl WorksheetOutline {
             {
                 self.branches[parent].end = index;
             }
-            let parent_id = parents.last().map_or_else(
+            let parent = parents.last().copied();
+            let parent_id = parent.map_or_else(
                 || Id::unique("worksheet-outline-root"),
-                |&parent| self.branches[parent].id,
+                |parent| self.branches[parent].id,
             );
             // Distinguish overloads with the same name within each declaration.
             let ordinal = occurrences
@@ -151,6 +162,7 @@ impl WorksheetOutline {
             *ordinal += 1;
             self.branches.push(Branch {
                 id,
+                parent,
                 end: self.items.len(),
                 expanded: previous.get(&id).copied().unwrap_or(item.depth == 0),
             });
@@ -197,30 +209,49 @@ impl WorksheetOutline {
         if !self.stale() {
             return Some(offset);
         }
-        let prefix = self
-            .snapshot
-            .bytes()
-            .zip(self.source.bytes())
-            .take_while(|(old, new)| old == new)
-            .count();
-        if offset < prefix {
-            return Some(offset);
-        }
-        let suffix = self.snapshot.as_bytes()[prefix..]
-            .iter()
-            .rev()
-            .zip(self.source.as_bytes()[prefix..].iter().rev())
-            .take_while(|(old, new)| old == new)
-            .count();
-        let from_end = self.snapshot.len() - offset;
-        if from_end > suffix {
-            return None;
-        }
-        let offset = self.source.len() - from_end;
-        self.source.is_char_boundary(offset).then_some(offset)
+        map_unchanged_offset(&self.snapshot, &self.source, offset)
     }
 
-    fn show(&self, ui: &mut Ui, document: u64) -> Option<Action> {
+    fn follow_caret(&mut self, character: usize) {
+        if self.previous_caret.replace(character) == Some(character) || self.items.is_empty() {
+            return;
+        }
+        let offset = script::char_to_byte(&self.source, character);
+        let offset = if self.stale() {
+            let Some(previous) = map_unchanged_offset(&self.source, &self.snapshot, offset) else {
+                return;
+            };
+            previous
+        } else {
+            offset
+        };
+        let mut candidate = self
+            .items
+            .partition_point(|item| item.bytes.start <= offset)
+            .checked_sub(1);
+        while let Some(index) = candidate {
+            if offset <= self.items[index].bytes.end {
+                if self.highlighted != Some(index) {
+                    self.highlighted = Some(index);
+                    let mut parent = self.branches[index].parent;
+                    let mut expanded = false;
+                    while let Some(index) = parent {
+                        expanded |= !self.branches[index].expanded;
+                        self.branches[index].expanded = true;
+                        parent = self.branches[index].parent;
+                    }
+                    if expanded {
+                        self.update_visible();
+                    }
+                    self.scroll_to_highlight = true;
+                }
+                return;
+            }
+            candidate = self.branches[index].parent;
+        }
+    }
+
+    fn show(&mut self, ui: &mut Ui, document: u64) -> Option<Action> {
         if self.items.is_empty() {
             ui.label("No statements or declarations in this outline.");
             return None;
@@ -234,20 +265,36 @@ impl WorksheetOutline {
                 action = expansion_menu(ui).map(Action::SetExpansion);
             });
         }
-        let row_height = ui.spacing().interact_size.y;
+        let button_height =
+            ui.text_style_height(&egui::TextStyle::Button) + 2.0 * ui.spacing().button_padding.y;
+        let row_height = ui.spacing().interact_size.y.max(button_height.ceil());
+        let row_stride = row_height + ui.spacing().item_spacing.y;
+        let mut scroll = egui::ScrollArea::vertical();
+        if std::mem::take(&mut self.scroll_to_highlight)
+            && let Some(index) = self.highlighted
+            && let Ok(row) = self.visible.binary_search(&index)
+        {
+            let top = row as f32 * row_stride;
+            let bottom = top + row_height;
+            let height = ui.available_height().max(row_height);
+            if top < self.scroll_offset || bottom > self.scroll_offset + height {
+                let content_height =
+                    self.visible.len() as f32 * row_stride - ui.spacing().item_spacing.y;
+                let centered = top - (height - row_height) / 2.0;
+                scroll = scroll.vertical_scroll_offset(
+                    centered.clamp(0.0, (content_height - height).max(0.0)),
+                );
+            }
+        }
         ui.push_id(document, |ui| {
-            egui::ScrollArea::vertical().show_rows(
-                ui,
-                row_height,
-                self.visible.len(),
-                |ui, rows| {
-                    for &index in &self.visible[rows] {
-                        if let Some(row_action) = self.show_row(ui, index, row_height) {
-                            action = Some(row_action);
-                        }
+            let output = scroll.show_rows(ui, row_height, self.visible.len(), |ui, rows| {
+                for &index in &self.visible[rows] {
+                    if let Some(row_action) = self.show_row(ui, index, row_height) {
+                        action = Some(row_action);
                     }
-                },
-            );
+                }
+            });
+            self.scroll_offset = output.state.clamped_offset().y;
         });
         action
     }
@@ -272,8 +319,12 @@ impl WorksheetOutline {
                     false
                 };
                 let response = ui.add(
-                    egui::Button::selectable(false, format!("{:>4}  {}", item.line, item.label))
-                        .truncate(),
+                    egui::Button::selectable(
+                        self.highlighted == Some(index),
+                        format!("{:>4}  {}", item.line, item.label),
+                    )
+                    .min_size(egui::vec2(0.0, row_height))
+                    .truncate(),
                 );
                 let pointer_click = response.clicked_by(egui::PointerButton::Primary);
                 if pointer_click {
@@ -303,6 +354,8 @@ impl WorksheetOutline {
                         index,
                         focus_editor: pointer_click,
                     })
+                } else if pointer_click {
+                    Some(Action::Highlight(index))
                 } else {
                     action
                 }
@@ -348,6 +401,29 @@ impl WorksheetOutline {
         }
         None
     }
+}
+
+fn map_unchanged_offset(from: &str, to: &str, offset: usize) -> Option<usize> {
+    let prefix = from
+        .bytes()
+        .zip(to.bytes())
+        .take_while(|(a, b)| a == b)
+        .count();
+    if offset < prefix {
+        return Some(offset);
+    }
+    let suffix = from.as_bytes()[prefix..]
+        .iter()
+        .rev()
+        .zip(to.as_bytes()[prefix..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let from_end = from.len() - offset;
+    if from_end > suffix {
+        return None;
+    }
+    let offset = to.len() - from_end;
+    to.is_char_boundary(offset).then_some(offset)
 }
 
 fn expansion_menu(ui: &mut Ui) -> Option<Expansion> {
@@ -460,6 +536,84 @@ mod tests {
         assert_eq!(cache.worksheets.len(), 1);
         cache.forget(1);
         assert_eq!(cache.update(1, SCRIPT).visible, [0, 1, 3]);
+    }
+
+    #[test]
+    fn caret_selects_the_innermost_outline_item_and_reveals_its_ancestors() {
+        let mut cache = OutlineCache::default();
+        let outline = cache.update(1, SCRIPT);
+        let helper = SCRIPT.find("null; end helper").unwrap();
+        outline.follow_caret(helper);
+        assert_eq!(outline.highlighted, Some(2));
+        assert_eq!(outline.visible, [0, 1, 2, 3]);
+        assert!(outline.scroll_to_highlight);
+        outline.toggle(1);
+        outline.follow_caret(helper);
+        assert_eq!(outline.visible, [0, 1, 3]);
+
+        let outer = SCRIPT.find("null; end run").unwrap();
+        outline.follow_caret(outer);
+        assert_eq!(outline.highlighted, Some(1));
+        outline.follow_caret(SCRIPT.find("dual").unwrap());
+        assert_eq!(outline.highlighted, Some(3));
+
+        let prefix = "-- é\nselect broken(\n/\n";
+        let revised = format!("{prefix}{SCRIPT}");
+        let outline = cache.update(1, &revised);
+        assert!(outline.stale());
+        outline.follow_caret(prefix.chars().count() + helper);
+        assert_eq!(outline.highlighted, Some(2));
+        assert_eq!(outline.visible, [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn follows_the_caret_past_the_visible_outline_rows() {
+        let context = egui::Context::default();
+        let mut app = crate::ui::App::initialize(&context, None, Vec::new());
+        app.browser.tab = crate::ui::panels::SideTab::Outline;
+        let source = format!(
+            "{}select 9999 from dual;",
+            "select 1 from dual;\n".repeat(200)
+        );
+        app.document_mut().sheet.text = source;
+        let render = |app: &mut crate::ui::App| {
+            let mut frame = context.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1100.0, 740.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| app.desktop(ui),
+            );
+            frame.textures_delta.clear();
+            frame
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.pos.x < 240.0 => {
+                        Some(text.galley.text().to_owned())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let shows_last = |labels: &[String]| {
+            labels
+                .iter()
+                .any(|label| label.trim_start().starts_with("201  select 9999"))
+        };
+        assert!(!shows_last(&render(&mut app)));
+        let document = app.document_mut();
+        let end = document.sheet.text.len();
+        document.editor.select_bytes(&document.sheet.text, end..end);
+        render(&mut app);
+        let outline = &app.browser.outline.worksheets[&app.document().id];
+        assert_eq!(outline.highlighted, Some(200));
+        assert!(outline.scroll_offset > 0.0, "outline did not scroll");
+        let labels = render(&mut app);
+        assert!(shows_last(&labels), "{labels:?}");
     }
 
     #[test]
