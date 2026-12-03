@@ -1,4 +1,11 @@
-use std::{sync::atomic::AtomicBool, time::Duration};
+use std::{
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
 
 use oracledb::Connection;
 
@@ -13,6 +20,29 @@ pub(super) struct Candidate {
     pub info: SessionInfo,
 }
 
+const MAX_CONNECT_ATTEMPTS: usize = 3;
+const CANCEL_POLL: Duration = Duration::from_millis(25);
+static CONNECT_ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
+
+struct ConnectPermit;
+
+impl ConnectPermit {
+    fn acquire() -> Result<Self> {
+        CONNECT_ATTEMPTS
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |active| {
+                (active < MAX_CONNECT_ATTEMPTS).then_some(active + 1)
+            })
+            .map(|_| Self)
+            .map_err(|_| Error::Driver("Previous Oracle connection attempts are still closing."))
+    }
+}
+
+impl Drop for ConnectPermit {
+    fn drop(&mut self) {
+        CONNECT_ATTEMPTS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 impl Candidate {
     pub(super) fn open(request: &ConnectionReply, cancel: &AtomicBool) -> Result<Self> {
         // This driver flag prints packets, including authentication, to stdout.
@@ -22,13 +52,71 @@ impl Candidate {
             ));
         }
         check_cancel(cancel)?;
+        let permit = ConnectPermit::acquire()?;
+        let request = request.clone();
+        let deadline = Instant::now() + Duration::from_secs(request.connect_timeout.clamp(1, 600));
+        let interrupt = oracledb::LoginInterrupt::default();
+        let socket = interrupt.clone();
+        let (send, receive) = mpsc::sync_channel(1);
+        thread::Builder::new()
+            .name("sqltools-oracle-login".into())
+            .spawn(move || {
+                let _permit = permit;
+                // The synchronous driver can outlive the caller while resolving or handshaking.
+                let result = Self::open_blocking(request, deadline, socket);
+                let _ = send.send(result);
+            })
+            .map_err(|_| Error::Driver("Could not start the Oracle connection attempt."))?;
+
+        let result = loop {
+            if let Err(error) = check_cancel(cancel) {
+                break Err(error);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break Err(Error::ConnectDeadline);
+            }
+            match receive.recv_timeout(remaining.min(CANCEL_POLL)) {
+                Ok(result) => break result,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    break Err(Error::Driver("The Oracle connection attempt stopped."));
+                }
+            }
+        };
+        if result.is_err() {
+            interrupt.cancel();
+        } else {
+            interrupt.finish();
+        }
+        result
+    }
+
+    fn open_blocking(
+        request: ConnectionReply,
+        deadline: Instant,
+        interrupt: oracledb::LoginInterrupt,
+    ) -> Result<Self> {
         let Credentials { profile, password } = &request.credentials;
         let timeout = Duration::from_secs(request.timeout.clamp(1, 600));
-        let endpoint = endpoint(profile, timeout)?;
+        let remaining = || -> Result<Duration> {
+            if interrupt.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            let time = deadline.saturating_duration_since(Instant::now());
+            if time.is_zero() {
+                Err(Error::ConnectDeadline)
+            } else {
+                Ok(time)
+            }
+        };
+        let transport_timeout = remaining()?.min(Duration::from_secs(3));
+        let endpoint = endpoint(profile, Some(transport_timeout))?;
         let mut config = oracledb::Config::default()
+            .set_login_interrupt(interrupt.clone())
             .set_driver_name("SQLTools Rust")
             .set_credentials(profile.username.trim(), password)
-            .set_transport_connect_timeout(Some(timeout))
+            .set_transport_connect_timeout(Some(transport_timeout))
             .set_stmtcachesize(20)
             .set_auth_mode(match profile.role {
                 Role::Normal => oracledb::AUTH_MODE_DEFAULT,
@@ -44,9 +132,13 @@ impl Candidate {
         let config = config.set_connect_string(&endpoint)?;
         let candidate = || -> Result<Self> {
             let connection = oracledb::connect(config)?;
-            connection.set_call_timeout(Some(timeout))?;
-            check_cancel(cancel)?;
+            let set_login_timeout = || -> Result<()> {
+                connection.set_call_timeout(Some(timeout.min(remaining()?)))?;
+                Ok(())
+            };
+            set_login_timeout()?;
             connection.execute("ALTER SESSION SET NLS_NUMERIC_CHARACTERS='.,'", &[])?;
+            set_login_timeout()?;
             let schema = connection
                 .query_row(
                     "SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') FROM SYS.DUAL",
@@ -54,14 +146,16 @@ impl Candidate {
                 )?
                 .get(0)?;
             let instance_name = connection.instance_name()?.to_owned();
-            check_cancel(cancel)?;
             if request.dbms_output {
+                set_login_timeout()?;
                 set_dbms_output(&connection, true)?;
             }
             if profile.read_only {
+                set_login_timeout()?;
                 connection.execute("SET TRANSACTION READ ONLY", &[])?;
             }
-            check_cancel(cancel)?;
+            remaining()?;
+            connection.set_call_timeout(Some(timeout))?;
             Ok(Self {
                 connection,
                 instance_name,
@@ -70,6 +164,7 @@ impl Candidate {
                     connection: Some(label(profile)),
                     schema,
                     read_only: profile.read_only,
+                    autocommit: profile.autocommit,
                     dbms_output: request.dbms_output,
                     ..SessionInfo::default()
                 },
@@ -109,7 +204,7 @@ fn label(profile: &Profile) -> String {
     format!("{}@{database}", profile.username.trim())
 }
 
-fn endpoint(profile: &Profile, timeout: Duration) -> Result<String> {
+fn endpoint(profile: &Profile, timeout: Option<Duration>) -> Result<String> {
     let database = profile.database.trim();
     if database.is_empty() {
         return Err(Error::Input(
@@ -133,15 +228,157 @@ fn endpoint(profile: &Profile, timeout: Duration) -> Result<String> {
             "Check the host, listener port and service name or SID.".into(),
         ));
     }
+    if timeout.is_none() && profile.target == Target::Service {
+        let scheme = if profile.tcps { "tcps:" } else { "" };
+        let host = if host.contains(':') && !host.starts_with('[') {
+            format!("[{host}]")
+        } else {
+            host.to_owned()
+        };
+        return Ok(format!("{scheme}//{host}:{}/{database}", profile.port));
+    }
     let key = if profile.target == Target::Sid {
         "SID"
     } else {
         "SERVICE_NAME"
     };
     let protocol = if profile.tcps { "TCPS" } else { "TCP" };
-    let seconds = timeout.as_secs();
+    let limits = timeout.map_or_else(String::new, |timeout| {
+        let seconds = timeout.as_secs().max(1);
+        format!("(CONNECT_TIMEOUT={seconds})(TRANSPORT_CONNECT_TIMEOUT={seconds})(RETRY_COUNT=0)")
+    });
     Ok(format!(
-        "(DESCRIPTION=(CONNECT_TIMEOUT={seconds})(TRANSPORT_CONNECT_TIMEOUT={seconds})(RETRY_COUNT=0)(ADDRESS=(PROTOCOL={protocol})(HOST={host})(PORT={}))(CONNECT_DATA=({key}={database})))",
+        "(DESCRIPTION={limits}(ADDRESS=(PROTOCOL={protocol})(HOST={host})(PORT={}))(CONNECT_DATA=({key}={database})))",
         profile.port
     ))
+}
+
+impl Profile {
+    /// Format a command for the SQL*Plus prompt, independent of the host shell.
+    pub(crate) fn sqlplus_connect(&self, shown_password: Option<&str>) -> Result<(String, bool)> {
+        let user = self.username.trim();
+        let address = endpoint(self, None)?;
+        if user.is_empty() || user.chars().chain(address.chars()).any(char::is_control) {
+            return Err(Error::Input(
+                "SQL*Plus requires a user and a single-line address.".into(),
+            ));
+        }
+        let proxy = user.strip_suffix(']').and_then(|s| s.split_once('['));
+        let user = if oracledb::is_simple_sql_name(user)
+            || proxy.is_some_and(|(account, client)| {
+                oracledb::is_simple_sql_name(account) && oracledb::is_simple_sql_name(client)
+            }) {
+            user.to_owned()
+        } else if !user.contains('"') {
+            format!(r#""{user}""#)
+        } else {
+            return Err(Error::Input(
+                "Check the quoting of the SQL*Plus username.".into(),
+            ));
+        };
+        let quote = if !address.contains('"') {
+            '"'
+        } else if !address.contains('\'') {
+            '\''
+        } else {
+            return Err(Error::Input(
+                "Use a TNS alias for an address containing both quote styles.".into(),
+            ));
+        };
+        // SQL*Plus expands substitution variables even inside a quoted CONNECT password.
+        let password = shown_password.filter(|p| {
+            !p.is_empty() && !p.contains(['"', '&']) && !p.chars().any(char::is_control)
+        });
+        let role = match self.role {
+            Role::Normal => "",
+            Role::Sysdba => " AS SYSDBA",
+            Role::Sysoper => " AS SYSOPER",
+        };
+        // Easy Connect Plus addresses can contain '&' between connection parameters.
+        let define = if user.contains('&') || address.contains('&') {
+            "SET DEFINE OFF\n"
+        } else {
+            ""
+        };
+        let command = match password {
+            Some(password) => {
+                format!(r#"{define}CONNECT {user}/"{password}"@{quote}{address}{quote}{role}"#)
+            }
+            None => format!("{define}CONNECT {user}@{quote}{address}{quote}{role}"),
+        };
+        Ok((command, password.is_some()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sqlplus_preserves_service_sid_alias_transport_and_login_role() {
+        let mut profile = Profile {
+            username: "demo".into(),
+            ..Default::default()
+        };
+        let command = |p: &Profile| p.sqlplus_connect(None).unwrap().0;
+        assert_eq!(
+            command(&profile),
+            r#"CONNECT demo@"//localhost:1521/FREEPDB1""#
+        );
+        profile.host = "::1".into();
+        profile.tcps = true;
+        assert_eq!(
+            command(&profile),
+            r#"CONNECT demo@"tcps://[::1]:1521/FREEPDB1""#
+        );
+        profile.target = Target::Sid;
+        profile.role = Role::Sysoper;
+        assert_eq!(
+            command(&profile),
+            r#"CONNECT demo@"(DESCRIPTION=(ADDRESS=(PROTOCOL=TCPS)(HOST=::1)(PORT=1521))(CONNECT_DATA=(SID=FREEPDB1)))" AS SYSOPER"#
+        );
+        profile.target = Target::Tns;
+        profile.role = Role::Sysdba;
+        profile.database = "ACCOUNTING".into();
+        profile.username = "admin[reporter]".into();
+        assert_eq!(
+            command(&profile),
+            r#"CONNECT admin[reporter]@"ACCOUNTING" AS SYSDBA"#
+        );
+        profile.database = r#"(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST="db")(PORT=1521))(CONNECT_DATA=(SERVICE_NAME=demo)))"#.into();
+        assert_eq!(
+            command(&profile),
+            format!("CONNECT admin[reporter]@'{}' AS SYSDBA", profile.database)
+        );
+    }
+
+    #[test]
+    fn sqlplus_quotes_visible_credentials_and_prompts_for_substitution_characters() {
+        let mut profile = Profile {
+            target: Target::Tns,
+            username: "Test User".into(),
+            database: "TEST".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            profile.sqlplus_connect(Some("a /@' !")).unwrap(),
+            (r#"CONNECT "Test User"/"a /@' !"@"TEST""#.into(), true)
+        );
+        for password in ["a&name", "a\"b", "a\nb", ""] {
+            assert_eq!(
+                profile.sqlplus_connect(Some(password)).unwrap(),
+                (r#"CONNECT "Test User"@"TEST""#.into(), false)
+            );
+        }
+        profile.database = "//db:1521/demo?retry_count=0&connect_timeout=4".into();
+        assert!(
+            profile
+                .sqlplus_connect(None)
+                .unwrap()
+                .0
+                .starts_with("SET DEFINE OFF\nCONNECT ")
+        );
+        profile.database = "TEST\nEXIT".into();
+        assert!(profile.sqlplus_connect(None).is_err());
+    }
 }

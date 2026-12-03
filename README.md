@@ -14,13 +14,19 @@ Download and extract the archive for your operating system and processor from th
 
 Each release includes `SHA256SUMS` for the six archives. The macOS app is ad hoc signed. Linux needs an X11 or Wayland session with OpenGL and an XDG desktop portal for file dialogs.
 
-The Oracle connection uses the [same thin driver as DB MCP](https://github.com/arthurhoch/db-mcp), without Oracle Instant Client. The desktop code is Rust. The driver links AWS-LC for TLS.
+The Oracle connection uses the [same thin driver as DB MCP](https://github.com/arthurhoch/db-mcp), without Oracle Instant Client. SQLTools includes a [local driver change](vendor/oracledb/SQLTOOLS.md) to interrupt login sockets when a connection expires or is cancelled. The desktop code is Rust. The driver links AWS-LC for TLS.
 
 ## Use the worksheet
 
-Select **Session → Connect** for service name, SID, or TNS connections. Use **Save** to create a profile, **Update** to edit the selected profile, or **Import** to load a classic connection XML file. **Save password** stores the password in the system credential store when you save a profile or successfully connect. **Show** reveals the selected profile's saved password on demand. The preferences file stores a credential reference.
+**Autocommit** is off by default. In **Session → Connect**, select it and use **Save** or **Update** to remember it for that profile. **Connect** applies the choice to the new session. The status bar shows **Autocommit ON** while it is active. Each successful DML statement or PL/SQL call commits immediately, including within scripts. A later error or rollback cannot undo an earlier automatic commit. A plain query does not commit, and `SELECT FOR UPDATE` keeps its locks until the transaction ends. Use `SET AUTOCOMMIT OFF` or `SET AUTOCOMMIT ON` on its own line to switch modes within a script. Changing the mode leaves any pending transaction open. A new connection starts with the profile setting.
 
-Use **Session → Reconnect** or **Ctrl+D**, then **E**, to open a fresh session with the last successful login. Finish any open transaction first. If authentication or initialization fails, the previous connection remains available. After a transport failure, reconnect and submit the worksheet statement again when appropriate.
+Select **Session → Connect** for service name, SID, or TNS connections. Use **Save** to create a profile, **Update** to edit the selected profile, or **Import** to load a classic connection XML file. **Save password** stores the password in the system credential store when you save a profile or successfully connect. The preferences file stores a credential reference. If you change the destination, wallet, or login identity, enter the password for the new connection or clear **Save password** before updating. Renaming the profile keeps its saved password.
+
+Choose **Show** to reveal the entered or saved password, then **Copy password** to copy it. **Copy SQL*Plus** copies a `CONNECT` command to paste at the `SQL>` prompt after starting `sqlplus /nolog`. The command includes the visible password for the matching login when SQL*Plus can quote it safely. Otherwise SQL*Plus prompts for the password. If the username or address contains `&`, the copied text first sets `DEFINE OFF` to preserve that character. For a TNS alias or client wallet, configure the same Oracle Net settings in your SQL*Plus environment.
+
+Use **Session → Reconnect** or **Ctrl+D**, then **E**, to open a fresh session with the last successful login. If you updated the connected profile, Reconnect uses its current settings and prompts for a password when necessary. When the existing session is idle, a failed login leaves it available. If a call is running or the session has an open transaction, **Open New Session** requires confirmation. The previous worker then retires in the background. If the network drops during a write, the status bar marks the previous write as unconfirmed. Reconnect opens a new session. Verify the outcome in Oracle before issuing the statement again.
+
+The **Oracle connection deadline** in **Tools → Settings** covers DNS, login, and session initialization. It defaults to eight seconds and is separate from the timeout for Oracle calls. Changes take effect at the next login. Use **Refresh** in Object List when you need the catalog after reconnecting.
 
 | Shortcut | Action |
 | --- | --- |
@@ -33,6 +39,7 @@ Use **Session → Reconnect** or **Ctrl+D**, then **E**, to open a fresh session
 | **F11** | Query the selected object |
 | **F12** | Open the Object Viewer |
 | **F7** / **Shift+F7** | Next / previous results tab |
+| **Ctrl+F6** / **Ctrl+Shift+F6** | Move focus between the worksheet, sidebar, and results |
 | **Esc** | Request cancellation |
 
 A text or column selection limits what is executed. Put a slash on its own line after a PL/SQL block. Commit and rollback apply to the open Oracle session. Oracle's implicit DDL commit rules still apply. Cancellation stops the script at the next driver boundary and can close an interactive prompt immediately. **Session → Abandon Connection** disconnects the worksheet immediately and retires the previous session in the background. Check the database for the outcome of a call that had already been sent.
@@ -41,7 +48,9 @@ Use **File → Workspace** to open or save classic `.oe-workspace` files. **Snap
 
 **View → Open Files** (**Alt+9**) lists worksheets by name. Its context menu can save, close, or copy the location of each worksheet. Use **Window** to cascade or tile worksheets and **Ctrl+Tab** to return to the previous worksheet. In a focused query result, **Ctrl+F** (**Cmd+F** on macOS) searches loaded rows, and **F3** and **Shift+F3** move between matches. Open a column heading's menu to sort the result.
 
-Use **Copy As…** in the Query pane to copy selected cells or all fetched rows when there is no selection. Choose JSON, CSV, tab-delimited text, HTML, XML, or SQL and select which metadata to include. SQLTools suggests the table name for a query against a single named source. The table name is editable. JSON includes metadata and rows in separate fields. CSV and tab-delimited output put optional table and query information in leading records.
+Use **Copy As…** in the Query pane (**Ctrl+Shift+C**, or **Cmd+Shift+C** on macOS) to copy selected cells or all fetched rows when there is no selection. Choose JSON, CSV, tab-delimited text, HTML, XML, or SQL and select which metadata to include. SQLTools suggests the table name for a query against a single named source. The table name is editable. JSON includes metadata and rows in separate fields. CSV and tab-delimited output put optional table and query information in leading records.
+
+Query results show a first batch while the rest of the current page loads. The Query pane reports the elapsed time to the first batch and to the full page from the Run command. Open a cell with **Enter** or a double-click to read its preview. The cell viewer and printout use a bounded preview for large LOBs. Copy and export read complete CLOB, NCLOB, and BLOB values from the original session. JSON and CSV represent binary values as Base64. CSV and JSON file exports ask for the destination first and stream the selected rows in the background. The status bar shows row progress. Press **Esc** to cancel. The destination is replaced only after the complete export succeeds. If a locator has expired, run the query again before exporting.
 
 Double-click an object in Object List to open its dictionary properties, or use **Alt+2**. Object Viewer includes package members and their overloads, partition keys, partitions and subpartitions, type attributes, and LOB storage when applicable.
 

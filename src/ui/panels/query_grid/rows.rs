@@ -1,4 +1,4 @@
-use std::{cmp::Ordering, rc::Rc};
+use std::{cmp::Ordering, sync::Arc};
 
 use bigdecimal::BigDecimal;
 
@@ -12,7 +12,7 @@ pub(super) struct SortColumn {
 
 pub(super) struct SortedRows {
     pub sort: SortColumn,
-    pub indices: Rc<[usize]>,
+    pub indices: Arc<[usize]>,
     numbers: Vec<Option<Number>>,
 }
 
@@ -43,7 +43,7 @@ impl SortedRows {
     pub fn new(grid: &Grid, sort: SortColumn) -> Self {
         let mut rows = Self {
             sort,
-            indices: Rc::from([]),
+            indices: Arc::from([]),
             numbers: Vec::new(),
         };
         rows.append(grid);

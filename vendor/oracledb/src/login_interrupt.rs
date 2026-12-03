@@ -1,0 +1,90 @@
+// SQLTools extension to the Oracle thin driver. See SQLTOOLS.md.
+use std::{
+    fmt, io,
+    net::{Shutdown, TcpStream},
+    sync::{Arc, Condvar, Mutex},
+    time::Duration,
+};
+
+#[derive(Default)]
+struct State {
+    cancelled: bool,
+    socket: Option<TcpStream>,
+}
+
+#[derive(Default)]
+struct PendingLogin {
+    state: Mutex<State>,
+    changed: Condvar,
+}
+
+/// Interrupts a pending login without cancelling any other session.
+#[derive(Clone, Default)]
+pub struct LoginInterrupt(Arc<PendingLogin>);
+
+impl LoginInterrupt {
+    pub(crate) fn track(&self, socket: &TcpStream) -> io::Result<()> {
+        let mut state = self.0.state.lock().unwrap();
+        if state.cancelled {
+            return Err(io::ErrorKind::ConnectionAborted.into());
+        }
+        state.socket = Some(socket.try_clone()?);
+        Ok(())
+    }
+
+    /// Returns whether cancellation has been requested for this login.
+    pub fn is_cancelled(&self) -> bool {
+        self.0.state.lock().unwrap().cancelled
+    }
+
+    pub(crate) fn check(&self) -> io::Result<()> {
+        if self.is_cancelled() {
+            return Err(io::ErrorKind::ConnectionAborted.into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn wait_retry(&self, delay: Duration) -> io::Result<()> {
+        let state = self.0.state.lock().unwrap();
+        let (state, _) = self
+            .0
+            .changed
+            .wait_timeout_while(state, delay, |s| !s.cancelled)
+            .unwrap();
+        if state.cancelled {
+            return Err(io::ErrorKind::ConnectionAborted.into());
+        }
+        Ok(())
+    }
+
+    /// Wakes pending network I/O and prevents any further socket attachment.
+    pub fn cancel(&self) {
+        let mut state = self.0.state.lock().unwrap();
+        state.cancelled = true;
+        if let Some(socket) = state.socket.take() {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+        self.0.changed.notify_all();
+    }
+
+    /// Releases the login-only socket handle after initialization succeeds.
+    pub fn finish(&self) {
+        self.0.state.lock().unwrap().socket.take();
+    }
+}
+
+impl fmt::Debug for LoginInterrupt {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("LoginInterrupt")
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for LoginInterrupt {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for LoginInterrupt {}

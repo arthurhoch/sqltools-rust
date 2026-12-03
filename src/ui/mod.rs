@@ -28,8 +28,8 @@ use eframe::egui::{
 
 use crate::{
     oracle::{
-        Bind, Credentials, Event, ObjectName, ObjectRef, ObjectResolution, SessionInfo, Task,
-        Transaction, Worker,
+        Bind, ConnectionReply, Credentials, Event, ObjectName, ObjectRef, ObjectResolution,
+        SessionInfo, Task, Transaction, Worker,
     },
     script,
     workspace::{self, HistoryItem, LineEnding, OpenWorkspace, Preferences, Worksheet, Workspace},
@@ -62,10 +62,13 @@ impl Document {
 
 struct Job {
     document: u64,
+    started: Instant,
     fetching: Option<usize>,
     label: &'static str,
+    export_progress: Option<(usize, usize)>,
     step_to: Option<usize>,
     object: Option<ObjectContinuation>,
+    lob_action: Option<panels::LobAction>,
 }
 
 enum ObjectContinuation {
@@ -93,6 +96,7 @@ enum Confirm {
     Exit,
     Disconnect,
     AbandonConnection,
+    RecoverConnection,
     ReplaceConnection,
     OpenWorkspace,
     OpenWorkspaceFile,
@@ -186,6 +190,7 @@ enum Action {
     SetNumberedBookmark(usize),
     GoToNumberedBookmark(usize),
     CycleResultTab(bool),
+    CycleFocus(bool),
     Diff,
     Undo,
     Redo,
@@ -234,6 +239,8 @@ pub(super) struct App {
     browser: Browser,
     show_browser: bool,
     show_results: bool,
+    browser_rect: Option<egui::Rect>,
+    results_rect: Option<egui::Rect>,
     settings_open: bool,
     format_options: Option<script::FormatOptions>,
     extraction_options: Option<crate::oracle::DdlOptions>,
@@ -253,7 +260,6 @@ pub(super) struct App {
     pub(super) file_search: Option<Receiver<Vec<(PathBuf, usize, String)>>>,
     pub(super) file_matches: Vec<(PathBuf, usize, String)>,
     pub(super) cell_view: Option<(String, String)>,
-    refresh_after_connect: bool,
     paste_pending: bool,
     icons: Icons,
     key_prefix: Option<(KeyPrefix, Instant)>,
@@ -315,6 +321,8 @@ impl App {
             browser: Browser::default(),
             show_browser: true,
             show_results: true,
+            browser_rect: None,
+            results_rect: None,
             settings_open: false,
             format_options: None,
             extraction_options: None,
@@ -334,7 +342,6 @@ impl App {
             file_search: None,
             file_matches: Vec::new(),
             cell_view: None,
-            refresh_after_connect: false,
             paste_pending: false,
             icons: Icons::new(context),
             key_prefix: None,
@@ -425,10 +432,13 @@ impl App {
         {
             self.job = Some(Job {
                 document: id,
+                started: Instant::now(),
                 fetching: None,
                 label,
                 step_to: None,
                 object: None,
+                lob_action: None,
+                export_progress: None,
             });
             true
         } else {
@@ -444,6 +454,7 @@ impl App {
                 worker.provide_connection(
                     credentials,
                     settings.timeout_seconds,
+                    settings.connect_timeout_seconds,
                     settings.use_dbms_output,
                 )
             }) {
@@ -464,6 +475,7 @@ impl App {
             Task::Connect {
                 credentials,
                 timeout: settings.timeout_seconds,
+                connect_timeout: settings.connect_timeout_seconds,
                 dbms_output: settings.use_dbms_output,
             },
             "Connecting",
@@ -486,7 +498,6 @@ impl App {
         if self.script_connect_line.take().is_some() {
             self.connect.clear();
         }
-        self.refresh_after_connect = false;
         self.session = SessionInfo::default();
         self.connect.forget_session_profile();
         self.binds.clear();
@@ -495,6 +506,65 @@ impl App {
             document.results.retain_cursors(&[]);
         }
         self.notice("Oracle connection abandoned. The previous session is closing.");
+    }
+
+    fn recover_connection(&mut self, context: &Context) {
+        let document = self.document().id;
+        let Some(worker) = &mut self.worker else {
+            return;
+        };
+        let wake = context.clone();
+        let settings = &self.preferences.settings;
+        let updated = self
+            .pending_credentials
+            .take()
+            .map(|credentials| ConnectionReply {
+                credentials,
+                timeout: settings.timeout_seconds,
+                connect_timeout: settings.connect_timeout_seconds,
+                dbms_output: settings.use_dbms_output,
+            });
+        let tag = updated
+            .as_ref()
+            .map(|login| login.credentials.profile.name.clone());
+        if let Err(error) = worker.reconnect_busy(
+            document,
+            updated,
+            self.binds.clone(),
+            self.session.substitution,
+            move || wake.request_repaint(),
+        ) {
+            self.notice(format!("Could not start a new Oracle session. {error}"));
+            return;
+        }
+        self.substitution = None;
+        if self.script_connect_line.take().is_some() {
+            self.connect.clear();
+        }
+        if let Some(tag) = tag {
+            self.connection_started(tag);
+        } else {
+            self.connection_failed();
+        }
+        self.session = SessionInfo {
+            can_reconnect: true,
+            ..SessionInfo::default()
+        };
+        self.browser.clear_connection();
+        for document in &mut self.documents {
+            document.results.retain_cursors(&[]);
+        }
+        self.job = Some(Job {
+            document,
+            started: Instant::now(),
+            fetching: None,
+            label: "Reconnecting",
+            step_to: None,
+            object: None,
+            lob_action: None,
+            export_progress: None,
+        });
+        self.notice("Opening a new Oracle session. Verify the outcome of any previous call.");
     }
 
     fn collect_events(&mut self, context: &Context) {
@@ -530,11 +600,10 @@ impl App {
                     if self.session.can_reconnect && !status.can_reconnect {
                         self.connect.forget_session_profile();
                     }
-                    self.refresh_after_connect |= status.connection.is_some()
-                        && (status.generation != self.session.generation
-                            || status.connection != self.session.connection
-                            || status.schema != self.session.schema);
-                    if status.connection.is_none() || status.generation != self.session.generation {
+                    if status.connection.is_none()
+                        || status.generation != self.session.generation
+                        || status.schema != self.session.schema
+                    {
                         self.browser.clear_connection();
                         self.browser.schema.clone_from(&status.schema);
                     }
@@ -543,6 +612,12 @@ impl App {
                     }
                     self.session = status;
                 }
+                Event::ExportProgress { written, total } => {
+                    if let Some(job) = &mut self.job {
+                        job.export_progress = Some((written, total));
+                    }
+                }
+                Event::ExportSaved(path) => self.notice(format!("Saved {}", path.display())),
                 Event::Grid(grid) => {
                     if let Some(index) = document {
                         let fetch = self
@@ -553,11 +628,42 @@ impl App {
                         self.documents[index].results.add_grid(grid, fetch, None);
                     }
                 }
-                Event::QueryResult { grid, query } => {
+                Event::QueryResult {
+                    grid,
+                    query,
+                    filling,
+                } => {
                     if let Some(index) = document {
+                        let elapsed = self
+                            .job
+                            .as_ref()
+                            .filter(|job| job.document == id)
+                            .map(|job| job.started.elapsed());
                         self.documents[index]
                             .results
-                            .add_grid(grid, None, Some(query));
+                            .start_query(grid, query, filling, elapsed);
+                        if filling && index == self.active && self.show_results {
+                            // Paint the first batch before draining the rest of the page.
+                            context.request_repaint();
+                            break;
+                        }
+                    }
+                }
+                Event::QueryPage { cursor, grid } => {
+                    if let Some(index) = document {
+                        let elapsed = self
+                            .job
+                            .as_ref()
+                            .filter(|job| job.document == id)
+                            .map(|job| job.started.elapsed());
+                        self.documents[index]
+                            .results
+                            .finish_query_page(cursor, grid, elapsed);
+                    }
+                }
+                Event::LobPreviews(values) => {
+                    if let Some(index) = document {
+                        self.apply_lob_previews(index, values);
                     }
                 }
                 Event::Plan(plan) => {
@@ -581,7 +687,10 @@ impl App {
                 }
                 Event::Output(message) => {
                     if self.job.as_ref().is_some_and(|job| {
-                        job.label == "Testing connection" || job.label == "Connecting"
+                        matches!(
+                            job.label,
+                            "Testing connection" | "Connecting" | "Reconnecting"
+                        )
                     }) {
                         self.output_status = message.clone();
                     }
@@ -595,6 +704,11 @@ impl App {
                     }
                     if let Some(job) = &mut self.job {
                         job.step_to = None;
+                        if job.lob_action.take().is_some()
+                            && let Some(index) = document
+                        {
+                            self.documents[index].results.lob_values_loaded();
+                        }
                         if !matches!(
                             job.object,
                             Some(ObjectContinuation::RefreshAfterAdministration)
@@ -675,6 +789,12 @@ impl App {
                         self.connection_succeeded(context);
                     }
                     if let Some(job) = self.job.take() {
+                        if let Some(index) = document {
+                            self.documents[index].results.interrupt_query_page();
+                            if let Some(action) = job.lob_action {
+                                self.finish_lob_action(context, index, action);
+                            }
+                        }
                         if let Some(line) = job.step_to
                             && let Some(index) = document
                         {
@@ -702,14 +822,6 @@ impl App {
                 }
             }
         }
-        if self.job.is_none()
-            && self.show_browser
-            && self.browser.tab == SideTab::Objects
-            && std::mem::take(&mut self.refresh_after_connect)
-        {
-            self.browser.schema.clone_from(&self.session.schema);
-            self.refresh_objects();
-        }
     }
 
     fn refresh_objects(&mut self) {
@@ -732,6 +844,7 @@ impl App {
         if self.job.is_some() {
             return;
         }
+        let started = Instant::now();
         let document = self.document();
         let text = &document.sheet.text;
         let selection = document.editor.selection.clone();
@@ -788,6 +901,7 @@ impl App {
                 rows: self.preferences.settings.row_limit,
                 statistics: self.preferences.settings.session_statistics,
                 halt_on_error: self.preferences.settings.halt_on_error,
+                progressive: true,
             }
         };
         let label = if matches!(action, Action::Explain) {
@@ -798,6 +912,7 @@ impl App {
         if self.submit(task, label) {
             if let Some(job) = &mut self.job {
                 job.step_to = step_to;
+                job.started = started;
             }
             self.show_results = true;
             if !matches!(action, Action::Explain) {
@@ -871,6 +986,7 @@ impl App {
                 self.show_results = true;
                 self.document_mut().results.cycle_tab(forward);
             }
+            Action::CycleFocus(forward) => self.cycle_focus(context, forward),
             Action::SetLineEnding(ending) => {
                 let sheet = &mut self.document_mut().sheet;
                 if sheet.line_ending != ending {
@@ -927,14 +1043,17 @@ impl App {
                 self.open_connection_dialog();
             }
             Action::Reconnect => {
-                if self.session.pending_transaction {
-                    self.notice("Commit or roll back the open transaction before reconnecting.");
-                } else if !self.reconnect_updated_profile(context) {
-                    if self.session.can_reconnect {
-                        self.submit(Task::Reconnect, "Reconnecting");
-                    } else {
-                        self.open_connection_dialog();
-                    }
+                if self.reconnect_updated_profile(context) {
+                    return;
+                }
+                if self.session.can_reconnect
+                    && (self.job.is_some() || self.session.pending_transaction)
+                {
+                    self.confirm = Some(Confirm::RecoverConnection);
+                } else if self.session.can_reconnect {
+                    self.submit(Task::Reconnect, "Reconnecting");
+                } else {
+                    self.open_connection_dialog();
                 }
             }
             Action::Disconnect => {
@@ -1141,13 +1260,13 @@ impl App {
             return;
         }
         self.clipboard.observe_input(context);
+        if self.handle_grid_find(context) || self.grid_copy_as_shortcut(context) {
+            return;
+        }
         if self.custom_shortcuts(context) {
             return;
         }
         if self.keyboard_chord(context) {
-            return;
-        }
-        if self.handle_grid_find(context) {
             return;
         }
         for (optional, mode) in [
@@ -1235,6 +1354,12 @@ impl App {
             ),
             (Modifiers::NONE, Key::F7, Action::CycleResultTab(true)),
             (Modifiers::SHIFT, Key::F7, Action::CycleResultTab(false)),
+            (Modifiers::CTRL, Key::F6, Action::CycleFocus(true)),
+            (
+                Modifiers::CTRL | Modifiers::SHIFT,
+                Key::F6,
+                Action::CycleFocus(false),
+            ),
             (
                 Modifiers::CTRL | Modifiers::SHIFT,
                 Key::F8,
@@ -1418,6 +1543,39 @@ impl App {
 }
 
 impl App {
+    fn cycle_focus(&self, context: &Context, forward: bool) {
+        let areas = [
+            (
+                self.show_browser.then_some(self.browser_rect).flatten(),
+                self.browser.tab_focus,
+            ),
+            (
+                self.show_results.then_some(self.results_rect).flatten(),
+                self.document().results.focus_target(),
+            ),
+        ];
+        let focused = context
+            .memory(|memory| memory.focused())
+            .and_then(|id| context.read_response(id))
+            .map(|response| response.rect.center());
+        let mut targets = vec![None];
+        let mut current = 0;
+        for (rect, target) in areas {
+            if let (Some(rect), Some(target)) = (rect, target) {
+                if focused.is_some_and(|point| rect.contains(point)) {
+                    current = targets.len();
+                }
+                targets.push(Some(target));
+            }
+        }
+        let offset = if forward { 1 } else { targets.len() - 1 };
+        if let Some(target) = targets[(current + offset) % targets.len()] {
+            context.memory_mut(|memory| memory.request_focus(target));
+        } else {
+            self.document().focus_editor(context);
+        }
+    }
+
     fn complete_keyboard_chord(&mut self, context: &Context) -> bool {
         let prefix = self
             .key_prefix
@@ -1662,23 +1820,35 @@ impl App {
                 .frame(bar_frame(ui, 7, 2))
                 .show(ui, |ui| self.status(ui));
         }
-        if self.show_browser {
-            Panel::left("browser")
-                .default_size(260.0)
-                .size_range(200.0..=470.0)
-                .resizable(true)
-                .frame(Frame::new().fill(ui.visuals().extreme_bg_color))
-                .show(ui, |ui| self.side_panel(ui));
-        }
-        if self.show_results {
+        self.browser_rect = if self.show_browser {
+            Some(
+                Panel::left("browser")
+                    .default_size(260.0)
+                    .size_range(200.0..=470.0)
+                    .resizable(true)
+                    .frame(Frame::new().fill(ui.visuals().extreme_bg_color))
+                    .show(ui, |ui| self.side_panel(ui))
+                    .response
+                    .rect,
+            )
+        } else {
+            None
+        };
+        self.results_rect = if self.show_results {
             let max = ui.available_height() * 0.65;
-            Panel::bottom("results")
-                .default_size(235.0)
-                .size_range(100.0..=max.max(100.0))
-                .resizable(true)
-                .frame(Frame::new().fill(ui.visuals().extreme_bg_color))
-                .show(ui, |ui| self.result_panel(ui));
-        }
+            Some(
+                Panel::bottom("results")
+                    .default_size(235.0)
+                    .size_range(100.0..=max.max(100.0))
+                    .resizable(true)
+                    .frame(Frame::new().fill(ui.visuals().extreme_bg_color))
+                    .show(ui, |ui| self.result_panel(ui))
+                    .response
+                    .rect,
+            )
+        } else {
+            None
+        };
         egui::CentralPanel::default()
             .frame(Frame::new().fill(ui.visuals().extreme_bg_color))
             .show(ui, |ui| self.editor_panel(ui));
@@ -1834,6 +2004,11 @@ impl App {
                             Action::ShowSide(SideTab::Properties),
                         ),
                         ("Code Outline", Action::ShowSide(SideTab::Outline)),
+                        ("Next Work Area      Ctrl+F6", Action::CycleFocus(true)),
+                        (
+                            "Previous Work Area      Ctrl+Shift+F6",
+                            Action::CycleFocus(false),
+                        ),
                         ("File Panel", Action::ShowSide(SideTab::Files)),
                         (
                             "Open Files      Alt+9",
@@ -2095,7 +2270,7 @@ impl App {
                 self.job.is_none()
             }
             Action::Cancel => self.job.is_some(),
-            Action::Reconnect => self.job.is_none() && self.session.can_reconnect,
+            Action::Reconnect => self.session.can_reconnect,
             Action::AbandonConnection => self.job.is_some() || self.session.connection.is_some(),
             Action::Reload | Action::Move | Action::RevealFile => {
                 self.document().sheet.path.is_some()
@@ -2268,13 +2443,24 @@ impl App {
             if self.session.read_only {
                 ui.label("Read only");
             }
+            if self.session.autocommit {
+                ui.label("Autocommit ON");
+            }
+            if self.session.unconfirmed_write {
+                ui.label("Previous write unconfirmed")
+                    .on_hover_text("Check the outcome in Oracle before submitting it again.");
+            }
             if self.session.pending_transaction {
                 ui.label("Transaction pending");
             }
             ui.separator();
             if let Some(job) = &self.job {
                 ui.spinner();
-                ui.label(job.label);
+                if let Some((written, total)) = job.export_progress {
+                    ui.label(format!("Exporting results: {written} / {total} rows"));
+                } else {
+                    ui.label(job.label);
+                }
             } else {
                 ui.add(egui::Label::new(&self.output_status).truncate());
             }

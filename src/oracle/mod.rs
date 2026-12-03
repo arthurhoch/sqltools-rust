@@ -17,7 +17,7 @@ use thiserror::Error;
 use zeroize::Zeroizing;
 
 pub(crate) use grid::GridOutput;
-pub use grid::{Cell, Column, Grid, GridArea, GridFormat, GridView};
+pub use grid::{Cell, Column, Grid, GridArea, GridFileExport, GridFormat, GridView, LobPreview};
 pub use objects::{
     DdlOptions, Identifier, OBJECT_TYPES, ObjectAdministration, ObjectDetails, ObjectName,
     ObjectRef, ObjectResolution, PackageArgument, PackageMember, ResolvedTarget,
@@ -53,6 +53,7 @@ pub struct Profile {
     pub tns_admin: String,
     pub wallet: String,
     pub read_only: bool,
+    pub autocommit: bool,
 }
 
 impl Default for Profile {
@@ -69,10 +70,12 @@ impl Default for Profile {
             tns_admin: String::new(),
             wallet: String::new(),
             read_only: false,
+            autocommit: false,
         }
     }
 }
 
+#[derive(Clone)]
 pub struct Credentials {
     pub profile: Profile,
     pub password: Zeroizing<String>,
@@ -106,7 +109,9 @@ pub struct SessionInfo {
     pub generation: u64,
     pub schema: String,
     pub read_only: bool,
+    pub autocommit: bool,
     pub pending_transaction: bool,
+    pub unconfirmed_write: bool,
     pub dbms_output: bool,
     pub substitution: bool,
     pub cursors: Vec<u64>,
@@ -121,12 +126,14 @@ pub enum Task {
     Connect {
         credentials: Credentials,
         timeout: u64,
+        connect_timeout: u64,
         dbms_output: bool,
     },
     Reconnect,
     TestConnection {
         credentials: Credentials,
         timeout: u64,
+        connect_timeout: u64,
     },
     Disconnect,
     Ping,
@@ -140,11 +147,15 @@ pub enum Task {
         rows: usize,
         statistics: bool,
         halt_on_error: bool,
+        progressive: bool,
     },
     Fetch {
         cursor: u64,
         rows: usize,
     },
+    ReadLobPreviews(Vec<u64>),
+    ReadLobValues(Vec<u64>),
+    ExportGrid(Box<GridFileExport>),
     Explain(String),
     Objects {
         schema: String,
@@ -197,11 +208,22 @@ pub struct PlanNode {
 }
 
 pub enum Event {
+    ExportProgress {
+        written: usize,
+        total: usize,
+    },
+    ExportSaved(std::path::PathBuf),
     Status(SessionInfo),
     Grid(Grid),
+    LobPreviews(Vec<(u64, Cell)>),
     QueryResult {
         grid: Grid,
         query: String,
+        filling: bool,
+    },
+    QueryPage {
+        cursor: u64,
+        grid: Grid,
     },
     Plan(Grid),
     PlanTree {
@@ -246,20 +268,39 @@ pub enum Event {
 
 #[derive(Debug, Error)]
 pub enum Error {
+    #[error("Could not write the export. {0}")]
+    ExportIo(#[from] io::Error),
     #[error("{0}")]
     Input(String),
+    #[error("Use SET AUTOCOMMIT ON or OFF. The script was stopped before the next statement.")]
+    InvalidAutocommit,
     #[error("Connect to Oracle to run this command.")]
     Offline,
     #[error("Cancellation requested. Check the session before resuming the script.")]
     Cancelled,
     #[error("Oracle call timed out. The outcome of a submitted operation may be unknown.")]
     Timeout,
+    #[error("Opening the Oracle session exceeded its connection deadline.")]
+    ConnectDeadline,
+    #[error("{0} Check the outcome of the previous write in Oracle before submitting it again.")]
+    UnconfirmedWrite(Box<Error>),
     #[error("The Oracle session was lost. The outcome of a submitted operation may be unknown.")]
     Lost,
     #[error("ORA-{code:05}: {message}")]
     Database { code: usize, message: String },
     #[error("{0}")]
     Driver(&'static str),
+}
+
+impl Error {
+    fn after_write(error: oracledb::Error) -> Self {
+        let cause = Self::from(error);
+        if matches!(cause, Self::Timeout | Self::Lost) {
+            Self::UnconfirmedWrite(Box::new(cause))
+        } else {
+            cause
+        }
+    }
 }
 
 impl From<oracledb::Error> for Error {
@@ -327,13 +368,16 @@ enum Request {
     SetBind(String, Bind),
 }
 
-struct ConnectionReply {
-    credentials: Credentials,
-    timeout: u64,
-    dbms_output: bool,
+#[derive(Clone)]
+pub(crate) struct ConnectionReply {
+    pub(crate) credentials: Credentials,
+    pub(crate) timeout: u64,
+    pub(crate) connect_timeout: u64,
+    pub(crate) dbms_output: bool,
 }
 
 type PendingReply<T> = Mutex<Option<SyncSender<T>>>;
+type SavedLogin = Arc<Mutex<Option<ConnectionReply>>>;
 
 pub struct Worker {
     requests: SyncSender<Request>,
@@ -343,12 +387,22 @@ pub struct Worker {
     substitution: Arc<PendingReply<String>>,
     connection_prompt: Arc<PendingReply<ConnectionReply>>,
     abandoned: Arc<AtomicBool>,
+    last_login: SavedLogin,
     thread: Option<JoinHandle<()>>,
     retiring: Option<JoinHandle<()>>,
 }
 
 impl Worker {
     pub fn start(wake: impl Fn() + Send + 'static) -> io::Result<Self> {
+        Self::start_session(wake, None, Vec::new(), false)
+    }
+
+    fn start_session(
+        wake: impl Fn() + Send + 'static,
+        login: Option<ConnectionReply>,
+        binds: Vec<(String, Bind)>,
+        substitution_enabled: bool,
+    ) -> io::Result<Self> {
         let (requests, receive) = mpsc::sync_channel(8);
         let (send, events) = mpsc::sync_channel(16);
         let cancel = Arc::new(AtomicBool::new(false));
@@ -361,12 +415,26 @@ impl Worker {
         let pending_connection = Arc::clone(&connection_prompt);
         let abandoned = Arc::new(AtomicBool::new(false));
         let retire = Arc::clone(&abandoned);
+        let last_login = Arc::new(Mutex::new(login));
+        let session_login = Arc::clone(&last_login);
 
         let thread = thread::Builder::new()
             .name("sqltools-oracle".into())
             .spawn(move || {
-                let mut session = session::Session::default();
-                while let Ok(request) = receive.recv() {
+                let mut session =
+                    session::Session::start(session_login, binds, substitution_enabled);
+                loop {
+                    let request = if session.reclaim_lobs() {
+                        match receive.recv_timeout(std::time::Duration::from_secs(1)) {
+                            Ok(request) => request,
+                            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    } else if let Ok(request) = receive.recv() {
+                        request
+                    } else {
+                        break;
+                    };
                     if retire.load(Ordering::Acquire) {
                         break;
                     }
@@ -411,6 +479,7 @@ impl Worker {
             substitution,
             connection_prompt,
             abandoned,
+            last_login,
             thread: Some(thread),
             retiring: None,
         })
@@ -444,6 +513,7 @@ impl Worker {
         &self,
         credentials: Credentials,
         timeout: u64,
+        connect_timeout: u64,
         dbms_output: bool,
     ) -> bool {
         send_reply(
@@ -451,6 +521,7 @@ impl Worker {
             ConnectionReply {
                 credentials,
                 timeout,
+                connect_timeout,
                 dbms_output,
             },
         )
@@ -468,7 +539,7 @@ impl Worker {
 
     /// Retire this session and replace its event stream with an offline worker.
     /// The previous Oracle call can remain active until its driver call returns.
-    pub fn abandon(&mut self, wake: impl Fn() + Send + 'static) -> io::Result<()> {
+    fn ensure_retirement_slot(&self) -> io::Result<()> {
         if self
             .retiring
             .as_ref()
@@ -479,11 +550,47 @@ impl Worker {
                 "The previous Oracle session is still closing.",
             ));
         }
-        let replacement = Self::start(wake)?;
+        Ok(())
+    }
+
+    fn replace(&mut self, replacement: Self) {
         let mut retired = mem::replace(self, replacement);
         retired.abandoned.store(true, Ordering::Release);
         retired.cancel();
         self.retiring = retired.thread.take();
+    }
+
+    pub fn abandon(&mut self, wake: impl Fn() + Send + 'static) -> io::Result<()> {
+        self.ensure_retirement_slot()?;
+        self.replace(Self::start(wake)?);
+        Ok(())
+    }
+
+    pub(crate) fn reconnect_busy(
+        &mut self,
+        id: u64,
+        updated_login: Option<ConnectionReply>,
+        binds: Vec<(String, Bind)>,
+        substitution: bool,
+        wake: impl Fn() + Send + 'static,
+    ) -> io::Result<()> {
+        self.ensure_retirement_slot()?;
+        let login = match updated_login {
+            Some(login) => login,
+            None => self
+                .last_login
+                .lock()
+                .map_err(|_| io::Error::other("The Oracle login is unavailable."))?
+                .clone()
+                .ok_or_else(|| {
+                    io::Error::other("Connect to Oracle before starting a new session.")
+                })?,
+        };
+        let replacement = Self::start_session(wake, Some(login), binds, substitution)?;
+        if !replacement.submit(Task::Reconnect, id) {
+            return Err(io::Error::other("The new Oracle worker is unavailable."));
+        }
+        self.replace(replacement);
         Ok(())
     }
 }
@@ -541,14 +648,14 @@ pub(crate) fn quote_identifier(value: &str) -> String {
 mod tests {
     use std::{
         io,
-        net::{Ipv4Addr, TcpListener},
+        net::{Ipv4Addr, TcpListener, TcpStream},
         sync::mpsc,
         thread,
         time::{Duration, Instant},
     };
     use zeroize::Zeroizing;
 
-    use super::{Credentials, Event, Profile, Task, Worker};
+    use super::{ConnectionReply, Credentials, Error, Event, Profile, Task, Worker};
 
     #[test]
     fn abandon_replaces_event_stream_and_bounds_retiring_workers()
@@ -566,6 +673,7 @@ mod tests {
             rows: 1,
             statistics: false,
             halt_on_error: true,
+            progressive: false,
         };
         let wait = Duration::from_secs(5);
         assert!(worker.submit(prompt("PROMPT Old worksheet"), 1));
@@ -609,55 +717,136 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn abandon_releases_the_application_when_a_listener_holds_the_handshake()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn silent_listener() -> io::Result<(TcpListener, Credentials)> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         listener.set_nonblocking(true)?;
-        let mut worker = Worker::start(|| {})?;
-        assert!(worker.submit(
-            Task::Connect {
-                credentials: Credentials {
-                    profile: Profile {
-                        username: "DISPOSABLE_TEST".into(),
-                        host: Ipv4Addr::LOCALHOST.to_string(),
-                        port: listener.local_addr()?.port(),
-                        ..Default::default()
-                    },
-                    password: Zeroizing::new("fixture-only".into()),
-                },
-                timeout: 1,
-                dbms_output: false,
+        let credentials = Credentials {
+            profile: Profile {
+                username: "DISPOSABLE_TEST".into(),
+                host: Ipv4Addr::LOCALHOST.to_string(),
+                port: listener.local_addr()?.port(),
+                ..Default::default()
             },
-            1
-        ));
-        let wait = Duration::from_secs(5);
+            password: Zeroizing::new("fixture-only".into()),
+        };
+        Ok((listener, credentials))
+    }
+
+    fn accept_handshake(listener: &TcpListener, wait: Duration) -> io::Result<TcpStream> {
         let deadline = Instant::now() + wait;
-        let socket = loop {
+        loop {
             match listener.accept() {
-                Ok((socket, _)) => break socket,
+                Ok((socket, _)) => return Ok(socket),
                 Err(error)
                     if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
                 {
                     thread::sleep(Duration::from_millis(5));
                 }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    #[test]
+    fn silent_logins_close_their_sockets_and_allow_a_fourth_connection()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::Read;
+        let (listener, credentials) = silent_listener()?;
+        let worker = Worker::start(|| {})?;
+        let wait = Duration::from_secs(5);
+        for attempt in 1..=4 {
+            assert!(worker.submit(
+                Task::TestConnection {
+                    credentials: credentials.clone(),
+                    timeout: 30,
+                    connect_timeout: if attempt == 4 { 30 } else { 1 },
+                },
+                attempt
+            ));
+            let mut socket = accept_handshake(&listener, wait)?;
+            let expected = if attempt == 4 {
+                worker.cancel();
+                Error::Cancelled
+            } else {
+                Error::ConnectDeadline
+            };
+            assert!(matches!(worker.events.recv_timeout(wait)?.1,
+                Event::Error { message, .. } if message == expected.to_string()));
+            assert!(matches!(
+                worker.events.recv_timeout(wait)?.1,
+                Event::Status(_)
+            ));
+            assert!(matches!(
+                worker.events.recv_timeout(wait)?.1,
+                Event::Finished
+            ));
+            // Drain the client's handshake. EOF (or reset) must come from the client.
+            socket.set_read_timeout(Some(wait))?;
+            match socket.read_to_end(&mut Vec::new()) {
+                Ok(_) => (),
+                Err(error) if error.kind() == io::ErrorKind::ConnectionReset => (),
                 Err(error) => return Err(error.into()),
             }
-        };
-        assert!(matches!(
-            worker.events.recv_timeout(Duration::from_millis(1_100)),
-            Err(mpsc::RecvTimeoutError::Timeout)
-        ));
-        worker.abandon(|| {})?;
-        assert!(worker.submit(Task::Disconnect, 1));
-        assert!(
-            matches!(worker.events.recv_timeout(wait)?.1, Event::Output(ref text) if text == "Disconnected.")
-        );
-        assert_eq!(
-            worker.abandon(|| {}).unwrap_err().kind(),
-            io::ErrorKind::WouldBlock
-        );
-        drop(socket);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn busy_reconnect_opens_a_new_socket_before_the_old_handshake_returns()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for use_edited_profile in [false, true] {
+            let (old_listener, old_credentials) = silent_listener()?;
+            let (new_listener, last_credentials) = silent_listener()?;
+            let edited = ConnectionReply {
+                credentials: last_credentials.clone(),
+                timeout: 20,
+                connect_timeout: 1,
+                dbms_output: false,
+            };
+            let mut worker = Worker::start_session(
+                || {},
+                Some(ConnectionReply {
+                    credentials: if use_edited_profile {
+                        old_credentials.clone()
+                    } else {
+                        last_credentials
+                    },
+                    timeout: 20,
+                    connect_timeout: 1,
+                    dbms_output: false,
+                }),
+                Vec::new(),
+                false,
+            )?;
+            assert!(worker.submit(
+                Task::TestConnection {
+                    credentials: old_credentials,
+                    timeout: 20,
+                    connect_timeout: 20,
+                },
+                1
+            ));
+            let wait = Duration::from_secs(5);
+            let _old_socket = accept_handshake(&old_listener, wait)?;
+            worker.reconnect_busy(
+                2,
+                use_edited_profile.then_some(edited),
+                Vec::new(),
+                true,
+                || {},
+            )?;
+            let _new_socket = accept_handshake(&new_listener, wait)?;
+            assert!(
+                matches!(worker.events.recv_timeout(wait)?, (2, Event::Error { message, .. }) if message == Error::ConnectDeadline.to_string())
+            );
+            assert!(
+                matches!(worker.events.recv_timeout(wait)?, (2, Event::Status(status)) if status.can_reconnect && status.substitution)
+            );
+            assert!(matches!(
+                worker.events.recv_timeout(wait)?,
+                (2, Event::Finished)
+            ));
+        }
         Ok(())
     }
 }

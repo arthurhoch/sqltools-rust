@@ -68,6 +68,12 @@ impl OutlineCache {
             Action::ToggleBranch(index) => outline.toggle(index),
             Action::SetExpansion(expansion) => outline.set_expansion(expansion),
             Action::Highlight(index) => outline.highlighted = Some(index),
+            Action::FocusRow(index) => {
+                outline.highlighted = Some(index);
+                outline.keyboard_target = Some(index);
+                outline.scroll_to_highlight = true;
+                ui.ctx().request_repaint();
+            }
         }
     }
 }
@@ -80,6 +86,7 @@ enum Action {
     ToggleBranch(usize),
     SetExpansion(Expansion),
     Highlight(usize),
+    FocusRow(usize),
 }
 
 #[derive(Clone, Copy)]
@@ -108,6 +115,7 @@ struct WorksheetOutline {
     highlighted: Option<usize>,
     scroll_to_highlight: bool,
     scroll_offset: f32,
+    keyboard_target: Option<usize>,
 }
 
 impl WorksheetOutline {
@@ -129,6 +137,7 @@ impl WorksheetOutline {
             self.snapshot = Arc::clone(&self.source);
             if !same_structure {
                 self.highlighted = None;
+                self.keyboard_target = None;
                 self.rebuild_branches();
             }
         }
@@ -286,9 +295,11 @@ impl WorksheetOutline {
                 );
             }
         }
+        let mut target_drawn = false;
         ui.push_id(document, |ui| {
             let output = scroll.show_rows(ui, row_height, self.visible.len(), |ui, rows| {
                 for &index in &self.visible[rows] {
+                    target_drawn |= self.keyboard_target == Some(index);
                     if let Some(row_action) = self.show_row(ui, index, row_height) {
                         action = Some(row_action);
                     }
@@ -296,6 +307,9 @@ impl WorksheetOutline {
             });
             self.scroll_offset = output.state.clamped_offset().y;
         });
+        if target_drawn {
+            self.keyboard_target = None;
+        }
         action
     }
 
@@ -311,9 +325,17 @@ impl WorksheetOutline {
                     } else {
                         ("+", "Expand declaration")
                     };
-                    ui.add(egui::Button::new(mark).min_size(egui::vec2(16.0, row_height)))
-                        .on_hover_text(description)
-                        .clicked()
+                    let toggle = ui
+                        .add(egui::Button::new(mark).min_size(egui::vec2(16.0, row_height)))
+                        .on_hover_text(description);
+                    toggle.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::Role::Button,
+                            true,
+                            format!("{description} {}", item.label),
+                        )
+                    });
+                    toggle.clicked()
                 } else {
                     ui.add_space(16.0);
                     false
@@ -327,9 +349,13 @@ impl WorksheetOutline {
                     .truncate(),
                 );
                 let pointer_click = response.clicked_by(egui::PointerButton::Primary);
-                if pointer_click {
+                if pointer_click || self.keyboard_target == Some(index) {
                     response.request_focus();
                 }
+                let keyboard_action = response
+                    .has_focus()
+                    .then(|| self.row_keys(ui, response.id, index))
+                    .flatten();
                 let mut action = None;
                 response.context_menu(|ui| action = self.row_menu(ui, index));
                 let navigate = response.double_clicked() || (!pointer_click && response.clicked());
@@ -344,6 +370,8 @@ impl WorksheetOutline {
                 });
                 if toggle {
                     Some(Action::ToggleBranch(index))
+                } else if let Some(keyboard_action) = keyboard_action {
+                    Some(keyboard_action)
                 } else if navigate && ui.input(|input| input.modifiers.shift) && !self.stale() {
                     Some(Action::Select {
                         index,
@@ -363,6 +391,49 @@ impl WorksheetOutline {
             .inner
         })
         .inner
+    }
+
+    fn row_keys(&self, ui: &Ui, id: Id, index: usize) -> Option<Action> {
+        use egui::{Key, Modifiers};
+        ui.memory_mut(|memory| {
+            memory.set_focus_lock_filter(
+                id,
+                egui::EventFilter {
+                    horizontal_arrows: true,
+                    vertical_arrows: true,
+                    ..Default::default()
+                },
+            )
+        });
+        let key = ui.input_mut(|input| {
+            [
+                Key::ArrowDown,
+                Key::ArrowUp,
+                Key::ArrowLeft,
+                Key::ArrowRight,
+            ]
+            .into_iter()
+            .find(|&key| crate::ui::editor::consume_exact_key(input, Modifiers::NONE, key))
+        })?;
+        let branch = &self.branches[index];
+        let has_children = branch.end > index + 1;
+        let row = self.visible.binary_search(&index).ok()?;
+        let target = match key {
+            Key::ArrowUp => row
+                .checked_sub(1)
+                .and_then(|row| self.visible.get(row).copied()),
+            Key::ArrowDown => self.visible.get(row + 1).copied(),
+            Key::ArrowLeft if has_children && branch.expanded => {
+                return Some(Action::ToggleBranch(index));
+            }
+            Key::ArrowLeft => branch.parent,
+            Key::ArrowRight if has_children && !branch.expanded => {
+                return Some(Action::ToggleBranch(index));
+            }
+            Key::ArrowRight if has_children => Some(index + 1),
+            _ => None,
+        };
+        target.map(Action::FocusRow)
     }
 
     fn row_menu(&self, ui: &mut Ui, index: usize) -> Option<Action> {
@@ -676,6 +747,22 @@ mod tests {
             click(*helper, true),
         ]);
         render(vec![click(*helper, false)]);
+        let helper_focus = context.memory(|memory| memory.focused());
+        for key in [egui::Key::ArrowUp, egui::Key::ArrowRight] {
+            render(vec![egui::Event::Key {
+                key,
+                physical_key: Some(key),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+            render(Vec::new());
+            if key == egui::Key::ArrowUp {
+                assert_ne!(context.memory(|memory| memory.focused()), helper_focus);
+            } else {
+                assert_eq!(context.memory(|memory| memory.focused()), helper_focus);
+            }
+        }
         render(vec![
             egui::Event::ModifiersChanged(egui::Modifiers::SHIFT),
             egui::Event::Key {

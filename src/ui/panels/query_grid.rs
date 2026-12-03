@@ -3,7 +3,7 @@ mod rows;
 mod search;
 mod selection;
 
-use std::{io, ops::Range, rc::Rc};
+use std::{collections::HashMap, io, ops::Range, sync::Arc};
 
 use eframe::egui::{
     self, Align2, Color32, CursorIcon, DragAndDrop, Id, Key, Modifiers, Pos2, Rect, Response,
@@ -42,6 +42,7 @@ impl Transfer {
 }
 
 pub(super) struct OutputRequest {
+    pub(super) path: Option<std::path::PathBuf>,
     pub operation: Transfer,
     pub format: GridFormat,
     pub headers: bool,
@@ -51,18 +52,76 @@ pub(super) struct OutputRequest {
     pub include_query: bool,
     pub include_table: bool,
     pub table: String,
+    pub(super) lob_values: HashMap<u64, Cell>,
     transposed: bool,
-    order: Option<Rc<[usize]>>,
+    order: Option<Arc<[usize]>>,
     cells: Option<CellMask>,
 }
 
 impl OutputRequest {
+    pub(super) fn file_export(
+        self,
+        path: std::path::PathBuf,
+        grid: Arc<Grid>,
+        query: Option<&str>,
+    ) -> crate::oracle::GridFileExport {
+        let headers = self.headers
+            && (self.explicit_options
+                || self.format == GridFormat::Json
+                || self.area.rows.len() != 1
+                || self.area.columns.len() != 1);
+        crate::oracle::GridFileExport {
+            path,
+            grid,
+            headers,
+            format: self.format,
+            area: self.area,
+            transposed: self.transposed,
+            order: self.order,
+            included: self
+                .cells
+                .map(|cells| Box::new(move |row, column| cells.contains(row, column)) as _),
+            query: query
+                .filter(|_| self.explicit_options && self.include_query)
+                .map(str::to_owned),
+            table: (self.explicit_options && self.include_table)
+                .then(|| self.table.trim().to_owned()),
+        }
+    }
+
+    pub(super) fn deferred_lobs(&self, grid: &Grid) -> Vec<u64> {
+        let view = GridView::new(grid, self.transposed)
+            .with_order(self.order.as_deref())
+            .with_lob_values(&self.lob_values);
+        self.area
+            .rows
+            .clone()
+            .flat_map(|row| {
+                self.area.columns.clone().filter_map(move |column| {
+                    if self
+                        .cells
+                        .as_ref()
+                        .is_some_and(|cells| !cells.contains(row, column))
+                    {
+                        return None;
+                    }
+                    match view.cell(row, column) {
+                        Some(Cell::DeferredLob(lob)) => Some(lob.id()),
+                        _ => None,
+                    }
+                })
+            })
+            .collect()
+    }
+
     pub(super) fn render(&self, grid: &Grid) -> io::Result<String> {
         self.render_result(grid, None)
     }
 
     pub(super) fn render_result(&self, grid: &Grid, query: Option<&str>) -> io::Result<String> {
-        let view = GridView::new(grid, self.transposed).with_order(self.order.as_deref());
+        let view = GridView::new(grid, self.transposed)
+            .with_order(self.order.as_deref())
+            .with_lob_values(&self.lob_values);
         let render = |view: GridView<'_>| {
             if self.explicit_options {
                 view.export_with(
@@ -87,8 +146,9 @@ impl OutputRequest {
 }
 
 pub(super) enum GridEvent {
-    Output(OutputRequest),
+    Output(Box<OutputRequest>),
     Cell(String, String),
+    DeferredCell(String, u64),
     Error(String),
 }
 
@@ -171,7 +231,7 @@ impl GridState {
         self.search.data_changed();
     }
 
-    fn order(&self) -> Option<Rc<[usize]>> {
+    fn order(&self) -> Option<Arc<[usize]>> {
         self.sorted_rows
             .as_ref()
             .map(|sorted| sorted.indices.clone())
@@ -207,6 +267,14 @@ impl GridState {
         }
     }
 
+    pub(super) fn values_loaded(&mut self, view: GridView<'_>) {
+        if let Some(sort) = self.sorted_rows.as_ref().map(|sorted| sorted.sort) {
+            self.set_sort(view, Some(sort));
+        } else {
+            self.search.data_changed();
+        }
+    }
+
     pub(super) fn open_search(&mut self) {
         self.search.open();
     }
@@ -214,6 +282,10 @@ impl GridState {
     pub(super) fn has_focus(&self, context: &egui::Context) -> bool {
         self.focus_id
             .is_some_and(|id| context.memory(|memory| memory.has_focus(id)))
+    }
+
+    pub(super) fn focus_target(&self) -> Option<Id> {
+        self.focus_id
     }
 
     pub(super) fn find_shortcuts(&mut self, context: &egui::Context) -> bool {
@@ -232,7 +304,9 @@ impl GridState {
         }
         use super::super::editor::consume_exact_key;
         let handled = context.input_mut(|input| {
-            if consume_exact_key(input, Modifiers::COMMAND, Key::F) {
+            if consume_exact_key(input, Modifiers::COMMAND, Key::F)
+                || consume_exact_key(input, Modifiers::CTRL, Key::F)
+            {
                 self.open_search();
             } else if consume_exact_key(input, Modifiers::NONE, Key::F3) {
                 self.search.step(Direction::Next);
@@ -325,6 +399,7 @@ impl GridState {
             None
         };
         OutputRequest {
+            path: None,
             operation,
             format: options.format,
             headers: options.headers,
@@ -334,8 +409,9 @@ impl GridState {
             include_query: false,
             include_table: false,
             table: String::new(),
+            lob_values: HashMap::new(),
             transposed: view.transposed,
-            order: records.map(Rc::from).or(order),
+            order: records.map(Arc::from).or(order),
             cells,
         }
     }
@@ -427,7 +503,7 @@ pub(super) fn show(
             row_label_width + body_width,
             HEADER_HEIGHT + body_height,
         ));
-        ui.interact(
+        let grid_response = ui.interact(
             Rect::from_min_size(origin, Vec2::ZERO),
             id,
             Sense::focusable_noninteractive(),
@@ -493,6 +569,20 @@ pub(super) fn show(
             }
         }
         let selected = state.selection.area(view);
+        grid_response.widget_info(|| {
+            let point = state.selection.focus;
+            let label = if let Some(cell) = view.cell(point.row, point.column) {
+                let preview: String = cell.text().chars().take(120).collect();
+                format!(
+                    "Query results, row {}, {}: {preview}",
+                    point.row + 1,
+                    view.header(point.column)
+                )
+            } else {
+                "Query results".into()
+            };
+            egui::WidgetInfo::labeled(egui::Role::Grid, true, label)
+        });
 
         let previous_clip = ui.clip_rect();
         ui.set_clip_rect(previous_clip.intersect(body_clip));
@@ -513,7 +603,17 @@ pub(super) fn show(
                     state.selection.focus == point && selected_here,
                     state.search.matches(cell),
                 );
-                let response = ui.interact(rect, id.with((row, column)), Sense::click_and_drag());
+                let response =
+                    ui.interact(rect, id.with((row, column)), Sense::CLICK | Sense::DRAG);
+                response.widget_info(|| {
+                    let preview: String = cell.text().chars().take(120).collect();
+                    egui::WidgetInfo::selected(
+                        egui::Role::GridCell,
+                        true,
+                        selected_here,
+                        format!("Row {}, {}: {preview}", row + 1, view.header(column)),
+                    )
+                });
                 handle_cell(ui, id, view, state, options, &mut event, (point, response));
             }
         }
@@ -547,6 +647,9 @@ pub(super) fn show(
                 id.with(("column", column)),
                 Sense::click_and_drag(),
             );
+            hit.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::Role::ColumnHeader, true, name.as_ref())
+            });
             let area = GridArea {
                 rows: 0..rows,
                 columns: column..column + 1,
@@ -894,13 +997,7 @@ fn handle_cell(
     let (point, hit) = cell;
     let modifiers = ui.input(|input| input.modifiers);
     let inside = state.selection.includes_cell(view, point);
-    let popup = || {
-        let cell = view.cell(point.row, point.column)?;
-        Some(GridEvent::Cell(
-            view.metadata(point.row, point.column).name.clone(),
-            preview_value(cell),
-        ))
-    };
+    let popup = || cell_popup(view, point);
     if hit.clicked() {
         ui.memory_mut(|memory| memory.request_focus(id));
         if modifiers.ctrl || modifiers.command {
@@ -947,7 +1044,7 @@ fn handle_cell(
         }
         ui.separator();
         if let Some(request) = output_menu(ui, view, state, options) {
-            *event = Some(GridEvent::Output(request));
+            *event = Some(GridEvent::Output(Box::new(request)));
         }
         if ui.button("Select All").clicked() {
             state.select_all(view);
@@ -978,6 +1075,17 @@ fn preview_value(cell: &Cell) -> String {
     } else {
         cell.text().into()
     }
+}
+
+fn cell_popup(view: GridView<'_>, point: Point) -> Option<GridEvent> {
+    let cell = view.cell(point.row, point.column)?;
+    let title = view.metadata(point.row, point.column).name.clone();
+    Some(match cell {
+        Cell::DeferredLob(lob) if lob.preview().is_none() => {
+            GridEvent::DeferredCell(title, lob.id())
+        }
+        _ => GridEvent::Cell(title, preview_value(cell)),
+    })
 }
 
 pub(super) fn output_menu(
@@ -1079,6 +1187,12 @@ fn keyboard(
     });
     ui.input_mut(|input| {
         let modifiers = input.modifiers;
+        if input.consume_key(Modifiers::NONE, Key::Enter) {
+            return KeyboardEvent {
+                event: cell_popup(view, state.selection.focus),
+                scroll_to: None,
+            };
+        }
         if input.consume_key(Modifiers::COMMAND, Key::A) {
             state.select_all(view);
             return KeyboardEvent::default();
@@ -1090,14 +1204,18 @@ fn keyboard(
             || ((modifiers.ctrl || modifiers.command) && input.consume_key(modifiers, Key::C));
         if copy {
             return KeyboardEvent {
-                event: Some(GridEvent::Output(state.request(
-                    view,
-                    Transfer::Copy,
-                    options.format,
-                    options.headers,
-                    false,
-                    modifiers.shift,
-                ))),
+                event: Some(GridEvent::Output(
+                    state
+                        .request(
+                            view,
+                            Transfer::Copy,
+                            options.format,
+                            options.headers,
+                            false,
+                            modifiers.shift,
+                        )
+                        .into(),
+                )),
                 scroll_to: None,
             };
         }

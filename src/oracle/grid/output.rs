@@ -1,4 +1,10 @@
-use std::{borrow::Cow, collections::BTreeSet, fmt::Write as _, io, ops::Range};
+use std::{
+    borrow::Cow,
+    collections::{BTreeSet, HashMap},
+    fmt::Write as _,
+    io,
+    ops::Range,
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -87,7 +93,7 @@ struct JsonResult<'a> {
 
 #[derive(Serialize)]
 #[serde(untagged)]
-enum JsonCell<'a> {
+pub(super) enum JsonCell<'a> {
     Null,
     Boolean(bool),
     Number(serde_json::Number),
@@ -127,6 +133,7 @@ pub struct GridView<'a> {
     pub transposed: bool,
     order: Option<&'a [usize]>,
     included: Option<&'a dyn Fn(usize, usize) -> bool>,
+    lob_values: Option<&'a HashMap<u64, Cell>>,
 }
 
 impl<'a> GridView<'a> {
@@ -136,11 +143,19 @@ impl<'a> GridView<'a> {
             transposed,
             order: None,
             included: None,
+            lob_values: None,
         }
     }
 
     pub(crate) fn with_order(self, order: Option<&'a [usize]>) -> Self {
         Self { order, ..self }
+    }
+
+    pub(crate) fn with_lob_values(self, values: &'a HashMap<u64, Cell>) -> Self {
+        Self {
+            lob_values: Some(values),
+            ..self
+        }
     }
 
     pub(crate) fn with_mask(self, included: &'a dyn Fn(usize, usize) -> bool) -> Self {
@@ -185,7 +200,13 @@ impl<'a> GridView<'a> {
         } else {
             (row, column)
         };
-        self.grid.rows.get(self.record(row)?)?.get(column)
+        let cell = self.grid.rows.get(self.record(row)?)?.get(column)?;
+        if let Cell::DeferredLob(lob) = cell
+            && let Some(value) = self.lob_values.and_then(|values| values.get(&lob.id()))
+        {
+            return Some(value);
+        }
+        Some(cell)
     }
 
     pub fn header(self, column: usize) -> Cow<'a, str> {
@@ -258,6 +279,18 @@ impl<'a> GridView<'a> {
         }
         if area.columns.is_empty() && format != Json {
             return Ok(String::new());
+        }
+        if area.rows.clone().any(|row| {
+            area.columns.clone().any(|column| {
+                matches!(
+                    self.cell(row, column),
+                    Some(Cell::DeferredLob(_) | Cell::Preview(_))
+                )
+            })
+        }) {
+            return Err(io::Error::other(
+                "The complete cell value is required for export.",
+            ));
         }
         if self.included.is_some()
             && matches!(format, SqlValues | SqlExpression | SqlInList | SqlInserts)
@@ -393,6 +426,30 @@ impl<'a> GridView<'a> {
         String::from_utf8(bytes).map_err(io::Error::other)
     }
 
+    pub(super) fn json_cell(self, row: usize, column: usize) -> JsonCell<'a> {
+        match self.cell(row, column) {
+            None | Some(Cell::Null) => JsonCell::Null,
+            Some(Cell::Number(value)) => value
+                .parse()
+                .map_or(JsonCell::Text(value), JsonCell::Number),
+            Some(Cell::Text(value))
+                if self
+                    .metadata(row, column)
+                    .data_type
+                    .eq_ignore_ascii_case("BOOLEAN") =>
+            {
+                if value.eq_ignore_ascii_case("true") {
+                    JsonCell::Boolean(true)
+                } else if value.eq_ignore_ascii_case("false") {
+                    JsonCell::Boolean(false)
+                } else {
+                    JsonCell::Text(value)
+                }
+            }
+            Some(cell) => JsonCell::Text(cell.text()),
+        }
+    }
+
     fn json(self, area: &GridArea, options: GridOutput<'_>) -> io::Result<String> {
         let rows: Vec<Vec<_>> = area
             .rows
@@ -400,27 +457,7 @@ impl<'a> GridView<'a> {
             .map(|row| {
                 area.columns
                     .clone()
-                    .map(|column| match self.cell(row, column) {
-                        None | Some(Cell::Null) => JsonCell::Null,
-                        Some(Cell::Number(value)) => value
-                            .parse()
-                            .map_or(JsonCell::Text(value), JsonCell::Number),
-                        Some(Cell::Text(value))
-                            if self
-                                .metadata(row, column)
-                                .data_type
-                                .eq_ignore_ascii_case("BOOLEAN") =>
-                        {
-                            if value.eq_ignore_ascii_case("true") {
-                                JsonCell::Boolean(true)
-                            } else if value.eq_ignore_ascii_case("false") {
-                                JsonCell::Boolean(false)
-                            } else {
-                                JsonCell::Text(value)
-                            }
-                        }
-                        Some(cell) => JsonCell::Text(cell.text()),
-                    })
+                    .map(|column| self.json_cell(row, column))
                     .collect()
             })
             .collect();

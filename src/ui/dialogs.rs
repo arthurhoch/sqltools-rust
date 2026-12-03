@@ -401,6 +401,18 @@ impl App {
                 "Abandon Connection",
                 false,
             ),
+            Confirm::RecoverConnection if self.job.is_none() && self.session.pending_transaction => (
+                "Reconnect to Oracle",
+                "This session has an open transaction. Commit first to keep your changes, or open a new session to roll them back.".into(),
+                "Open New Session",
+                false,
+            ),
+            Confirm::RecoverConnection => (
+                "Reconnect to Oracle",
+                "Open a new session now? SQLTools will abandon the previous session and attempt to roll back open work. A call already sent may have completed. Check its outcome in Oracle before running it again.".into(),
+                "Open New Session",
+                false,
+            ),
             Confirm::ReplaceConnection => ("Replace connection", "The open Oracle transaction will be rolled back after connecting to the new database.".into(), "Connect", false),
             Confirm::OpenWorkspace | Confirm::OpenWorkspaceFile => ("Open workspace", "Replace the open worksheets with another workspace?".into(), "Open Workspace", true),
             Confirm::ClearWorkspace => ("Close workspace", "Close all open worksheets?".into(), "Close Workspace", true),
@@ -457,6 +469,7 @@ impl App {
                 self.submit(Task::Disconnect, "Disconnecting");
             }
             Confirm::AbandonConnection => self.abandon_connection(context),
+            Confirm::RecoverConnection => self.recover_connection(context),
             Confirm::ReplaceConnection => {
                 if let Some(credentials) = self.pending_credentials.take() {
                     self.connect_to(credentials);
@@ -519,6 +532,13 @@ impl App {
                         egui::Slider::new(&mut settings.timeout_seconds, 1..=600)
                             .logarithmic(true)
                             .text("Oracle call timeout (s)"),
+                    )
+                    .changed();
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut settings.connect_timeout_seconds, 1..=120)
+                            .logarithmic(true)
+                            .text("Oracle connection deadline (s)"),
                     )
                     .changed();
                 changed |= ui
@@ -843,11 +863,11 @@ fn pattern(needle: &str, case_sensitive: bool, use_regex: bool) -> Result<Regex,
 }
 
 #[cfg(test)]
-mod focus_tests {
+pub(super) mod focus_tests {
     use super::*;
     use std::collections::HashSet;
 
-    pub(super) fn frame(
+    pub(in crate::ui) fn frame(
         app: &mut App,
         context: &Context,
         key: Option<(Key, egui::Modifiers)>,

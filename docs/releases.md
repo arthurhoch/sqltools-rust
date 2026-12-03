@@ -4,10 +4,11 @@ CI runs formatting, Clippy, tests, package builds, a dependency audit, and a dis
 
 The release workflow accepts an existing `vX.Y.Z` or SemVer prerelease tag. The tag must match the Cargo package version. Packaging always uses the commit resolved from that tag.
 
-1. Update the version in `Cargo.toml` and `Cargo.lock` and check the release notes.
-2. Commit the version and push it through CI.
-3. Create an annotated tag for the verified commit and push the tag.
-4. Check the release workflow. Publishing waits on all six packages, the Oracle test, and the security checks. The workflow assembles the packages and `SHA256SUMS` in a draft, attests their provenance, and then publishes them together.
+1. Check open Dependabot alerts and compare the [vendored Oracle driver](../vendor/oracledb/SQLTOOLS.md) with the version used by DB MCP and the [published crate](https://crates.io/crates/oracledb). Dependabot checks registry dependencies, but upgrading the local driver also requires carrying forward the SQLTools changes and running the Oracle integration suite.
+2. Update the version in `Cargo.toml`, `Cargo.lock` and the macOS bundle, and check the release notes.
+3. Commit the version and push it through CI.
+4. Create an annotated tag for the verified commit and push the tag.
+5. Check the release workflow. Publishing waits on all six packages, the Oracle test, and the security checks. The workflow assembles the packages and `SHA256SUMS` in a draft, attests their provenance, and then publishes them together.
 
 A version with a prerelease suffix is published as a prerelease. To rebuild after a failed run, dispatch **Release** from the tag so GitHub records that tag in the package provenance. For example, run `gh workflow run release.yml --ref v0.2.0-beta.1 -f tag=v0.2.0-beta.1`. A published release's assets are left in place on reruns.
 

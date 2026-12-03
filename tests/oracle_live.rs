@@ -1,3 +1,6 @@
+#[path = "oracle_live/vpn.rs"]
+mod vpn;
+
 use std::{
     error::Error,
     time::{Duration, Instant},
@@ -13,6 +16,10 @@ use zeroize::Zeroizing;
 
 fn invoke(worker: &Worker, task: Task) -> Result<Vec<Event>, Box<dyn Error>> {
     assert!(worker.submit(task, 1));
+    collect(worker)
+}
+
+fn collect(worker: &Worker) -> Result<Vec<Event>, Box<dyn Error>> {
     let mut events = Vec::new();
     let mut error = None;
     loop {
@@ -43,6 +50,7 @@ fn worksheet(text: &str, start_line: usize, rows: usize) -> Task {
         rows,
         statistics: false,
         halt_on_error: true,
+        progressive: false,
     }
 }
 
@@ -259,11 +267,131 @@ fn connected_worker() -> Result<Worker, Box<dyn Error>> {
         Task::Connect {
             credentials: fixture_credentials()?,
             timeout: 20,
+            connect_timeout: 15,
             dbms_output: false,
         },
     )?;
     assert_eq!(status(&session)?.schema, "SQLTOOLS_TEST");
     Ok(worker)
+}
+
+#[test]
+#[ignore = "requires a disposable Oracle Free database"]
+fn autocommit_is_per_session_and_commits_only_successful_writes() -> Result<(), Box<dyn Error>> {
+    let observer = connected_worker()?;
+    let writer = Worker::start(|| {})?;
+    let mut credentials = fixture_credentials()?;
+    credentials.profile.autocommit = true;
+    let login = invoke(
+        &writer,
+        Task::Connect {
+            credentials,
+            timeout: 20,
+            connect_timeout: 15,
+            dbms_output: false,
+        },
+    )?;
+    assert!(status(&login)?.autocommit);
+    assert!(!status(&invoke(&observer, Task::Ping)?)?.autocommit);
+
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let table = format!("ST_COMMIT_{}", &suffix[..12]);
+    let fixtures = [(
+        format!("CREATE TABLE {table} (id NUMBER PRIMARY KEY, n NUMBER);"),
+        format!("DROP TABLE {table} PURGE;"),
+    )];
+    with_fixtures(&observer, &fixtures, || {
+        let insert = format!("INSERT INTO {table} VALUES (1, 0);");
+        let update = format!("UPDATE {table} SET n = n + 1 WHERE id = 1;");
+        let visible = || -> Result<String, Box<dyn Error>> {
+            let events = run(
+                &observer,
+                &format!("SELECT n FROM {table} WHERE id = 1;"),
+                1,
+            )?;
+            Ok(grid(&events)?.rows[0][0].text().to_owned())
+        };
+        assert!(!status(&run(&writer, &insert, 1)?)?.pending_transaction);
+        assert_eq!(visible()?, "0");
+        for expected in ["1", "2"] {
+            run(&writer, &update, 1)?;
+            assert_eq!(visible()?, expected);
+        }
+        let lock = format!("SELECT n FROM {table} WHERE id = 1 FOR UPDATE NOWAIT;");
+        run(&writer, &lock, 1)?;
+        run(&writer, "SELECT 1 FROM dual;", 1)?;
+        assert!(run(&writer, &insert, 1).is_err());
+        assert!(status(&invoke(&writer, Task::Ping)?)?.pending_transaction);
+        assert!(run(&observer, &lock, 1).is_err());
+        assert!(!status(&invoke(&observer, Task::Ping)?)?.pending_transaction);
+        assert!(
+            run(
+                &writer,
+                &format!("SELECT missing_column FROM {table} FOR UPDATE"),
+                1
+            )
+            .is_err()
+        );
+        assert!(status(&invoke(&writer, Task::Ping)?)?.pending_transaction);
+        invoke(&observer, Task::Transaction(Transaction::Rollback))?;
+
+        let block = format!("BEGIN UPDATE {table} SET n = 3 WHERE id = 1; END;\n/");
+        assert!(!status(&run(&writer, &block, 1)?)?.pending_transaction);
+        assert_eq!(visible()?, "3");
+        let failed_block = format!("BEGIN UPDATE {table} SET n = 99; RAISE VALUE_ERROR; END;\n/");
+        assert!(run(&writer, &failed_block, 1).is_err());
+        assert_eq!(visible()?, "3");
+        assert!(status(&invoke(&writer, Task::Reconnect)?)?.autocommit);
+        assert!(run(&writer, &format!("{update}\n{insert}"), 1).is_err());
+        invoke(&writer, Task::Transaction(Transaction::Rollback))?;
+        assert_eq!(visible()?, "4");
+
+        run(&observer, &update, 1)?;
+        let read = run(&writer, &format!("SELECT n FROM {table} WHERE id = 1;"), 1)?;
+        assert_eq!(grid(&read)?.rows[0][0].text(), "4");
+        invoke(&observer, Task::Transaction(Transaction::Rollback))?;
+        run(&writer, "SET AUTOCOMMIT OFF", 1)?;
+        assert!(run(&writer, &insert, 1).is_err());
+        assert!(!status(&invoke(&writer, Task::Ping)?)?.pending_transaction);
+        run(&writer, &update, 1)?;
+        assert!(run(&writer, &insert, 1).is_err());
+        assert!(status(&invoke(&writer, Task::Ping)?)?.pending_transaction);
+        run(&writer, "ROLLBACK", 1)?;
+        assert_eq!(visible()?, "4");
+        run(
+            &writer,
+            &format!("UPDATE {table} SET n = 4 WHERE id = 1"),
+            1,
+        )?;
+        assert!(run(&writer, "BEGIN COMMIT; RAISE VALUE_ERROR; END;\n/", 1).is_err());
+        assert!(!status(&invoke(&writer, Task::Ping)?)?.pending_transaction);
+        let manual = run(
+            &writer,
+            &format!("set autocommit off; -- manual\n{update}"),
+            1,
+        )?;
+        assert!(!status(&manual)?.autocommit);
+        assert!(status(&invoke(&writer, Task::Ping)?)?.pending_transaction);
+        assert_eq!(visible()?, "4");
+        run(&writer, "ROLLBACK;", 1)?;
+        let automatic = run(&writer, &format!("set auto on\n{update}"), 1)?;
+        assert!(status(&automatic)?.autocommit);
+        assert_eq!(visible()?, "5");
+        let invalid = Task::Run {
+            source: format!("SET AUTOCOMMIT INVALID\n{update}"),
+            start_line: 1,
+            rows: 1,
+            statistics: false,
+            halt_on_error: false,
+            progressive: true,
+        };
+        assert!(invoke(&writer, invalid).is_err());
+        assert_eq!(visible()?, "5");
+        run(&writer, "SET AUTO OFF", 1)?;
+        assert!(status(&invoke(&writer, Task::Reconnect)?)?.autocommit);
+        assert!(!status(&invoke(&writer, Task::Disconnect)?)?.autocommit);
+        Ok(())
+    })
 }
 
 #[test]
@@ -322,6 +450,7 @@ fn reconnect_preserves_a_session_on_candidate_failure_and_opens_a_fresh_session(
             Task::Connect {
                 credentials: wrong,
                 timeout: 1,
+                connect_timeout: 5,
                 dbms_output: true,
             },
         );
@@ -420,6 +549,7 @@ fn worksheet_fetch_window_keeps_page_boundaries_and_select_output() -> Result<()
                 rows: 1,
                 statistics: true,
                 halt_on_error: true,
+                progressive: false,
             },
         )?;
     }
@@ -433,6 +563,7 @@ fn worksheet_fetch_window_keeps_page_boundaries_and_select_output() -> Result<()
             rows: 1_000,
             statistics: stats_available,
             halt_on_error: true,
+            progressive: false,
         },
     )?;
     let elapsed = started.elapsed();
@@ -442,21 +573,68 @@ fn worksheet_fetch_window_keeps_page_boundaries_and_select_output() -> Result<()
     let first_page = grid(&first)?;
     assert!(first_page.rows.len() == 1_000 && first_page.rows[999][0].text() == "1000");
     if stats_available {
-        let roundtrips = first
+        let count_round_trips = |events: &[Event]| -> Result<u32, Box<dyn Error>> {
+            let stats = events
+                .iter()
+                .find_map(|event| match event {
+                    Event::Statistics(grid) => Some(grid),
+                    _ => None,
+                })
+                .ok_or("Session statistics were absent")?;
+            let row = stats
+                .rows
+                .iter()
+                .find(|row| row[0].text() == "SQL*Net roundtrips to/from client")
+                .ok_or("Round-trip counter was absent")?;
+            Ok(row[1].text().parse()?)
+        };
+        let roundtrips = count_round_trips(&first)?;
+        let progressive = invoke(
+            &worker,
+            Task::Run {
+                source: query.into(),
+                start_line: 1,
+                rows: 1_000,
+                statistics: true,
+                halt_on_error: true,
+                progressive: true,
+            },
+        )?;
+        let preview = grid(&progressive)?;
+        assert_eq!(preview.rows.len(), 64);
+        let (cursor_id, rest) = progressive
             .iter()
             .find_map(|event| match event {
-                Event::Statistics(grid) => grid
-                    .rows
-                    .iter()
-                    .find(|row| row[0].text() == "SQL*Net roundtrips to/from client"),
+                Event::QueryPage { cursor, grid } => Some((*cursor, grid)),
                 _ => None,
             })
-            .ok_or("Round-trip counter was absent")?[1]
-            .text()
-            .parse::<u32>()?;
+            .ok_or("The progressive page was not completed")?;
+        assert_eq!(preview.more, Some(cursor_id));
+        assert_eq!(rest.more, Some(cursor_id));
+        let rows = preview.rows.iter().chain(&rest.rows);
+        assert!(
+            rows.eq(first_page.rows.iter()),
+            "Progressive delivery changed the page"
+        );
+        let tail = invoke(
+            &worker,
+            Task::Fetch {
+                cursor: cursor_id,
+                rows: 1000,
+            },
+        )?;
+        let tail = grid(&tail)?;
+        assert_eq!(tail.rows.len(), 101);
+        assert_eq!(tail.rows[0][0].text(), "1001");
+        assert!(tail.more.is_none());
+        let progressive_trips = count_round_trips(&progressive)?;
+        assert!(
+            progressive_trips <= roundtrips,
+            "Progressive delivery took {progressive_trips} round trips, eager delivery took {roundtrips}"
+        );
         if std::env::var("SQLTOOLS_TEST_REPORT_TIMINGS").as_deref() == Ok("1") {
             eprintln!(
-                "Fixture 1,000-row first page: {roundtrips} Oracle round trips, {} ms elapsed",
+                "Fixture 1,000-row first page: {roundtrips} eager / {progressive_trips} progressive round trips, {} ms eager elapsed",
                 elapsed.as_millis()
             );
         }
@@ -499,6 +677,184 @@ fn worksheet_fetch_window_keeps_page_boundaries_and_select_output() -> Result<()
 
 #[test]
 #[ignore = "requires a disposable Oracle Free database"]
+fn progressive_query_delivers_the_same_rows_and_loads_large_values_on_demand()
+-> Result<(), Box<dyn Error>> {
+    let worker = connected_worker()?;
+    let progressive = |source: &str, rows| Task::Run {
+        source: source.into(),
+        start_line: 1,
+        rows,
+        statistics: false,
+        halt_on_error: true,
+        progressive: true,
+    };
+    let events = invoke(
+        &worker,
+        progressive("SELECT LEVEL FROM SYS.DUAL CONNECT BY LEVEL <= 130", 100),
+    )?;
+    let first = grid(&events)?;
+    assert_eq!(first.rows.len(), 64);
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, Event::QueryResult { filling: true, .. }))
+    );
+    let (cursor, page) = events
+        .iter()
+        .find_map(|event| match event {
+            Event::QueryPage { cursor, grid } => Some((*cursor, grid)),
+            _ => None,
+        })
+        .ok_or("The rest of the first page was absent")?;
+    assert_eq!(first.more, Some(cursor));
+    assert_eq!(page.more, Some(cursor));
+    assert_eq!(page.rows.len(), 36);
+    assert_eq!(page.rows[0][0].text(), "65");
+    let tail = invoke(&worker, Task::Fetch { cursor, rows: 100 })?;
+    let tail = grid(&tail)?;
+    assert_eq!(tail.rows.len(), 30);
+    assert_eq!(tail.rows[0][0].text(), "101");
+    assert!(tail.more.is_none());
+
+    let lob = "TO_CLOB(RPAD('x', 4000, 'x'))";
+    let query = format!("SELECT {} AS BODY FROM SYS.DUAL", [lob; 5].join(" || "));
+    let result = invoke(&worker, progressive(&query, 1))?;
+    let Cell::DeferredLob(lob_ref) = &grid(&result)?.rows[0][0] else {
+        return Err("Expected a deferred CLOB from a completed cursor".into());
+    };
+    let id = lob_ref.id();
+    let discarded = invoke(&worker, progressive(&query, 1))?;
+    let Cell::DeferredLob(discarded_ref) = &grid(&discarded)?.rows[0][0] else {
+        return Err("Expected a deferred CLOB in the second result".into());
+    };
+    let discarded_id = discarded_ref.id();
+    drop(discarded);
+    let expired = invoke(&worker, Task::ReadLobPreviews(vec![discarded_id]))
+        .err()
+        .ok_or("Discarded result still owns its locator")?;
+    assert!(expired.to_string().contains("LOB preview expired"));
+    let preview = invoke(&worker, Task::ReadLobPreviews(vec![id]))?;
+    assert!(
+        preview
+            .iter()
+            .any(|event| matches!(event, Event::LobPreviews(values)
+        if values.iter().any(|(key, value)| *key == id && value.text() == "x".repeat(20_000))))
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a disposable Oracle Free database"]
+fn large_lob_export_reads_the_entire_value_after_preview() -> Result<(), Box<dyn Error>> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let worker = connected_worker()?;
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let table = format!("ST_LOB_{}", &suffix[..12]);
+    let fixtures = [(
+        format!("CREATE TABLE {table} (c CLOB, n NCLOB, b BLOB)"),
+        format!("DROP TABLE {table} PURGE"),
+    )];
+    with_fixtures(&worker, &fixtures, || {
+        // The prefix places a surrogate pair across the 32,768-unit read boundary.
+        let sql = format!(
+            r#"DECLARE
+            c CLOB; n NCLOB; b BLOB;
+            part VARCHAR2(4000) := RPAD('x', 2046, 'x') || UNISTR('\D83D\DE42');
+            raw_part RAW(2000) := UTL_RAW.COPIES(HEXTORAW('00FF'), 1000);
+        BEGIN
+            INSERT INTO {table} VALUES (EMPTY_CLOB(), EMPTY_CLOB(), EMPTY_BLOB()) RETURNING c,n,b INTO c,n,b;
+            DBMS_LOB.WRITEAPPEND(c, 1, '"');
+            DBMS_LOB.WRITEAPPEND(n, 1, N'"');
+            FOR i IN 1..80 LOOP
+                DBMS_LOB.WRITEAPPEND(c, LENGTH2(part), part);
+                DBMS_LOB.WRITEAPPEND(n, LENGTH2(part), TO_NCHAR(part));
+                DBMS_LOB.WRITEAPPEND(b, 2000, raw_part);
+            END LOOP;
+            COMMIT;
+        END;
+        /"#
+        );
+        run(&worker, &sql, 1)?;
+        let result = run(&worker, &format!("SELECT c,n,b FROM {table}"), 1)?;
+        let row = &grid(&result)?.rows[0];
+        let ids = row
+            .iter()
+            .map(|cell| match cell {
+                Cell::DeferredLob(handle) => Ok(handle.id()),
+                _ => Err("Expected a deferred LOB"),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let preview = invoke(&worker, Task::ReadLobPreviews(ids.clone()))?;
+        assert!(preview.iter().any(|event| matches!(event, Event::LobPreviews(values) if values.len() == 3 && values.iter().all(|(_, cell)| matches!(cell, Cell::Preview(text) if text.ends_with('…'))))));
+        let text = format!("\"{}", format!("{}🙂", "x".repeat(2046)).repeat(80));
+        let binary = STANDARD.encode([0_u8, 255].repeat(80_000));
+        for _ in 0..2 {
+            let complete = invoke(&worker, Task::ReadLobValues(ids.clone()))?;
+            let values = complete
+                .iter()
+                .find_map(|event| match event {
+                    Event::LobPreviews(values) => Some(values),
+                    _ => None,
+                })
+                .ok_or("Missing complete LOBs")?;
+            assert_eq!(values.len(), 3);
+            assert!(matches!(&values[0].1, Cell::Text(value) if value == &text));
+            assert!(matches!(&values[1].1, Cell::Text(value) if value == &text));
+            assert!(matches!(&values[2].1, Cell::Binary(value) if value == &binary));
+        }
+        let folder = tempfile::tempdir()?;
+        for format in [
+            sqltools_rust::oracle::GridFormat::Json,
+            sqltools_rust::oracle::GridFormat::Csv,
+        ] {
+            let source = std::sync::Arc::new(grid(&result)?.clone());
+            let path = folder.path().join(format.extension());
+            let export = sqltools_rust::oracle::GridFileExport {
+                path: path.clone(),
+                area: sqltools_rust::oracle::GridView::new(&source, false).area(),
+                grid: source,
+                format,
+                headers: true,
+                transposed: false,
+                order: None,
+                included: None,
+                query: None,
+                table: None,
+            };
+            let events = invoke(&worker, Task::ExportGrid(Box::new(export)))?;
+            assert!(
+                events
+                    .iter()
+                    .any(|event| matches!(event, Event::ExportSaved(saved) if saved == &path))
+            );
+            assert!(events.iter().any(|event| matches!(
+                event,
+                Event::ExportProgress {
+                    written: 1,
+                    total: 1
+                }
+            )));
+            let file = std::fs::File::open(path)?;
+            if format == sqltools_rust::oracle::GridFormat::Json {
+                let result: serde_json::Value = serde_json::from_reader(file)?;
+                let row = &result["rows"][0];
+                assert!(row[0] == text && row[1] == text && row[2] == binary);
+            } else {
+                let row = csv::Reader::from_reader(file)
+                    .records()
+                    .next()
+                    .ok_or("Missing CSV record")??;
+                assert!(row[0] == text && row[1] == text && row[2] == binary);
+            }
+        }
+        drop(result);
+        assert!(invoke(&worker, Task::ReadLobValues(ids)).is_err());
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires a disposable Oracle Free database"]
 fn interactive_connect_resumes_the_same_typed_bind_script() -> Result<(), Box<dyn Error>> {
     let worker = Worker::start(|| {})?;
     assert!(worker.submit(worksheet("CONN\nVAR completion BINARY_DOUBLE\nVAR started DATE\nVAR payload CLOB\nBEGIN\n :completion := 1.25;\n :started := DATE '2026-01-02';\n :payload := TO_CLOB('payload');\nEND;\n/\nPRINT completion\nPRINT started\nPRINT payload", 1, 4), 5));
@@ -506,7 +862,7 @@ fn interactive_connect_resumes_the_same_typed_bind_script() -> Result<(), Box<dy
     let (id, prompt) = worker.events.recv_timeout(wait)?;
     assert_eq!(id, 5);
     assert!(matches!(prompt, Event::ConnectionPrompt { line: 1 }));
-    assert!(worker.provide_connection(fixture_credentials()?, 20, false));
+    assert!(worker.provide_connection(fixture_credentials()?, 20, 15, false));
     let mut printed = Vec::new();
     loop {
         let (id, event) = worker.events.recv_timeout(wait)?;
@@ -538,6 +894,7 @@ fn session_statistics_have_calibrated_totals_and_never_cross_connections()
         rows: 1,
         statistics: true,
         halt_on_error: true,
+        progressive: false,
     };
     let events = invoke(&worker, measure("SELECT 1 FROM SYS.DUAL;"))?;
     let statistics = |events: Vec<Event>| {
@@ -592,7 +949,7 @@ fn session_statistics_have_calibrated_totals_and_never_cross_connections()
         worker.events.recv_timeout(wait)?.1,
         Event::ConnectionPrompt { .. }
     ));
-    assert!(worker.provide_connection(fixture_credentials()?, 20, false));
+    assert!(worker.provide_connection(fixture_credentials()?, 20, 15, false));
     loop {
         let (_, event) = worker.events.recv_timeout(wait)?;
         match event {

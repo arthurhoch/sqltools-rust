@@ -653,7 +653,11 @@ pub(super) fn query_grid(
         .fetch_lobs()
         .build()?
         .query(args)?;
-    let mut page = Fetch::new(0, title.into(), cursor).page(1_000, cancel)?;
+    let mut page = Fetch::new(0, title.into(), cursor, false).page(
+        1_000,
+        &mut super::grid::LobPreviews::default(),
+        cancel,
+    )?;
     if page.more.take().is_some() {
         page.title.push_str(" (first page)");
     }

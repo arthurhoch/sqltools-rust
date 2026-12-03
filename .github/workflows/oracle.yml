@@ -66,4 +66,4 @@ jobs:
           SQLTOOLS_TEST_PASSWORD: SqlToolsCiOnly23
           SQLTOOLS_TEST_EXT_DIRECTORY: SQLTOOLS_TEST_EXT
           SQLTOOLS_TEST_STATS_AVAILABLE: '1'
-        run: cargo test --locked --test oracle_live -- --ignored --test-threads=1
+        run: cargo test --locked --test oracle_live -- --ignored --test-threads=1 --show-output

@@ -27,3 +27,9 @@ cargo test --release --locked --test script_performance -- --ignored --nocapture
 ```
 
 A separate comparison fetched the first 1,000 rows from the same disposable Oracle Free 23 ARM64 instance. Three alternating samples per build gave a median of 30 ms before the fetch change and 22 ms after it. Oracle counted 17 and 4 SQL*Net round trips, respectively. With a local relay injecting 20 ms per block in each direction, the medians were 1,910 ms and 894 ms. The workload measures first-page delivery on that fixture.
+
+The VPN recovery test forwards connections to the disposable Oracle service through a loopback relay with 60 ms of delay in each direction. In each of five cycles a second session observes a committed write while the relay withholds its reply. The relay then drops the old connection. The test reconnects, verifies the write occurred once, and fetches a page from a six-column table. It reports login and first successful read from route restoration, followed by first-batch and 1,000-row timings from query submission. Run it with the same fixture credentials as the integration suite.
+
+```sh
+cargo test --release --locked --test oracle_live vpn_recovery -- --ignored --nocapture
+```

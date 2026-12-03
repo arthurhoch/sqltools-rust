@@ -13,7 +13,12 @@ const CLASSIC: &str = include_str!("../../assets/classic.keymap");
 const MICROSOFT: &str = include_str!("../../assets/classic-microsoft.keymap");
 const MAX_KEYMAP_BYTES: u64 = 256 * 1024;
 // The original worksheet accelerator table owns these two bindings.
-const MENU_SHORTCUTS: &str = "Edit.FormatSQL Ctrl+K,E\nEdit.FormatSQLwithSettings Ctrl+Shift+K,E\n";
+const MENU_SHORTCUTS: &str = concat!(
+    "Edit.FormatSQL Ctrl+K,E\n",
+    "Edit.FormatSQLwithSettings Ctrl+Shift+K,E\n",
+    "View.NextWorkArea Ctrl+F6\n",
+    "View.PreviousWorkArea Ctrl+Shift+F6\n",
+);
 
 pub(super) fn load_keymap(source: &str) -> Result<(Keymap, bool), super::keymap::ParseError> {
     let mut map = Keymap::parse(source)?;
@@ -208,6 +213,8 @@ fn command(name: &str) -> Option<Action> {
         "View.Properties" => Action::ShowSide(SideTab::Properties),
         "View.ObjectList" => Action::ShowSide(SideTab::Objects),
         "View.CodeOutline" => Action::ShowSide(SideTab::Outline),
+        "View.NextWorkArea" => Action::CycleFocus(true),
+        "View.PreviousWorkArea" => Action::CycleFocus(false),
         "View.FindInFiles" => Action::ShowResults(ResultTab::Find),
         "View.History" => Action::ShowResults(ResultTab::History),
         "View.OpenFiles" => Action::ShowSide(SideTab::OpenFiles),
@@ -282,9 +289,16 @@ mod tests {
         let imported = "Edit.FormatSQL\nFile.New Ctrl+Shift+K,E\n";
         let (map, supported) = load_keymap(imported).unwrap();
         assert!(supported);
-        assert_eq!(map.entries().len(), 2);
-        assert!(map.entries()[0].shortcut.is_none());
-        assert!(map.entries()[1].shortcut.is_some());
+        assert!(
+            map.entries()
+                .iter()
+                .any(|entry| entry.command == "Edit.FormatSQL" && entry.shortcut.is_none())
+        );
+        assert!(
+            map.entries()
+                .iter()
+                .any(|entry| entry.command == "File.New" && entry.shortcut.is_some())
+        );
     }
 
     #[test]

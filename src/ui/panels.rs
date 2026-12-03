@@ -5,7 +5,7 @@ mod query_grid;
 
 pub(super) struct GridDrop(pub String);
 
-use std::{collections::BTreeSet, ops::RangeInclusive, path::PathBuf};
+use std::{collections::BTreeSet, ops::RangeInclusive, path::PathBuf, sync::Arc, time::Duration};
 
 use eframe::egui::{self, Align, Color32, Id, RichText, Sense, Ui, vec2};
 use egui_extras::{Column as TableColumn, TableBuilder};
@@ -17,7 +17,7 @@ use crate::{
     workspace,
 };
 
-use super::{App, Toolbar, bar_frame, theme::grid_font};
+use super::{App, Toolbar, bar_frame, print_dialog::PrintMode, theme::grid_font};
 use outline::OutlineCache;
 use query_grid::{GridEvent, GridState, OutputOptions, OutputRequest, Transfer};
 
@@ -56,6 +56,7 @@ pub(super) struct Browser {
     pub details: Option<ObjectDetails>,
     pub description_destination: SideTab,
     pub details_tab: ObjectPage,
+    pub(super) tab_focus: Option<Id>,
     pub(super) outline: OutlineCache,
     folder: Option<PathBuf>,
     entries: Vec<PathBuf>,
@@ -74,6 +75,7 @@ impl Default for Browser {
             details: None,
             description_destination: SideTab::Viewer,
             details_tab: ObjectPage::Tree,
+            tab_focus: None,
             outline: OutlineCache::default(),
             folder: None,
             entries: Vec::new(),
@@ -162,9 +164,11 @@ pub(super) struct Results {
     output: Vec<(Option<usize>, String)>,
     grids: Vec<ResultGrid>,
     active: usize,
+    tab_focus: Option<Id>,
     pivot: bool,
     query_grid: GridState,
     pending_output: Option<OutputRequest>,
+    focus_output_format: bool,
     bind_name: String,
     bind_value: String,
     bind_kind: BindType,
@@ -172,8 +176,35 @@ pub(super) struct Results {
 }
 
 struct ResultGrid {
-    grid: Grid,
+    grid: Arc<Grid>,
     query: Option<String>,
+    filling: Option<u64>,
+    first_rows: Option<Duration>,
+    page_ready: Option<Duration>,
+}
+
+pub(super) struct LobAction(LobActionKind);
+
+enum LobActionKind {
+    Preview {
+        id: u64,
+        title: String,
+        value: Option<String>,
+    },
+    Output {
+        index: usize,
+        request: Box<OutputRequest>,
+    },
+    Print {
+        index: usize,
+        mode: PrintMode,
+    },
+}
+
+impl LobAction {
+    pub(super) fn print(index: usize, mode: PrintMode) -> Self {
+        Self(LobActionKind::Print { index, mode })
+    }
 }
 
 impl Results {
@@ -193,6 +224,13 @@ impl Results {
         self.tab == ResultTab::Query && self.query_grid.has_focus(context)
     }
 
+    pub(super) fn focus_target(&self) -> Option<Id> {
+        (self.tab == ResultTab::Query && !self.grids.is_empty())
+            .then(|| self.query_grid.focus_target())
+            .flatten()
+            .or(self.tab_focus)
+    }
+
     pub(super) fn print_table(
         &self,
         selection: bool,
@@ -209,7 +247,7 @@ impl Results {
         for result in &mut self.grids {
             let grid = &mut result.grid;
             if grid.more.is_some_and(|cursor| !active.contains(&cursor)) {
-                grid.more = None;
+                Arc::make_mut(grid).more = None;
             }
         }
     }
@@ -235,7 +273,7 @@ impl Results {
         if let Some(index) = fetch
             && let Some(existing) = self.grids.get_mut(index)
         {
-            let existing = &mut existing.grid;
+            let existing = Arc::make_mut(&mut existing.grid);
             existing.rows.append(&mut grid.rows);
             existing.more = grid.more;
             if self.active != index {
@@ -249,12 +287,116 @@ impl Results {
             if self.grids.len() == 8 {
                 self.grids.remove(0);
             }
-            self.grids.push(ResultGrid { grid, query });
+            self.grids.push(ResultGrid {
+                grid: Arc::new(grid),
+                query,
+                filling: None,
+                first_rows: None,
+                page_ready: None,
+            });
             self.active = self.grids.len() - 1;
             self.query_grid.reset_view();
             self.pending_output = None;
         }
         self.tab = ResultTab::Query;
+    }
+
+    pub(super) fn start_query(
+        &mut self,
+        grid: Grid,
+        query: String,
+        filling: bool,
+        elapsed: Option<Duration>,
+    ) {
+        let cursor = filling.then_some(grid.more).flatten();
+        self.add_grid(grid, None, Some(query));
+        let result = &mut self.grids[self.active];
+        result.filling = cursor;
+        result.first_rows = elapsed;
+        result.page_ready = if cursor.is_none() { elapsed } else { None };
+    }
+
+    pub(super) fn finish_query_page(
+        &mut self,
+        cursor: u64,
+        mut grid: Grid,
+        elapsed: Option<Duration>,
+    ) {
+        let Some(index) = self
+            .grids
+            .iter()
+            .position(|result| result.filling == Some(cursor))
+        else {
+            return;
+        };
+        let result = &mut self.grids[index];
+        result.filling = None;
+        result.page_ready = elapsed;
+        let existing = Arc::make_mut(&mut result.grid);
+        existing.rows.append(&mut grid.rows);
+        existing.more = grid.more;
+        if self.active == index {
+            self.query_grid.rows_appended(&result.grid, self.pivot);
+        }
+    }
+
+    pub(super) fn interrupt_query_page(&mut self) {
+        if let Some(result) = self
+            .grids
+            .iter_mut()
+            .find(|result| result.filling.is_some())
+        {
+            result.filling = None;
+            Arc::make_mut(&mut result.grid).more = None;
+        }
+    }
+
+    pub(super) fn print_lobs(&self) -> (usize, Vec<u64>) {
+        let ids = self
+            .grids
+            .get(self.active)
+            .into_iter()
+            .flat_map(|result| {
+                result
+                    .grid
+                    .rows
+                    .iter()
+                    .flatten()
+                    .filter_map(|cell| match cell {
+                        Cell::DeferredLob(lob) if lob.preview().is_none() => Some(lob.id()),
+                        _ => None,
+                    })
+            })
+            .collect();
+        (self.active, ids)
+    }
+
+    fn apply_lob_previews(&mut self, cells: Vec<(u64, Cell)>) {
+        let mut remaining: std::collections::HashMap<_, _> = cells.into_iter().collect();
+        for cell in self
+            .grids
+            .iter_mut()
+            .flat_map(|result| Arc::make_mut(&mut result.grid).rows.iter_mut().flatten())
+        {
+            if remaining.is_empty() {
+                break;
+            }
+            if let Cell::DeferredLob(id) = cell
+                && let Some(loaded) = remaining.remove(&id.id())
+            {
+                match loaded {
+                    Cell::Preview(text) => id.cache_preview(text),
+                    complete => *cell = complete,
+                }
+            }
+        }
+    }
+
+    pub(super) fn lob_values_loaded(&mut self) {
+        if let Some(result) = self.grids.get(self.active) {
+            self.query_grid
+                .values_loaded(GridView::new(&result.grid, self.pivot));
+        }
     }
 }
 
@@ -490,8 +632,12 @@ impl App {
                         (SideTab::OpenFiles, "Open Files"),
                         (SideTab::Properties, "Properties"),
                     ] {
-                        ui.selectable_value(&mut self.browser.tab, candidate, label)
+                        let response = ui
+                            .selectable_value(&mut self.browser.tab, candidate, label)
                             .on_hover_text(candidate.title());
+                        if candidate == self.browser.tab {
+                            self.browser.tab_focus = Some(response.id);
+                        }
                     }
                 });
             });
@@ -604,6 +750,9 @@ impl App {
                 ui.label("Connect to browse Oracle objects.");
             });
             return;
+        }
+        if self.browser.objects.is_empty() {
+            ui.label("Use Refresh to load objects for this schema.");
         }
 
         let filter = self.browser.filter.to_uppercase();
@@ -1061,8 +1210,12 @@ impl App {
                     } else {
                         egui::Button::selectable(self.document().results.tab == tab, tab.title())
                     };
-                    if ui.add(button).clicked() {
+                    let response = ui.add(button);
+                    if response.clicked() {
                         self.document_mut().results.tab = tab;
+                    }
+                    if self.document().results.tab == tab {
+                        self.document_mut().results.tab_focus = Some(response.id);
                     }
                 }
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
@@ -1163,8 +1316,27 @@ impl App {
                             }
                         });
                 }
-                let grid = &results.grids[results.active].grid;
+                let result = &results.grids[results.active];
+                let grid = &result.grid;
                 ui.label(format!("{} rows", grid.rows.len()));
+                if let Some(first) = result.first_rows {
+                    let label = match (result.page_ready, result.filling) {
+                        (Some(page), _) => format!(
+                            "First batch {} ms · Page {} ms",
+                            first.as_millis(),
+                            page.as_millis()
+                        ),
+                        (None, Some(_)) => {
+                            format!("First batch {} ms · Loading page…", first.as_millis())
+                        }
+                        (None, None) => {
+                            format!("First batch {} ms · Page incomplete", first.as_millis())
+                        }
+                    };
+                    ui.label(label).on_hover_text(
+                        "Elapsed from the Run command until the worksheet received the rows.",
+                    );
+                }
                 if let Some(cursor) = grid.more
                     && ui
                         .add_enabled(!job_active && connected, egui::Button::new("Fetch More"))
@@ -1181,7 +1353,7 @@ impl App {
                 }
                 if ui.small_button("Copy As…").clicked() {
                     event = Some(GridEvent::Output(
-                        results.query_grid.copy_as(view, settings),
+                        results.query_grid.copy_as(view, settings).into(),
                     ));
                 }
                 for (label, operation) in [("Copy", Transfer::Copy), ("Export…", Transfer::Export)]
@@ -1191,14 +1363,19 @@ impl App {
                         .on_hover_text("Hold Shift to choose a format for this action")
                         .clicked()
                     {
-                        event = Some(GridEvent::Output(results.query_grid.request(
-                            view,
-                            operation,
-                            settings.format,
-                            settings.headers,
-                            false,
-                            ui.input(|input| input.modifiers.shift),
-                        )));
+                        event = Some(GridEvent::Output(
+                            results
+                                .query_grid
+                                .request(
+                                    view,
+                                    operation,
+                                    settings.format,
+                                    settings.headers,
+                                    false,
+                                    ui.input(|input| input.modifiers.shift),
+                                )
+                                .into(),
+                        ));
                     }
                 }
             });
@@ -1217,7 +1394,15 @@ impl App {
         if let Some(event) = grid_event.or(event) {
             match event {
                 GridEvent::Cell(title, value) => self.cell_view = Some((title, value)),
-                GridEvent::Output(request) => self.perform_grid_output(ui.ctx(), request),
+                GridEvent::DeferredCell(title, id) => self.load_lob_previews(
+                    vec![id],
+                    LobAction(LobActionKind::Preview {
+                        id,
+                        title,
+                        value: None,
+                    }),
+                ),
+                GridEvent::Output(request) => self.perform_grid_output(ui.ctx(), *request),
                 GridEvent::Error(error) => self.notice(error),
             }
         }
@@ -1234,6 +1419,33 @@ impl App {
         {
             job.fetching = Some(index);
         }
+    }
+
+    pub(super) fn grid_copy_as_shortcut(&mut self, context: &egui::Context) -> bool {
+        let results = &self.document().results;
+        if !self.show_results || !results.has_grid_focus(context) {
+            return false;
+        }
+        let pressed = context.input_mut(|input| {
+            [egui::Modifiers::COMMAND, egui::Modifiers::CTRL]
+                .into_iter()
+                .any(|modifier| {
+                    super::editor::consume_exact_key(
+                        input,
+                        modifier | egui::Modifiers::SHIFT,
+                        egui::Key::C,
+                    )
+                })
+        });
+        if pressed && let Some(grid) = results.grids.get(results.active) {
+            let request = results.query_grid.copy_as(
+                GridView::new(&grid.grid, results.pivot),
+                self.grid_output_options(),
+            );
+            self.perform_grid_output(context, request);
+            return true;
+        }
+        false
     }
 
     pub(super) fn handle_grid_find(&mut self, context: &egui::Context) -> bool {
@@ -1318,6 +1530,8 @@ impl App {
             {
                 request.table = object_reference::query_table(query).unwrap_or_default();
             }
+            self.dialog_return_focus = results.focus_target();
+            results.focus_output_format = true;
             results.pending_output = Some(request);
             results.tab = ResultTab::Query;
             self.show_results = true;
@@ -1327,7 +1541,7 @@ impl App {
         let Some(grid) = results.grids.get(results.active) else {
             return;
         };
-        let path = if matches!(request.operation, Transfer::Export) {
+        if matches!(request.operation, Transfer::Export) && request.path.is_none() {
             let ext = request.format.extension();
             let Some(path) = rfd::FileDialog::new()
                 .add_filter(request.format.label(), &[ext])
@@ -1336,10 +1550,26 @@ impl App {
             else {
                 return;
             };
-            Some(path)
-        } else {
-            None
-        };
+            request.path = Some(path);
+        }
+        if matches!(request.format, GridFormat::Csv | GridFormat::Json)
+            && let Some(path) = request.path.take()
+        {
+            let export = request.file_export(path, grid.grid.clone(), grid.query.as_deref());
+            self.submit(Task::ExportGrid(Box::new(export)), "Exporting results");
+            return;
+        }
+        let lobs = request.deferred_lobs(&grid.grid);
+        if !lobs.is_empty() {
+            self.load_lob_previews(
+                lobs,
+                LobAction(LobActionKind::Output {
+                    index: results.active,
+                    request: Box::new(request),
+                }),
+            );
+            return;
+        }
         let text = match request.render_result(&grid.grid, grid.query.as_deref()) {
             Ok(text) => text,
             Err(error) => {
@@ -1351,13 +1581,70 @@ impl App {
             Transfer::Copy => context.copy_text(text),
             Transfer::Open => self.new_document(text, Some("Query Result".into())),
             Transfer::Export => {
-                if let Some(path) = path {
+                if let Some(path) = request.path {
                     match workspace::write_atomic(&path, text.as_bytes()) {
                         Ok(()) => self.notice(format!("Saved {}", path.display())),
                         Err(error) => self.notice(format!("Export failed. {error}")),
                     }
                 }
             }
+        }
+    }
+
+    pub(super) fn load_lob_previews(&mut self, ids: Vec<u64>, action: LobAction) {
+        let task = match &action.0 {
+            LobActionKind::Output { .. } => Task::ReadLobValues(ids),
+            _ => Task::ReadLobPreviews(ids),
+        };
+        if self.submit(task, "Loading large values")
+            && let Some(job) = &mut self.job
+        {
+            job.lob_action = Some(action);
+        }
+    }
+
+    pub(super) fn apply_lob_previews(&mut self, source: usize, values: Vec<(u64, Cell)>) {
+        match self.job.as_mut().and_then(|job| job.lob_action.as_mut()) {
+            Some(LobAction(LobActionKind::Output { request, .. })) => {
+                request.lob_values.extend(values);
+                return;
+            }
+            Some(LobAction(LobActionKind::Preview { id, value, .. })) => {
+                *value = values
+                    .iter()
+                    .find(|(key, _)| key == id)
+                    .map(|(_, cell)| cell.text().to_owned());
+            }
+            _ => {}
+        }
+        self.documents[source].results.apply_lob_previews(values);
+    }
+
+    pub(super) fn finish_lob_action(
+        &mut self,
+        context: &egui::Context,
+        source: usize,
+        action: LobAction,
+    ) {
+        self.documents[source].results.lob_values_loaded();
+        if source != self.active {
+            self.notice("Large values are loaded in the original worksheet.");
+            return;
+        }
+        let active = self.document().results.active;
+        match action.0 {
+            LobActionKind::Preview {
+                title,
+                value: Some(value),
+                ..
+            } => self.cell_view = Some((title, value)),
+            LobActionKind::Output { index, request } if index == active => {
+                self.perform_grid_output(context, *request)
+            }
+            LobActionKind::Print { index, mode } if index == active => {
+                self.open_print_dialog(context, super::PrintTarget::Grid, mode)
+            }
+            _ => self.notice("Large values are loaded in the original result."),
         }
     }
 
@@ -1378,15 +1665,19 @@ impl App {
         let mut cancel = false;
         let modal = egui::Modal::new(Id::unique("query-grid-output")).show(context, |ui| {
             ui.heading(request.operation.label());
-            grid_options(ui, &mut options);
+            let format = grid_options(ui, &mut options);
+            if std::mem::take(&mut results.focus_output_format) {
+                format.request_focus();
+            }
             ui.add_enabled_ui(has_query, |ui| {
                 ui.checkbox(&mut request.include_query, "Include Query");
             });
             ui.checkbox(&mut request.include_table, "Include Table Name");
             if request.include_table {
                 ui.horizontal(|ui| {
-                    ui.label("Table Name");
-                    ui.text_edit_singleline(&mut request.table);
+                    let label = ui.label("Table Name");
+                    ui.text_edit_singleline(&mut request.table)
+                        .labelled_by(label.id);
                 });
             }
             let valid_table = !request.include_table
@@ -1823,8 +2114,8 @@ fn show_grid(
     cell_view
 }
 
-fn grid_options(ui: &mut Ui, options: &mut OutputOptions) {
-    egui::ComboBox::from_id_salt("grid-output-format")
+fn grid_options(ui: &mut Ui, options: &mut OutputOptions) -> egui::Response {
+    let format = egui::ComboBox::from_id_salt("grid-output-format")
         .selected_text(options.format.label())
         .show_ui(ui, |ui| {
             for format in GridFormat::ALL {
@@ -1832,11 +2123,261 @@ fn grid_options(ui: &mut Ui, options: &mut OutputOptions) {
             }
         });
     ui.checkbox(&mut options.headers, "Include Column Headers");
+    format.response
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deferred_value_is_loaded_before_export_preserves_the_original_cell() {
+        let mut results = Results::default();
+        let grid = Grid {
+            title: "Query".into(),
+            columns: vec![oracle::Column {
+                name: "BODY".into(),
+                data_type: "CLOB".into(),
+            }],
+            rows: vec![vec![Cell::DeferredLob(oracle::LobPreview::fixture(51))]],
+            more: None,
+        };
+        results.add_grid(grid, None, Some("select fixture".into()));
+        let grid = &results.grids[0].grid;
+        let request = results.query_grid.copy_as(
+            GridView::new(grid, false),
+            OutputOptions {
+                format: GridFormat::Json,
+                headers: true,
+            },
+        );
+        assert_eq!(request.deferred_lobs(grid), [51]);
+        assert!(request.render(grid).is_err());
+        results.apply_lob_previews(vec![(51, Cell::Text("first\nsecond".into()))]);
+        let grid = &results.grids[0].grid;
+        assert!(request.deferred_lobs(grid).is_empty());
+        let json: serde_json::Value = serde_json::from_str(&request.render(grid).unwrap()).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"columns": ["BODY"], "rows": [["first\nsecond"]]})
+        );
+    }
+
+    #[test]
+    fn copying_a_previewed_lob_exports_all_bytes_without_replacing_the_preview() {
+        let mut results = Results::default();
+        results.add_grid(
+            Grid {
+                title: "Query".into(),
+                columns: vec![oracle::Column {
+                    name: "BODY".into(),
+                    data_type: "CLOB".into(),
+                }],
+                rows: vec![vec![Cell::DeferredLob(oracle::LobPreview::fixture(7))]],
+                more: None,
+            },
+            None,
+            None,
+        );
+        results.apply_lob_previews(vec![(7, Cell::Preview("prefix…".into()))]);
+        assert!(results.print_lobs().1.is_empty());
+        let grid = &results.grids[0].grid;
+        let full = format!("{}\nend", "é".repeat(80_000));
+        for format in [GridFormat::Json, GridFormat::Csv] {
+            let mut request = results.query_grid.copy_as(
+                GridView::new(grid, false),
+                OutputOptions {
+                    format,
+                    headers: true,
+                },
+            );
+            assert_eq!(request.deferred_lobs(grid), [7]);
+            request.explicit_options = true;
+            assert!(request.render(grid).is_err());
+            request.lob_values.insert(7, Cell::Text(full.clone()));
+            assert!(request.deferred_lobs(grid).is_empty());
+            let output = request.render(grid).unwrap();
+            match format {
+                GridFormat::Json => {
+                    let parsed: serde_json::Value = serde_json::from_str(&output).unwrap();
+                    assert!(parsed["rows"][0][0].as_str() == Some(&full));
+                }
+                _ => {
+                    let record = csv::Reader::from_reader(output.as_bytes())
+                        .records()
+                        .next()
+                        .unwrap()
+                        .unwrap();
+                    assert!(record.get(0) == Some(&full));
+                }
+            }
+            assert_eq!(grid.rows[0][0].text(), "prefix…");
+        }
+    }
+
+    #[test]
+    fn a_progressive_page_stays_attached_to_its_original_result() {
+        let make_grid = |value: &str, more| Grid {
+            title: "Query".into(),
+            columns: vec![oracle::Column {
+                name: "ID".into(),
+                data_type: "NUMBER".into(),
+            }],
+            rows: vec![vec![Cell::Number(value.into())]],
+            more,
+        };
+        let mut results = Results::default();
+        results.start_query(
+            make_grid("1", Some(17)),
+            "select first".into(),
+            true,
+            Some(Duration::from_millis(12)),
+        );
+        results.start_query(
+            make_grid("3", None),
+            "select second".into(),
+            false,
+            Some(Duration::from_millis(31)),
+        );
+        results.finish_query_page(17, make_grid("2", None), Some(Duration::from_millis(35)));
+        assert_eq!(results.active, 1);
+        assert_eq!(results.grids[0].grid.rows.len(), 2);
+        assert_eq!(results.grids[0].grid.rows[1][0].text(), "2");
+        assert_eq!(results.grids[0].page_ready, Some(Duration::from_millis(35)));
+        assert_eq!(results.grids[1].grid.rows.len(), 1);
+    }
+
+    #[test]
+    fn work_area_shortcuts_route_find_to_the_focused_grid_with_a_classic_keymap() {
+        use crate::ui::dialogs::focus_tests::frame;
+        use egui::{Context, Key, Modifiers};
+
+        let context = Context::default();
+        let mut app = App::initialize(&context, None, Vec::new());
+        app.keymap = Some(
+            crate::ui::keymap_settings::load_keymap(include_str!("../../assets/classic.keymap"))
+                .unwrap()
+                .0,
+        );
+        app.document_mut().results.add_grid(
+            Grid {
+                title: "Query".into(),
+                columns: vec![oracle::Column {
+                    name: "VALUE".into(),
+                    data_type: "VARCHAR2".into(),
+                }],
+                rows: vec![vec![Cell::Text("fixture".into())]],
+                more: None,
+            },
+            None,
+            None,
+        );
+        app.document().focus_editor(&context);
+        frame(&mut app, &context, None);
+        let next = Some((Key::F6, Modifiers::CTRL));
+        frame(&mut app, &context, next);
+        assert_eq!(
+            context.memory(|memory| memory.focused()),
+            app.browser.tab_focus
+        );
+        frame(&mut app, &context, next);
+        assert!(app.document().results.has_grid_focus(&context));
+        frame(&mut app, &context, Some((Key::F, Modifiers::CTRL)));
+        assert!(!app.find.open);
+        frame(
+            &mut app,
+            &context,
+            Some((Key::F6, Modifiers::CTRL | Modifiers::SHIFT)),
+        );
+        assert_eq!(
+            context.memory(|memory| memory.focused()),
+            app.browser.tab_focus
+        );
+        frame(
+            &mut app,
+            &context,
+            Some((Key::F6, Modifiers::CTRL | Modifiers::SHIFT)),
+        );
+        assert!(app.document().editor_focused(&context));
+    }
+
+    #[test]
+    fn keyboard_copy_as_cycles_inside_the_dialog_and_restores_grid_and_editor_focus() {
+        use crate::ui::dialogs::focus_tests::frame;
+        use egui::{Context, Key, Modifiers};
+        let context = Context::default();
+        let mut app = App::initialize(&context, None, Vec::new());
+        app.show_browser = false;
+        app.document_mut().results.add_grid(
+            Grid {
+                title: "Query".into(),
+                columns: vec![oracle::Column {
+                    name: "ID".into(),
+                    data_type: "NUMBER".into(),
+                }],
+                rows: vec![
+                    vec![Cell::Number("1".into())],
+                    vec![Cell::Number("2".into())],
+                ],
+                more: None,
+            },
+            None,
+            Some("select id".into()),
+        );
+        frame(&mut app, &context, None);
+        app.document().focus_editor(&context);
+        frame(&mut app, &context, Some((Key::F6, Modifiers::CTRL)));
+        assert!(app.document().results.has_grid_focus(&context));
+        for (accept, modifier) in [(false, Modifiers::CTRL), (true, Modifiers::COMMAND)] {
+            frame(
+                &mut app,
+                &context,
+                Some((Key::C, modifier | Modifiers::SHIFT)),
+            );
+            frame(&mut app, &context, None);
+            assert!(app.document().results.output_dialog_open());
+            let format = context.memory(|m| m.focused()).unwrap();
+            let modal = egui::Id::unique("query-grid-output");
+            assert_eq!(context.read_response(format).unwrap().layer_id.id, modal);
+            frame(&mut app, &context, Some((Key::Tab, Modifiers::NONE)));
+            frame(&mut app, &context, None);
+            assert_ne!(context.memory(|m| m.focused()), Some(format));
+            frame(&mut app, &context, Some((Key::Tab, Modifiers::SHIFT)));
+            frame(&mut app, &context, None);
+            assert_eq!(context.memory(|m| m.focused()), Some(format));
+            if accept {
+                let mut found = false;
+                for _ in 0..12 {
+                    frame(&mut app, &context, Some((Key::Tab, Modifiers::NONE)));
+                    let output = frame(&mut app, &context, None);
+                    let Some(id) = context.memory(|m| m.focused()) else {
+                        continue;
+                    };
+                    let response = context.read_response(id).unwrap();
+                    assert_eq!(response.layer_id.id, modal);
+                    if output.shapes.iter().any(|shape| matches!(&shape.shape, egui::epaint::Shape::Text(t) if t.galley.text()=="Copy" && response.rect.contains(t.visual_bounding_rect().center()))) {
+                        found = true;
+                        break;
+                    }
+                }
+                assert!(found, "Copy must be reachable by Tab");
+                let output = frame(&mut app, &context, Some((Key::Enter, Modifiers::NONE)));
+                assert!(output.platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(text) if text.contains('1') && text.contains('2'))));
+            } else {
+                frame(&mut app, &context, Some((Key::Escape, Modifiers::NONE)));
+            }
+            frame(&mut app, &context, None);
+            frame(&mut app, &context, None);
+            assert!(!app.document().results.output_dialog_open());
+            assert!(app.document().results.has_grid_focus(&context));
+        }
+        frame(
+            &mut app,
+            &context,
+            Some((Key::F6, Modifiers::CTRL | Modifiers::SHIFT)),
+        );
+        assert!(app.document().editor_focused(&context));
+    }
 
     #[test]
     fn copying_a_result_uses_its_own_query_after_worksheet_edits_and_result_switches() {

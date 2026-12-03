@@ -1,6 +1,6 @@
 [package]
 name = "sqltools-rust"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.99"
 description = "Native desktop SQL worksheet and object browser for Oracle"
@@ -21,7 +21,7 @@ gix-imara-diff = { version = "=0.3.3", default-features = false }
 hayro = { version = "=0.9.0", default-features = false }
 image = { version = "0.25", default-features = false, features = ["bmp", "ico"] }
 krilla = { version = "=0.8.2", default-features = false }
-oracledb = "=26.0.0-beta.6"
+oracledb = { version = "=26.0.0-beta.6", path = "vendor/oracledb" }
 parley = { version = "=0.8.0", default-features = false, features = ["std"] }
 regex = "1"
 rfd = "0.18"

@@ -195,6 +195,7 @@ impl Icons {
             .add_enabled(enabled, button)
             .on_hover_text(hint)
             .on_disabled_hover_text(hint);
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, hint));
         if response.has_focus() {
             ui.painter().rect_stroke(
                 response.rect.shrink(1.0),

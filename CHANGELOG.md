@@ -1,6 +1,15 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
+
+- Added per-profile autocommit, off by default. Scripts can switch modes with `SET AUTOCOMMIT ON` and `SET AUTOCOMMIT OFF`. The status bar shows the active mode and flags writes that Oracle did not confirm before a connection loss.
+- Added **Copy password** and **Copy SQL*Plus** to the connection dialog. The SQL*Plus command can use the visible password or prompt for it.
+- Updating the login or destination of a saved connection now requires a new password or clearing **Save password**.
+- Added a separate Oracle connection deadline. Expired logins close their socket, and reconnecting a blocked session uses the latest saved profile.
+- Worksheets show the first batch as soon as it arrives, adjust subsequent fetch sizes to the row width, and report both first-batch and page times.
+- CSV and JSON file exports stream selected rows and complete LOB values in the background. Cancelling an export preserves the previous file.
+- Added work-area focus shortcuts and arrow navigation in Code Outline. Grid search uses the focused result even with a classic keymap.
+- **Ctrl+Shift+C** (**Cmd+Shift+C** on macOS) opens **Copy As** from the result grid. Closing the dialog returns focus to the grid.
 
 ## 0.2.0
 

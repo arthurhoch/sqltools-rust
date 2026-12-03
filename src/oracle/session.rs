@@ -6,6 +6,7 @@ use std::{
     borrow::Cow,
     collections::{BTreeMap, VecDeque},
     sync::{OnceLock, atomic::AtomicBool},
+    thread::{self, JoinHandle},
     time::Instant,
 };
 
@@ -16,17 +17,25 @@ use crate::script::{self, Command, TokenKind};
 
 use super::{
     Bind, BindType, Cell, ConnectionReply, Credentials, DdlOptions, Error, Event, PlanNode,
-    Profile, Result, Role, SessionInfo, Target, Task, Transaction, check_cancel,
-    grid::{Fetch, decode},
+    Profile, Result, Role, SavedLogin, SessionInfo, Target, Task, Transaction, check_cancel,
+    grid::{Fetch, LobPreviews, LobRead, decode, is_lob},
     objects,
 };
 
 const CURSORS: usize = 8;
 const SESSION_TIMEOUT: u64 = 30;
+const CONNECT_TIMEOUT: u64 = 8;
 const OUTPUT_BATCH: usize = 16;
 const OUTPUT_EVENT_BYTES: usize = 256 * 1024;
 const PLAN_NODES: u32 = 4_096;
 const QUERY_FETCH_BATCH: usize = 256;
+const FIRST_RESULT_ROWS: usize = 64;
+
+#[derive(Clone, Copy)]
+struct QueryFetch {
+    rows: usize,
+    progressive: bool,
+}
 
 #[derive(Default)]
 pub(super) struct Session {
@@ -43,13 +52,35 @@ pub(super) struct Session {
     binds: BTreeMap<String, Bind>,
     cursors: VecDeque<Fetch>,
     cursor_id: u64,
-    last_connection: Option<ConnectionReply>,
+    lobs: LobPreviews,
+    last_connection: SavedLogin,
+    closing_session: Option<JoinHandle<()>>,
 }
 
 impl Session {
+    pub(super) fn start(
+        last_connection: SavedLogin,
+        binds: Vec<(String, Bind)>,
+        substitution: bool,
+    ) -> Self {
+        Self {
+            last_connection,
+            binds: binds.into_iter().collect(),
+            substitution: substitution.then_some(true),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn reclaim_lobs(&mut self) -> bool {
+        self.lobs.reclaim()
+    }
+
     pub(super) fn info(&self) -> SessionInfo {
         let mut info = self.info.clone();
-        info.can_reconnect = self.last_connection.is_some();
+        info.can_reconnect = self
+            .last_connection
+            .lock()
+            .is_ok_and(|request| request.is_some());
         info.generation = self.connection_generation;
         info.cursors = self.cursors.iter().map(Fetch::id).collect();
         info.substitution = self.substitution.unwrap_or_default();
@@ -78,8 +109,12 @@ impl Session {
     }
 
     fn report(&mut self, error: Error, line: Option<usize>, emit: &impl Fn(Event)) {
-        if matches!(error, Error::Lost | Error::Timeout) {
+        let unconfirmed = matches!(error, Error::UnconfirmedWrite(_));
+        if unconfirmed || matches!(error, Error::Lost | Error::Timeout) {
+            let prior = self.info.unconfirmed_write;
+            self.retire_connection();
             self.clear_session();
+            self.info.unconfirmed_write = prior || unconfirmed;
         }
         emit(Event::Error {
             line,
@@ -100,11 +135,13 @@ impl Session {
             Task::Connect {
                 credentials,
                 timeout,
+                connect_timeout,
                 dbms_output,
             } => self.connect(
                 ConnectionReply {
                     credentials,
                     timeout,
+                    connect_timeout,
                     dbms_output,
                 },
                 cancel,
@@ -114,11 +151,13 @@ impl Session {
             Task::TestConnection {
                 credentials,
                 timeout,
+                connect_timeout,
             } => {
                 let candidate = connect::Candidate::open(
                     &ConnectionReply {
                         credentials,
                         timeout,
+                        connect_timeout,
                         dbms_output: false,
                     },
                     cancel,
@@ -149,7 +188,9 @@ impl Session {
                     connection.execute("SET TRANSACTION READ ONLY", &[])?;
                 }
                 self.info.read_only = read_only;
-                if let Some(request) = &mut self.last_connection {
+                if let Ok(mut last) = self.last_connection.lock()
+                    && let Some(request) = last.as_mut()
+                {
                     request.credentials.profile.read_only = read_only;
                 }
             }
@@ -161,11 +202,12 @@ impl Session {
                 start_line,
                 statistics,
                 halt_on_error,
+                progressive,
             } => {
                 self.run_script(
                     ScriptRun {
                         source: &source,
-                        rows,
+                        fetch: QueryFetch { rows, progressive },
                         start_line,
                         statistics,
                         halt_on_error,
@@ -189,11 +231,23 @@ impl Session {
                     .cursors
                     .remove(position)
                     .ok_or(Error::Driver("Cursor unavailable."))?;
-                let grid = fetch.page(rows, cancel)?;
+                let grid = fetch.page(rows, &mut self.lobs, cancel)?;
                 if grid.more.is_some() {
                     self.cursors.push_back(fetch);
                 }
                 emit(Event::Grid(grid));
+            }
+            Task::ReadLobPreviews(ids) => {
+                self.read_lobs(&ids, LobRead::Preview, cancel, emit)?;
+            }
+            Task::ExportGrid(export) => {
+                export.write(&mut self.lobs, cancel, |written, total| {
+                    emit(Event::ExportProgress { written, total })
+                })?;
+                emit(Event::ExportSaved(export.path));
+            }
+            Task::ReadLobValues(ids) => {
+                self.read_lobs(&ids, LobRead::Complete, cancel, emit)?;
             }
             Task::Explain(sql) => self.explain(&sql, cancel, emit)?,
             Task::Objects {
@@ -254,7 +308,10 @@ impl Session {
                 self.run_script(
                     ScriptRun {
                         source: &source,
-                        rows,
+                        fetch: QueryFetch {
+                            rows,
+                            progressive: false,
+                        },
                         start_line: 1,
                         statistics,
                         halt_on_error: true,
@@ -301,10 +358,13 @@ impl Session {
         cancel: &AtomicBool,
         emit: &impl Fn(Event),
     ) -> Result<()> {
+        self.ensure_close_slot()?;
         let candidate = connect::Candidate::open(&request, cancel)?;
         check_cancel(cancel)?;
         self.activate(candidate, emit);
-        self.last_connection = Some(request);
+        if let Ok(mut last) = self.last_connection.lock() {
+            *last = Some(request);
+        }
         Ok(())
     }
 
@@ -314,33 +374,76 @@ impl Session {
                 "Commit or roll back before reconnecting.".into(),
             ));
         }
+        self.ensure_close_slot()?;
         let request = self
             .last_connection
-            .as_ref()
+            .lock()
+            .ok()
+            .and_then(|request| request.clone())
             .ok_or_else(|| Error::Input("Open a connection before reconnecting.".into()))?;
-        let candidate = connect::Candidate::open(request, cancel)?;
+        let candidate = connect::Candidate::open(&request, cancel)?;
         check_cancel(cancel)?;
         self.activate(candidate, emit);
         Ok(())
     }
 
     fn activate(&mut self, candidate: connect::Candidate, emit: &impl Fn(Event)) {
+        let unconfirmed = self.info.unconfirmed_write;
+        self.retire_connection();
         self.clear_session();
         self.connection = Some(candidate.connection);
         self.login_user = candidate.login_user;
         self.instance_name = candidate.instance_name;
         self.info = candidate.info;
         self.reset_connection_defines();
-        emit(Event::Output(format!("Connected as {}.", self.info.schema)));
+        let mut message = format!("Connected as {}.", self.info.schema);
+        if unconfirmed {
+            message.push_str(" The previous write is unconfirmed. Verify its outcome before submitting it again.");
+        }
+        emit(Event::Output(message));
+    }
+
+    fn retire_connection(&mut self) {
+        if self.ensure_close_slot().is_ok()
+            && let Some(connection) = self.connection.take()
+        {
+            let cursors = std::mem::take(&mut self.cursors);
+            let lobs = std::mem::take(&mut self.lobs);
+            self.closing_session = thread::Builder::new()
+                .name("sqltools-oracle-close".into())
+                .spawn(move || {
+                    drop(cursors);
+                    drop(lobs);
+                    drop(connection);
+                })
+                .ok();
+        }
+    }
+
+    fn ensure_close_slot(&self) -> Result<()> {
+        if self.connection.is_some()
+            && self
+                .closing_session
+                .as_ref()
+                .is_some_and(|worker| !worker.is_finished())
+        {
+            return Err(Error::Driver(
+                "The previous Oracle session is still closing.",
+            ));
+        }
+        Ok(())
     }
 
     fn disconnect(&mut self) {
-        self.last_connection.take();
+        if let Ok(mut last) = self.last_connection.lock() {
+            last.take();
+        }
         self.clear_session();
     }
 
     fn clear_session(&mut self) {
         self.cursors.clear();
+        self.lobs.clear();
         self.connection.take();
         self.info = SessionInfo::default();
         self.dictionary = objects::DictionaryAccess::default();
@@ -361,6 +464,9 @@ impl Session {
             let _ = connection.rollback();
         }
         self.disconnect();
+        if let Some(worker) = self.closing_session.take() {
+            let _ = worker.join();
+        }
     }
 
     fn reset_connection_defines(&mut self) {
@@ -372,8 +478,8 @@ impl Session {
     fn transaction(&mut self, action: Transaction, emit: &impl Fn(Event)) -> Result<()> {
         let connection = self.connection()?;
         match action {
-            Transaction::Commit => connection.commit()?,
-            Transaction::Rollback => connection.rollback()?,
+            Transaction::Commit => connection.commit().map_err(Error::after_write)?,
+            Transaction::Rollback => connection.rollback().map_err(Error::after_write)?,
         }
         self.info.pending_transaction = false;
         self.cursors.clear();
@@ -394,7 +500,9 @@ impl Session {
     fn set_dbms_output(&mut self, enabled: bool) -> Result<()> {
         connect::set_dbms_output(self.connection()?, enabled)?;
         self.info.dbms_output = enabled;
-        if let Some(request) = &mut self.last_connection {
+        if let Ok(mut last) = self.last_connection.lock()
+            && let Some(request) = last.as_mut()
+        {
             request.dbms_output = enabled;
         }
         Ok(())
@@ -453,7 +561,14 @@ impl Session {
                     let request = ask_connection(line)?;
                     return self.connect(request, cancel, emit);
                 }
-                self.run_statement(statement.command, &expanded, source, run.rows, cancel, emit)
+                self.run_statement(
+                    statement.command,
+                    &expanded,
+                    source,
+                    run.fetch,
+                    cancel,
+                    emit,
+                )
             });
             if let Err(error) = result {
                 let recoverable = matches!(error, Error::Database { .. } | Error::Input(_));
@@ -495,16 +610,16 @@ impl Session {
         command: Command,
         sql: &str,
         source: &str,
-        rows: usize,
+        fetch: QueryFetch,
         cancel: &AtomicBool,
         emit: &impl Fn(Event),
     ) -> Result<()> {
         let arguments = script::arguments(sql);
         match command {
-            Command::Sql => self.execute(sql, source, rows, cancel, emit),
+            Command::Sql => self.execute(sql, source, fetch, cancel, emit),
             Command::Execute => {
                 let block = procedure_block(arguments)?;
-                self.execute(&block, source, rows, cancel, emit)
+                self.execute(&block, source, fetch, cancel, emit)
             }
             Command::Remark => Ok(()),
             Command::Prompt => {
@@ -565,14 +680,21 @@ impl Session {
             }
             Command::Connect => {
                 self.check_script_reconnect()?;
-                let timeout = self
+                let (timeout, connect_timeout) = self
                     .last_connection
-                    .as_ref()
-                    .map_or(SESSION_TIMEOUT, |request| request.timeout);
+                    .lock()
+                    .ok()
+                    .and_then(|request| {
+                        request
+                            .as_ref()
+                            .map(|request| (request.timeout, request.connect_timeout))
+                    })
+                    .unwrap_or((SESSION_TIMEOUT, CONNECT_TIMEOUT));
                 self.connect(
                     ConnectionReply {
                         credentials: script_credentials(arguments)?,
                         timeout,
+                        connect_timeout,
                         dbms_output: false,
                     },
                     cancel,
@@ -589,16 +711,29 @@ impl Session {
                 Ok(())
             }
             Command::Set => {
-                let setting = arguments
-                    .split_whitespace()
+                let mut setting = script::significant_tokens(arguments)
                     .map(str::to_ascii_uppercase)
                     .collect::<Vec<_>>();
+                if setting.last().is_some_and(|token| token == ";") {
+                    setting.pop();
+                }
                 match setting
                     .iter()
                     .map(String::as_str)
                     .collect::<Vec<_>>()
                     .as_slice()
                 {
+                    [name, values @ ..] if name.len() >= 4 && "AUTOCOMMIT".starts_with(name) => {
+                        let enabled = match values {
+                            ["ON" | "1"] => true,
+                            ["OFF" | "0"] => false,
+                            [value] if value.len() >= 3 && "IMMEDIATE".starts_with(value) => true,
+                            _ => return Err(Error::InvalidAutocommit),
+                        };
+                        self.connection()?;
+                        self.info.autocommit = enabled;
+                        emit(Event::Status(self.info()));
+                    }
                     ["DEFINE", "ON"] => self.substitution = Some(true),
                     ["DEFINE", "OFF"] => self.substitution = Some(false),
                     ["SERVEROUTPUT", "ON", ..] => self.set_dbms_output(true)?,
@@ -631,7 +766,7 @@ impl Session {
         &mut self,
         sql: &str,
         source: &str,
-        rows: usize,
+        fetch: QueryFetch,
         cancel: &AtomicBool,
         emit: &impl Fn(Event),
     ) -> Result<()> {
@@ -678,12 +813,17 @@ impl Session {
                 .is_some_and(|word| word.eq_ignore_ascii_case("CURRENT_SCHEMA"));
 
         let started = Instant::now();
-        let fetch_rows = query_batch_size(rows);
+        let fetch_rows = query_batch_size(fetch.rows);
+        let prefetch_rows = if fetch.progressive {
+            fetch_rows.min(FIRST_RESULT_ROWS as u32)
+        } else {
+            fetch_rows
+        };
         let mut statement = self
             .connection()?
             .statement(sql)?
             .fetch_array_size(fetch_rows)
-            .prefetch_rows(fetch_rows)
+            .prefetch_rows(prefetch_rows)
             .fetch_lobs()
             .build()?;
         let values = binds::bindings(statement.bind_names(), &self.binds)?;
@@ -693,32 +833,52 @@ impl Session {
             .collect();
         check_cancel(cancel)?;
         let summary = if statement.is_query() {
-            if select_for_update(sql) {
-                if self.info.read_only {
-                    return Err(Error::Input(
-                        "SELECT FOR UPDATE requires a read-write session.".into(),
-                    ));
-                }
-                self.info.pending_transaction = true;
+            let locking = select_for_update(sql);
+            if locking && self.info.read_only {
+                return Err(Error::Input(
+                    "SELECT FOR UPDATE requires a read-write session.".into(),
+                ));
             }
             let cursor = statement.query_named(&refs)?;
-            self.deliver_cursor("Query".into(), cursor, rows, cancel, emit, Some(source))?
-        } else {
-            // An interrupted DML/PLSQL call may still have changed the open transaction.
-            if !session_control && !transaction_end && !rollback_to {
+            if locking {
                 self.info.pending_transaction = true;
             }
+            self.deliver_cursor("Query".into(), cursor, fetch, cancel, emit, Some(source))?
+        } else {
+            let autocommit = self.info.autocommit && (statement.is_dml() || statement.is_plsql());
             if statement.is_ddl() || statement.is_plsql() || session_control {
                 self.object_cache.clear();
             }
-            let mut result = statement.execute_named(&refs)?;
+            let mut result = match statement.execute_named_with_autocommit(&refs, autocommit) {
+                Ok(result) => result,
+                Err(error) => {
+                    let error = if session_control {
+                        Error::from(error)
+                    } else {
+                        Error::after_write(error)
+                    };
+                    // DDL can commit before failing. PL/SQL can end a transaction inside the call.
+                    if matches!(error, Error::Database { .. })
+                        && (statement.is_plsql() || statement.is_ddl() && !session_control)
+                    {
+                        self.refresh_transaction_after_error()?;
+                    }
+                    return Err(error);
+                }
+            };
+            if !autocommit && !session_control && !transaction_end && !rollback_to {
+                self.info.pending_transaction = true;
+            }
             if session_control
                 || command.eq_ignore_ascii_case("GRANT")
                 || command.eq_ignore_ascii_case("REVOKE")
             {
                 self.dictionary = objects::DictionaryAccess::default();
             }
-            if transaction_end || statement.is_ddl() && !session_control {
+            if transaction_end
+                || statement.is_ddl() && !session_control
+                || autocommit && self.info.pending_transaction
+            {
                 self.info.pending_transaction = false;
                 self.cursors.clear();
             }
@@ -739,7 +899,7 @@ impl Session {
                         self.binds.get_mut(&script::bind_name(&name))
                     };
                     if let Some(bind) = bind {
-                        let text = match decode(&mut output, index)? {
+                        let text = match decode(&mut output, index, cancel)? {
                             Cell::Null => None,
                             cell => Some(cell.text().into()),
                         };
@@ -754,7 +914,17 @@ impl Session {
                 }
             }
             for (name, cursor) in result_cursors {
-                self.deliver_cursor(name, cursor, rows, cancel, emit, None)?;
+                self.deliver_cursor(
+                    name,
+                    cursor,
+                    QueryFetch {
+                        progressive: false,
+                        ..fetch
+                    },
+                    cancel,
+                    emit,
+                    None,
+                )?;
             }
             if schema_change {
                 self.info.schema = self
@@ -787,41 +957,98 @@ impl Session {
         Ok(())
     }
 
+    fn refresh_transaction_after_error(&mut self) -> Result<()> {
+        let id = self
+            .connection()?
+            .query_row(
+                "SELECT SYS.DBMS_TRANSACTION.LOCAL_TRANSACTION_ID FROM SYS.DUAL",
+                &[],
+            )
+            .and_then(|row| row.get::<Option<String>>(0));
+        match id.map_err(Error::from) {
+            Ok(id) => self.info.pending_transaction = id.is_some(),
+            Err(error @ (Error::Timeout | Error::Lost)) => return Err(error),
+            // An unavailable dictionary package must not suppress a rollback prompt.
+            Err(_) => self.info.pending_transaction = true,
+        }
+        Ok(())
+    }
+
+    fn read_lobs(
+        &mut self,
+        ids: &[u64],
+        mode: LobRead,
+        cancel: &AtomicBool,
+        emit: &impl Fn(Event),
+    ) -> Result<()> {
+        self.connection()?;
+        for chunk in ids.chunks(16) {
+            let mut loaded = Vec::with_capacity(chunk.len());
+            for &id in chunk {
+                check_cancel(cancel)?;
+                loaded.push((id, self.lobs.load(id, mode, cancel)?));
+            }
+            emit(Event::LobPreviews(loaded));
+        }
+        Ok(())
+    }
+
     fn deliver_cursor(
         &mut self,
         title: String,
         cursor: Cursor,
-        rows: usize,
+        options: QueryFetch,
         cancel: &AtomicBool,
         emit: &impl Fn(Event),
         query: Option<&str>,
     ) -> Result<String> {
         self.cursor_id = self.cursor_id.wrapping_add(1);
-        let mut fetch = Fetch::new(self.cursor_id, title, cursor);
-        let grid = fetch.page(rows, cancel)?;
-        let summary = format!(
-            "{} row(s) fetched{}",
-            grid.rows.len(),
-            if grid.more.is_some() {
-                " (more available)"
-            } else {
-                ""
+        let cursor_id = self.cursor_id;
+        let has_lobs = cursor
+            .columns()
+            .iter()
+            .any(|column| is_lob(column.db_type()));
+        let mut fetch = Fetch::new(cursor_id, title, cursor, has_lobs);
+        let limit = options.rows.clamp(1, 10_000);
+        let preview = if has_lobs { 4 } else { FIRST_RESULT_ROWS };
+        let first = if options.progressive {
+            limit.min(preview)
+        } else {
+            limit
+        };
+        let (grid, bytes) = fetch.read_page(first, None, first == limit, &mut self.lobs, cancel)?;
+        let mut count = grid.rows.len();
+        let mut more = grid.more.is_some();
+        let filling = more && first < limit;
+        emit(match query {
+            Some(query) => Event::QueryResult {
+                grid,
+                query: query.to_owned(),
+                filling,
+            },
+            None => Event::Grid(grid),
+        });
+        if filling {
+            if !has_lobs {
+                fetch.grow_fetch_for_page(limit, count, bytes, query_batch_size(limit));
             }
-        );
-        if grid.more.is_some() {
+            let (grid, _) =
+                fetch.read_page(limit - count, Some(bytes), true, &mut self.lobs, cancel)?;
+            count += grid.rows.len();
+            more = grid.more.is_some();
+            emit(Event::QueryPage {
+                cursor: cursor_id,
+                grid,
+            });
+        }
+        if more {
             if self.cursors.len() == CURSORS {
                 self.cursors.pop_front();
             }
             self.cursors.push_back(fetch);
         }
-        emit(match query {
-            Some(query) => Event::QueryResult {
-                grid,
-                query: query.to_owned(),
-            },
-            None => Event::Grid(grid),
-        });
-        Ok(summary)
+        let suffix = if more { " (more available)" } else { "" };
+        Ok(format!("{count} row(s) fetched{suffix}"))
     }
 
     fn read_dbms_output(&self, cancel: &AtomicBool, emit: &impl Fn(Event)) -> Result<()> {
@@ -1054,7 +1281,7 @@ fn read_plan_tree(
 
 struct ScriptRun<'a> {
     source: &'a str,
-    rows: usize,
+    fetch: QueryFetch,
     start_line: usize,
     statistics: bool,
     halt_on_error: bool,
@@ -1202,17 +1429,19 @@ mod tests {
 
     #[test]
     fn transport_failure_keeps_the_last_login_until_explicit_disconnect() {
-        let mut session = Session {
-            last_connection: Some(ConnectionReply {
+        let mut session = Session::start(
+            std::sync::Arc::new(std::sync::Mutex::new(Some(ConnectionReply {
                 credentials: Credentials {
                     profile: Profile::default(),
                     password: Zeroizing::default(),
                 },
                 timeout: SESSION_TIMEOUT,
+                connect_timeout: CONNECT_TIMEOUT,
                 dbms_output: false,
-            }),
-            ..Session::default()
-        };
+            }))),
+            Vec::new(),
+            false,
+        );
         session.report(Error::Lost, None, &|_| {});
         assert!(session.info().can_reconnect);
         assert!(session.info().connection.is_none());

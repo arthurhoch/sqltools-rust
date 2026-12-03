@@ -22,6 +22,7 @@ pub(in crate::ui) struct ConnectDialog {
     save_after_login: bool,
     connected_profile: Option<String>,
     reconnect_profile: Option<String>,
+    reconnecting_profile: bool,
     selected: Option<String>,
     profile: Profile,
     password: Zeroizing<String>,
@@ -47,6 +48,7 @@ impl Default for ConnectDialog {
             save_after_login: false,
             connected_profile: None,
             reconnect_profile: None,
+            reconnecting_profile: false,
             selected: None,
             port: profile.port.to_string(),
             direct_database: profile.database.clone(),
@@ -77,6 +79,7 @@ impl ConnectDialog {
     pub(in crate::ui) fn clear(&mut self) {
         self.clear_password();
         self.open = false;
+        self.reconnecting_profile = false;
         self.connecting = false;
         self.attempted_profile = None;
         self.save_after_login = false;
@@ -155,6 +158,8 @@ enum Click {
     New,
     Import,
     Reveal,
+    CopyPassword,
+    CopySqlPlus,
     Settings,
 }
 
@@ -239,6 +244,7 @@ impl App {
         let saved = self.preferences.profile_passwords.contains_key(tag);
         self.connect.select(profile, saved);
         self.connect.open = true;
+        self.connect.reconnecting_profile = true;
         if saved {
             self.begin_login(context, Login::Connect);
         }
@@ -291,7 +297,7 @@ impl App {
                 self.submit_login(login, Credentials { profile, password });
             }
             VaultCompletion::Reveal(key, Ok(password)) if self.connect.open => {
-                if self.selected_password_key() == Some(key.as_str()) {
+                if self.matching_password_key() == Some(key.as_str()) {
                     self.connect.revealed = Some(password);
                     self.notice("Saved password is visible.");
                 }
@@ -312,11 +318,15 @@ impl App {
         }
         let screen = context.content_rect();
         let layout = DialogLayout::new(screen.width());
-        let max_height = (screen.height() - 82.0).max(100.0);
-        let saved = self.selected_password_key().is_some();
+        let max_height = (screen.height() - 74.0).max(100.0);
+        let saved = self.matching_password_key().is_some();
+        if !saved && self.connect.password.is_empty() {
+            self.connect.revealed = None;
+        }
         let vault_busy = self.connect.waiting_for_vault();
         let busy = self.connect.connecting || vault_busy;
-        let script_prompt = self.script_connect_line.is_some();
+        let allow_busy_login =
+            self.script_connect_line.is_some() || self.connect.reconnecting_profile;
         let mut close = false;
         let mut chosen = None;
         let mut action = None;
@@ -382,7 +392,7 @@ impl App {
                                 &mut self.connect,
                                 saved,
                                 self.job.is_none(),
-                                script_prompt,
+                                allow_busy_login,
                             );
                         });
                         super::reveal_focus(ui);
@@ -396,6 +406,9 @@ impl App {
                 );
             });
         self.connect.flush_password_undo(context);
+        if saved && self.connect.password.is_empty() && self.matching_password_key().is_none() {
+            self.connect.revealed = None;
+        }
         if (close
             || matches!(action, Some(Click::Close))
             || (self.connect.advanced.is_none()
@@ -424,7 +437,7 @@ impl App {
                     .profile_passwords
                     .contains_key(&profile.name),
             );
-            if connect && (self.job.is_none() || script_prompt) {
+            if connect && (self.job.is_none() || allow_busy_login) {
                 action = Some(Click::Connect);
             }
         }
@@ -442,6 +455,13 @@ impl App {
                 self.connect.delete = true;
             }
             Some(Click::Reveal) => self.reveal_password(context),
+            Some(Click::CopyPassword) => {
+                if let Some(password) = &self.connect.revealed {
+                    context.copy_text(password.as_str().to_owned());
+                    self.notice("Password copied.");
+                }
+            }
+            Some(Click::CopySqlPlus) => self.copy_sqlplus(context),
             Some(Click::Settings) => {
                 self.connect.nested_return_focus = context.memory(|memory| memory.focused());
                 self.connect.revealed = None;
@@ -473,6 +493,39 @@ impl App {
             .map(String::as_str)
     }
 
+    fn saved_login_matches(&self, profile: &Profile) -> bool {
+        self.preferences.profiles.iter().any(|stored| {
+            self.connect.selected.as_ref() == Some(&stored.name) && same_login(stored, profile)
+        })
+    }
+
+    fn matching_password_key(&self) -> Option<&str> {
+        let profile = self.connect.candidate()?;
+        self.selected_password_key()
+            .filter(|_| self.saved_login_matches(&profile))
+    }
+
+    fn copy_sqlplus(&mut self, context: &Context) {
+        let Some(profile) = self.connect.candidate() else {
+            return;
+        };
+        let password =
+            self.connect.revealed.as_ref().filter(|_| {
+                !self.connect.password.is_empty() || self.saved_login_matches(&profile)
+            });
+        match profile.sqlplus_connect(password.map(|value| value.as_str())) {
+            Ok((command, with_password)) => {
+                context.copy_text(command);
+                self.notice(if with_password {
+                    "SQL*Plus command copied with the visible password."
+                } else {
+                    "SQL*Plus command copied. Enter the password when prompted."
+                });
+            }
+            Err(error) => self.notice(error.to_string()),
+        }
+    }
+
     fn begin_login(&mut self, context: &Context, login: Login) {
         let Some(mut profile) = self.connect.candidate() else {
             return;
@@ -489,18 +542,7 @@ impl App {
         if self.connect.password.is_empty()
             && let Some(key) = self.selected_password_key()
         {
-            let matches = self
-                .connect
-                .selected
-                .as_ref()
-                .and_then(|name| {
-                    self.preferences
-                        .profiles
-                        .iter()
-                        .find(|stored| stored.name == *name)
-                })
-                .is_some_and(|stored| same_login(stored, &profile));
-            if !matches {
+            if !self.saved_login_matches(&profile) {
                 self.notice("Enter a password for the modified connection.");
                 return;
             }
@@ -516,6 +558,13 @@ impl App {
 
     fn submit_login(&mut self, login: Login, credentials: Credentials) {
         match login {
+            Login::Connect
+                if self.connect.reconnecting_profile
+                    && (self.job.is_some() || self.session.pending_transaction) =>
+            {
+                self.pending_credentials = Some(credentials);
+                self.confirm = Some(Confirm::RecoverConnection);
+            }
             Login::Connect if self.session.pending_transaction => {
                 self.pending_credentials = Some(credentials);
                 self.confirm = Some(Confirm::ReplaceConnection);
@@ -526,6 +575,7 @@ impl App {
                     Task::TestConnection {
                         credentials,
                         timeout: self.preferences.settings.timeout_seconds,
+                        connect_timeout: self.preferences.settings.connect_timeout_seconds,
                     },
                     "Testing connection",
                 );
@@ -537,7 +587,11 @@ impl App {
         if self.connect.revealed.take().is_some() {
             return;
         }
-        if let Some(key) = self.selected_password_key().map(str::to_owned) {
+        if !self.connect.password.is_empty() {
+            self.connect.revealed = Some(self.connect.password.clone());
+            return;
+        }
+        if let Some(key) = self.matching_password_key().map(str::to_owned) {
             self.vault_request(context, move || {
                 let result = read_password(&key);
                 VaultCompletion::Reveal(key, result)
@@ -571,6 +625,14 @@ impl App {
             .as_ref()
             .and_then(|tag| self.preferences.profile_passwords.get(tag))
             .cloned();
+        if old_key.is_some()
+            && self.connect.remember
+            && self.connect.password.is_empty()
+            && !self.saved_login_matches(&profile)
+        {
+            self.notice("Enter a password for the modified connection, or turn off Save password.");
+            return;
+        }
         let mut edit = ProfileEdit {
             original,
             profile: Some(profile),
@@ -904,7 +966,7 @@ mod tests {
         assert_eq!(context.memory(|memory| memory.focused()), Some(table));
 
         let reach = |app: &mut App, title: &str| {
-            for _ in 0..25 {
+            for _ in 0..64 {
                 let output = press(app, egui::Key::Tab);
                 let Some(focused) = context.memory(|memory| memory.focused()) else {
                     continue;
@@ -925,6 +987,55 @@ mod tests {
         assert!(app.connect.profile.read_only);
         assert!(app.job.is_none());
         assert!(app.connect.open);
+
+        reach(&mut app, "Autocommit");
+        press(&mut app, egui::Key::Space);
+        assert!(app.connect.candidate().unwrap().autocommit);
+        assert!(!app.session.autocommit && app.job.is_none());
+
+        let copied = |frame: egui::FullOutput| {
+            frame
+                .platform_output
+                .commands
+                .into_iter()
+                .find_map(|command| match command {
+                    egui::OutputCommand::CopyText(text) => Some(text),
+                    _ => None,
+                })
+        };
+        let secret = "example @/ pass";
+        app.connect.password = Zeroizing::new(secret.into());
+        reach(&mut app, "Copy SQL*Plus");
+        let command = copied(press(&mut app, egui::Key::Enter)).unwrap();
+        assert_eq!(
+            command,
+            r#"CONNECT "test-user"@"//localhost:1521/FREEPDB1""#
+        );
+        reach(&mut app, "Show");
+        assert!(copied(press(&mut app, egui::Key::Enter)).is_none());
+        reach(&mut app, "Copy password");
+        assert_eq!(
+            copied(press(&mut app, egui::Key::Enter)).as_deref(),
+            Some(secret)
+        );
+        reach(&mut app, "Copy SQL*Plus");
+        let command = copied(press(&mut app, egui::Key::Enter)).unwrap();
+        assert_eq!(
+            command,
+            r#"CONNECT "test-user"/"example @/ pass"@"//localhost:1521/FREEPDB1""#
+        );
+        // A saved password belongs to the original destination even while it is visible.
+        app.preferences
+            .profile_passwords
+            .insert("Second".into(), "fixture-key".into());
+        app.connect.password.zeroize();
+        app.connect.profile.host = "another-host".into();
+        let command = copied(press(&mut app, egui::Key::Enter)).unwrap();
+        assert_eq!(
+            command,
+            r#"CONNECT "test-user"@"//another-host:1521/FREEPDB1""#
+        );
+        assert!(!app.output_status.contains(secret));
 
         let settings = reach(&mut app, "Settings…");
         press(&mut app, egui::Key::Enter);
@@ -949,8 +1060,8 @@ mod tests {
         for width in [620.0, 740.0, 1060.0, 1600.0] {
             let layout = DialogLayout::new(width);
             let body = Rect::from_min_size(pos2(0.0, 0.0), vec2(layout.width, layout.height));
-            let list = layout.rect(body, 7.0, 6.0, 306.0, 201.0);
-            let actions = [194.0, 210.0]
+            let list = layout.rect(body, 7.0, 6.0, 306.0, 217.0);
+            let actions = [210.0, 226.0]
                 .map(|y| [322.0, 375.0, 428.0].map(|x| layout.rect(body, x, y, 50.0, 14.0)));
             assert!(list.right() < actions[0][0].left());
             for row in actions {
@@ -1004,6 +1115,11 @@ mod tests {
             let _ = paint(&mut app);
             let _ = paint(&mut app);
             let direct = paint(&mut app);
+            let copy_password = label_position(&direct, "Copy password");
+            let copy_sqlplus = label_position(&direct, "Copy SQL*Plus");
+            assert!(copy_password.right() < copy_sqlplus.left());
+            assert!(label_position(&direct, "Password:").bottom() < copy_password.top());
+            assert!(copy_sqlplus.bottom() < label_position(&direct, "TNS:").top());
             let expected = buttons.map(|label| label_position(&direct, label));
             assert!(expected[0].bottom() < expected[3].top());
             for (left, right) in [(0, 1), (1, 2), (3, 4), (4, 5)] {
@@ -1049,6 +1165,54 @@ mod tests {
         dialog.port = "1521".into();
         dialog.profile.host = "changed".into();
         assert!(!same_login(&profile, &dialog.candidate().unwrap()));
+    }
+
+    #[test]
+    fn saving_autocommit_preserves_other_profiles_and_the_active_session() {
+        let context = Context::default();
+        let storage = tempfile::tempdir().unwrap();
+        std::fs::write(
+            storage.path().join("preferences.json"),
+            r#"{"profiles":[{"name":"One","username":"demo"},{"name":"Two","username":"demo"}]}"#,
+        )
+        .unwrap();
+        let load = || App::initialize(&context, Some(storage.path().into()), Vec::new());
+        let mut app = load();
+        assert!(app.preferences.profiles.iter().all(|p| !p.autocommit));
+        assert!(!Profile::default().autocommit);
+        app.connect.select(&app.preferences.profiles[0], false);
+        app.connect.profile.autocommit = true;
+        app.save_profile(&context, false);
+        assert!(!app.session.autocommit);
+        let mut app = load();
+        assert!(app.preferences.profiles[0].autocommit);
+        assert!(!app.preferences.profiles[1].autocommit);
+        app.connect.select(&app.preferences.profiles[0], false);
+        app.connect.profile.autocommit = false;
+        app.save_profile(&context, false);
+        assert!(!load().preferences.profiles[0].autocommit);
+    }
+
+    #[test]
+    fn status_bar_shows_autocommit_only_for_the_active_session() {
+        let context = Context::default();
+        let mut app = App::initialize(&context, None, Vec::new());
+        let indicator = |app: &App| {
+            let mut frame = context.run_ui(egui::RawInput::default(), |ui| app.status(ui));
+            frame.textures_delta.clear();
+            frame.shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::epaint::Shape::Text(text)
+                    if text.galley.text() == "Autocommit ON")
+            })
+        };
+        app.connect.profile.autocommit = true;
+        assert!(!indicator(&app));
+        app.session.connection = Some("Fixture".into());
+        assert!(!indicator(&app));
+        app.session.autocommit = true;
+        assert!(indicator(&app));
+        app.session = Default::default();
+        assert!(!indicator(&app));
     }
 
     #[test]
@@ -1105,6 +1269,62 @@ mod tests {
         let preferences = std::fs::read_to_string(storage.path().join("preferences.json")).unwrap();
         assert!(!preferences.contains(secret));
         assert!(preferences.contains("test-vault-id"));
+    }
+
+    #[test]
+    fn reconnect_with_a_pending_transaction_confirms_the_edited_service() {
+        let context = Context::default();
+        let mut app = App::initialize(&context, None, Vec::new());
+        app.session.can_reconnect = true;
+        app.session.pending_transaction = true;
+        let profile = Profile {
+            name: "Fixture".into(),
+            username: "demo".into(),
+            database: "UPDATED".into(),
+            ..Profile::default()
+        };
+        app.connect.reconnect_profile = Some(profile.name.clone());
+        app.preferences.profiles.push(profile);
+        app.action(crate::ui::Action::Reconnect, &context);
+        assert!(app.connect.open && app.confirm.is_none());
+        app.connect.password = Zeroizing::new("fixture".into());
+        app.begin_login(&context, Login::Connect);
+        assert!(matches!(app.confirm, Some(Confirm::RecoverConnection)));
+        assert_eq!(
+            app.pending_credentials.as_ref().unwrap().profile.database,
+            "UPDATED"
+        );
+    }
+
+    #[test]
+    fn changing_a_saved_destination_requires_a_new_password_before_update_or_reveal() {
+        let context = Context::default();
+        let storage = tempfile::tempdir().unwrap();
+        let mut app = App::initialize(&context, Some(storage.path().into()), Vec::new());
+        let profile = Profile {
+            name: "Stored profile".into(),
+            username: "test-user".into(),
+            ..Profile::default()
+        };
+        app.preferences.profiles.push(profile.clone());
+        app.preferences
+            .profile_passwords
+            .insert(profile.name.clone(), "fixture-key".into());
+        app.connect.select(&profile, true);
+        app.connect.profile.autocommit = true;
+        assert_eq!(app.matching_password_key(), Some("fixture-key"));
+        app.connect.direct_database = "OTHER".into();
+        assert!(app.matching_password_key().is_none());
+        app.reveal_password(&context);
+        app.save_profile(&context, false);
+        assert!(!app.connect.waiting_for_vault());
+        assert!(app.output_status.contains("Enter a password"));
+        assert_eq!(app.preferences.profiles[0].database, profile.database);
+        assert_eq!(app.selected_password_key(), Some("fixture-key"));
+        app.connect.select(&profile, true);
+        app.connect.profile.username = "another-user".into();
+        app.save_profile(&context, false);
+        assert_eq!(app.preferences.profiles[0].username, profile.username);
     }
 
     #[test]
@@ -1195,6 +1415,28 @@ mod tests {
                 .as_ref()
                 .is_some_and(|result| **result == *password)
         );
+        app.connect.direct_database = "SECOND".into();
+        app.save_profile(&context, false);
+        assert_eq!(app.preferences.profiles[0].database, profile.database);
+        let replacement = Zeroizing::new(uuid::Uuid::new_v4().to_string());
+        app.connect.password = replacement.clone();
+        app.save_profile(&context, false);
+        wait(&mut app);
+        let new_key = app.matching_password_key().unwrap().to_owned();
+        let _replacement_entry = TemporaryPassword(password_entry(&new_key).unwrap());
+        assert_ne!(key, new_key);
+        assert!(read_password(&new_key).is_ok_and(|stored| *stored == *replacement));
+        assert!(matches!(read_password(&key), Err(keyring::Error::NoEntry)));
+        app.connect.direct_database = "THIRD".into();
+        app.connect.remember = false;
+        app.save_profile(&context, false);
+        wait(&mut app);
+        assert_eq!(app.preferences.profiles[0].database, "THIRD");
+        assert!(app.selected_password_key().is_none());
+        assert!(matches!(
+            read_password(&new_key),
+            Err(keyring::Error::NoEntry)
+        ));
         app.connect.clear();
         assert!(app.connect.revealed.is_none());
         drop(temporary);

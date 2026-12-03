@@ -203,6 +203,7 @@ impl Worksheet {
 pub struct Settings {
     pub row_limit: usize,
     pub timeout_seconds: u64,
+    pub connect_timeout_seconds: u64,
     pub editor_size: f32,
     pub use_dbms_output: bool,
     pub session_statistics: bool,
@@ -240,6 +241,7 @@ impl Default for Settings {
         Self {
             row_limit: 1_000,
             timeout_seconds: 30,
+            connect_timeout_seconds: 8,
             editor_size: 12.0,
             use_dbms_output: false,
             session_statistics: false,
@@ -573,11 +575,19 @@ fn write_atomic_with(
     path: &Path,
     write: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> io::Result<()> {
+    write_atomic_checked(path, write, || Ok(()))
+}
+
+pub(crate) fn write_atomic_checked<E: From<io::Error>>(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> Result<(), E>,
+    before_replace: impl FnOnce() -> Result<(), E>,
+) -> Result<(), E> {
     let destination = match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_symlink() => path.canonicalize()?,
         Ok(_) => path.to_owned(),
         Err(error) if error.kind() == io::ErrorKind::NotFound => path.to_owned(),
-        Err(error) => return Err(error),
+        Err(error) => return Err(error.into()),
     };
     let parent = destination
         .parent()
@@ -591,7 +601,8 @@ fn write_atomic_with(
         file.as_file().set_permissions(metadata.permissions())?;
     }
     file.as_file().sync_all()?;
-    file.persist(destination)?;
+    before_replace()?;
+    file.persist(destination).map_err(|error| error.error)?;
     Ok(())
 }
 

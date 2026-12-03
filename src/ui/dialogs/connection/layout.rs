@@ -19,7 +19,7 @@ impl DialogLayout {
     pub(super) fn new(available: f32) -> Self {
         Self {
             width: (available - 25.0).clamp(405.0, 730.0),
-            height: 368.0,
+            height: 394.0,
         }
     }
 
@@ -51,7 +51,7 @@ pub(super) fn profile_table(
     selected: Option<&str>,
 ) -> Option<(usize, bool)> {
     use egui_extras::{Column, TableBuilder};
-    let area = layout.rect(body, 7.0, 6.0, 306.0, 201.0);
+    let area = layout.rect(body, 7.0, 6.0, 306.0, 217.0);
     let focus = ui.interact(
         area,
         ui.make_persistent_id("oracle-profile-table-focus"),
@@ -195,76 +195,100 @@ pub(super) fn form(
     dialog: &mut ConnectDialog,
     saved: bool,
     ready: bool,
-    script: bool,
+    allow_busy_login: bool,
 ) -> Option<Click> {
     let mut action = None;
     let field = |top| layout.rect(body, 365.0, top, 101.0, 12.0);
     let tag = text_field(ui, field(8.0), "Tag:", &mut dialog.profile.name, true);
     let user = text_field(ui, field(27.0), "User:", &mut dialog.profile.username, true);
     let mut submit = tag.lost_focus() || user.lost_focus();
-    let mut password_rect = field(43.0);
-    label(ui, password_rect, "Password:");
-    if saved {
-        password_rect.max.x -= 45.0;
-    }
-    if let Some(password) = &dialog.revealed {
-        ui.put(
-            password_rect,
-            egui::Label::new(password.as_str())
-                .truncate()
-                .selectable(false),
-        )
-        .on_hover_ui(|ui| {
-            ui.set_max_width(380.0);
-            ui.add(
-                egui::Label::new(egui::RichText::new(password.as_str()).monospace())
-                    .wrap()
+    // Keep later tab stops stable when the password and Show controls change.
+    ui.scope(|ui| {
+        let mut password_rect = field(43.0);
+        label(ui, password_rect, "Password:");
+        let can_reveal = saved || !dialog.password.is_empty();
+        if can_reveal {
+            password_rect.max.x -= 45.0;
+        }
+        if let Some(password) = &dialog.revealed {
+            ui.put(
+                password_rect,
+                egui::Label::new(password.as_str())
+                    .truncate()
                     .selectable(false),
-            );
-        });
-    } else {
-        let response = ui.put(
-            password_rect,
-            egui::TextEdit::singleline(&mut *dialog.password)
-                .id(password_id())
-                .password(true)
-                .desired_width(password_rect.width())
-                .hint_text(if saved { "Saved password" } else { "" }),
-        );
-        submit |= response.lost_focus();
-        dialog.dirty_password_undo |= response.changed();
-    }
-    if saved {
-        let show_rect = Rect::from_min_max(
-            pos2(password_rect.right() + 3.0, password_rect.top()),
-            field(43.0).max,
-        );
-        if ui
-            .put(
-                show_rect,
-                egui::Button::new(if dialog.revealed.is_some() {
-                    "Hide"
-                } else {
-                    "Show"
-                }),
             )
+            .on_hover_ui(|ui| {
+                ui.set_max_width(380.0);
+                ui.add(
+                    egui::Label::new(egui::RichText::new(password.as_str()).monospace())
+                        .wrap()
+                        .selectable(false),
+                );
+            });
+        } else {
+            let response = ui.put(
+                password_rect,
+                egui::TextEdit::singleline(&mut *dialog.password)
+                    .id(password_id())
+                    .password(true)
+                    .desired_width(password_rect.width())
+                    .hint_text(if saved { "Saved password" } else { "" }),
+            );
+            submit |= response.lost_focus();
+            dialog.dirty_password_undo |= response.changed();
+        }
+        if can_reveal {
+            let show_rect = Rect::from_min_max(
+                pos2(password_rect.right() + 3.0, password_rect.top()),
+                field(43.0).max,
+            );
+            if ui
+                .put(
+                    show_rect,
+                    egui::Button::new(if dialog.revealed.is_some() {
+                        "Hide"
+                    } else {
+                        "Show"
+                    }),
+                )
+                .clicked()
+            {
+                action = Some(Click::Reveal);
+            }
+        }
+    });
+    let copy_password = layout.rect(body, 322.0, 58.0, 73.0, 13.0);
+    ui.add_enabled_ui(dialog.revealed.is_some(), |ui| {
+        if ui
+            .put(copy_password, egui::Button::new("Copy password"))
             .clicked()
         {
-            action = Some(Click::Reveal);
+            action = Some(Click::CopyPassword);
         }
-    }
+    });
+    let copy_sqlplus = layout.rect(body, 399.0, 58.0, 79.0, 13.0);
+    ui.add_enabled_ui(dialog.candidate().is_some(), |ui| {
+        let hint = if dialog.revealed.is_some() {
+            "Copy a CONNECT command for the SQL*Plus prompt, including the visible password when supported."
+        } else {
+            "Copy a CONNECT command for the SQL*Plus prompt. SQL*Plus will ask for the password."
+        };
+        if ui.put(copy_sqlplus, egui::Button::new("Copy SQL*Plus")).on_hover_text(hint).clicked() {
+            action = Some(Click::CopySqlPlus);
+        }
+    });
     let mut direct = dialog.profile.target != Target::Tns;
-    submit |= text_field(ui, field(59.0), "TNS:", &mut dialog.tns, !direct).lost_focus();
-    if checkbox(ui, field(76.0), &mut direct, "Bypass tnsnames.ora") {
+    submit |= text_field(ui, field(75.0), "TNS:", &mut dialog.tns, !direct).lost_focus();
+    if checkbox(ui, field(92.0), &mut direct, "Bypass tnsnames.ora") {
         dialog.profile.target = if direct { Target::Service } else { Target::Tns };
         dialog.revealed = None;
     }
-    submit |= text_field(ui, field(89.0), "Host:", &mut dialog.profile.host, direct).lost_focus();
-    submit |= text_field(ui, field(105.0), "TCP Port:", &mut dialog.port, direct).lost_focus();
+    submit |= text_field(ui, field(105.0), "Host:", &mut dialog.profile.host, direct).lost_focus();
+    submit |= text_field(ui, field(121.0), "TCP Port:", &mut dialog.port, direct).lost_focus();
     let service = dialog.profile.target == Target::Service;
     submit |= text_field(
         ui,
-        field(121.0),
+        field(137.0),
         if service { "Service:" } else { "SID:" },
         &mut dialog.direct_database,
         direct,
@@ -274,7 +298,7 @@ pub(super) fn form(
     ui.add_enabled_ui(direct, |ui| {
         if checkbox(
             ui,
-            field(137.0),
+            field(153.0),
             &mut use_service,
             "Use Service instead of SID",
         ) {
@@ -286,8 +310,8 @@ pub(super) fn form(
             dialog.revealed = None;
         }
     });
-    label(ui, field(151.0), "Mode:");
-    let rect = field(151.0);
+    label(ui, field(167.0), "Mode:");
+    let rect = field(167.0);
     ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
         egui::ComboBox::from_id_salt("oracle-connection-mode")
             .width(rect.width())
@@ -298,8 +322,19 @@ pub(super) fn form(
                 }
             });
     });
-    checkbox(ui, field(167.0), &mut dialog.profile.read_only, "Read Only");
-    if checkbox(ui, field(179.0), &mut dialog.remember, "Save password") {
+    checkbox(
+        ui,
+        layout.rect(body, 322.0, 183.0, 73.0, 12.0),
+        &mut dialog.profile.read_only,
+        "Read Only",
+    );
+    checkbox(
+        ui,
+        layout.rect(body, 399.0, 183.0, 79.0, 12.0),
+        &mut dialog.profile.autocommit,
+        "Autocommit",
+    );
+    if checkbox(ui, field(195.0), &mut dialog.remember, "Save password") {
         dialog.revealed = None;
     }
     let candidate = dialog.candidate();
@@ -309,26 +344,26 @@ pub(super) fn form(
     for (x, y, name, click, enabled) in [
         (
             322.0,
-            194.0,
+            210.0,
             "Connect",
             Click::Connect,
-            valid && (ready || script),
+            valid && (ready || allow_busy_login),
         ),
         (
             375.0,
-            194.0,
+            210.0,
             if updating { "Update" } else { "Save" },
             Click::Save,
             can_save,
         ),
-        (428.0, 194.0, "Close", Click::Close, true),
-        (322.0, 210.0, "Test", Click::Test, valid && ready),
-        (375.0, 210.0, "Delete", Click::Delete, updating),
-        (7.0, 210.0, "New", Click::New, true),
-        (61.0, 210.0, "Import…", Click::Import, true),
+        (428.0, 210.0, "Close", Click::Close, true),
+        (322.0, 226.0, "Test", Click::Test, valid && ready),
+        (375.0, 226.0, "Delete", Click::Delete, updating),
+        (7.0, 226.0, "New", Click::New, true),
+        (61.0, 226.0, "Import…", Click::Import, true),
         (
             115.0,
-            210.0,
+            226.0,
             "Save As…",
             Click::SaveAs,
             can_save && updating,
@@ -345,7 +380,7 @@ pub(super) fn form(
     }
     if ui
         .put(
-            layout.rect(body, 428.0, 210.0, 50.0, 14.0),
+            layout.rect(body, 428.0, 226.0, 50.0, 14.0),
             egui::Button::new("Settings…"),
         )
         .clicked()
@@ -355,7 +390,7 @@ pub(super) fn form(
     action.or_else(|| {
         (submit
             && valid
-            && (ready || script)
+            && (ready || allow_busy_login)
             && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter)))
         .then_some(Click::Connect)
     })

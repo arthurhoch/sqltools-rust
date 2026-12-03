@@ -116,6 +116,13 @@ impl App {
         if self.print_dialog.is_some() {
             return;
         }
+        if matches!(target, PrintTarget::Grid) {
+            let (index, ids) = self.document().results.print_lobs();
+            if !ids.is_empty() {
+                self.load_lob_previews(ids, super::panels::LobAction::print(index, mode));
+                return;
+            }
+        }
         let document = self.document();
         let can_select = match target {
             PrintTarget::Worksheet => worksheet_selection(document).is_some(),

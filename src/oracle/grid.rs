@@ -1,9 +1,20 @@
+mod file_export;
 mod output;
+pub use file_export::GridFileExport;
 
 pub(crate) use output::GridOutput;
 pub use output::{GridArea, GridFormat, GridView};
 
-use std::{fmt, io::Read, sync::atomic::AtomicBool};
+use std::{
+    collections::BTreeMap,
+    fmt,
+    io::{self, Read, Seek, SeekFrom},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc,
+    },
+};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use oracledb::{Cursor, Metadata, Row};
@@ -12,6 +23,10 @@ use super::{Result, check_cancel};
 
 const CELL_LIMIT: usize = 128 * 1024;
 const PAGE_LIMIT: usize = 4 * 1024 * 1024;
+const LAZY_LOB_SIZE: usize = 16 * 1024;
+const RETAINED_LOBS: usize = 2_048;
+const EXPIRED_LOB: &str = "This LOB preview expired. Run the query again to load its value.";
+static NEXT_LOB: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, PartialEq, Eq)]
 pub enum Cell {
@@ -20,6 +35,7 @@ pub enum Cell {
     Number(String),
     Binary(String),
     Preview(String),
+    DeferredLob(Arc<LobPreview>),
     Unsupported(String),
 }
 
@@ -27,6 +43,7 @@ impl Cell {
     pub fn text(&self) -> &str {
         match self {
             Self::Null => "NULL",
+            Self::DeferredLob(lob) => lob.preview().unwrap_or("LOB preview available"),
             Self::Text(text)
             | Self::Number(text)
             | Self::Binary(text)
@@ -52,7 +69,7 @@ impl Cell {
                         });
                 format!("HEXTORAW('{hex}')")
             }
-            Self::Preview(_) | Self::Unsupported(_) => return None,
+            Self::Preview(_) | Self::Unsupported(_) | Self::DeferredLob(_) => return None,
         })
     }
 
@@ -82,6 +99,7 @@ impl From<&Metadata> for Column {
     }
 }
 
+#[derive(Clone)]
 pub struct Grid {
     pub title: String,
     pub columns: Vec<Column>,
@@ -104,6 +122,14 @@ impl Grid {
             .from_writer(Vec::new());
         writer.write_record(self.columns.iter().map(|column| &column.name))?;
         for row in &self.rows {
+            if row
+                .iter()
+                .any(|cell| matches!(cell, Cell::DeferredLob(_) | Cell::Preview(_)))
+            {
+                return Err(io::Error::other(
+                    "The complete cell value is required for export.",
+                ));
+            }
             writer.write_record(
                 row.iter()
                     .map(|cell| if *cell == Cell::Null { "" } else { cell.text() }),
@@ -120,10 +146,11 @@ pub(super) struct Fetch {
     columns: Vec<Column>,
     cursor: Cursor,
     next: Option<Vec<Cell>>,
+    deferred_lobs: bool,
 }
 
 impl Fetch {
-    pub(super) fn new(id: u64, title: String, cursor: Cursor) -> Self {
+    pub(super) fn new(id: u64, title: String, cursor: Cursor, deferred_lobs: bool) -> Self {
         let columns = cursor.columns().iter().map(Column::from).collect();
         Self {
             id,
@@ -131,6 +158,7 @@ impl Fetch {
             columns,
             cursor,
             next: None,
+            deferred_lobs,
         }
     }
 
@@ -138,40 +166,227 @@ impl Fetch {
         self.id
     }
 
-    pub(super) fn page(&mut self, limit: usize, cancel: &AtomicBool) -> Result<Grid> {
+    /// Use the first batch to estimate how many rows fit in the next network fetch.
+    pub(super) fn grow_fetch_for_page(
+        &mut self,
+        page_rows: usize,
+        first_rows: usize,
+        first_bytes: usize,
+        initial_fetch: u32,
+    ) {
+        const MAX_FETCH_ROWS: usize = 1_024;
+        const FETCH_BYTE_TARGET: usize = 1024 * 1024;
+        let row_bytes = first_bytes.div_ceil(first_rows) + self.columns.len() * size_of::<Cell>();
+        let rows = (page_rows + 1)
+            .min(MAX_FETCH_ROWS)
+            .min(FETCH_BYTE_TARGET / row_bytes.max(1));
+        if rows > initial_fetch as usize {
+            self.cursor.set_fetch_array_size(rows as u32);
+        }
+    }
+
+    pub(super) fn page(
+        &mut self,
+        limit: usize,
+        lobs: &mut LobPreviews,
+        cancel: &AtomicBool,
+    ) -> Result<Grid> {
+        self.read_page(limit, None, true, lobs, cancel)
+            .map(|(grid, _)| grid)
+    }
+
+    pub(super) fn read_page(
+        &mut self,
+        limit: usize,
+        previous_bytes: Option<usize>,
+        look_ahead: bool,
+        lobs: &mut LobPreviews,
+        cancel: &AtomicBool,
+    ) -> Result<(Grid, usize)> {
         let limit = limit.clamp(1, 10_000);
         let mut rows = Vec::with_capacity(limit.min(512));
-        let mut bytes = 0;
+        let mut bytes = previous_bytes.unwrap_or_default();
+        let mut more = false;
         while rows.len() <= limit {
             check_cancel(cancel)?;
+            if !look_ahead && rows.len() == limit {
+                more = true;
+                break;
+            }
             let row = match self.next.take() {
                 Some(row) => row,
                 None => match self.cursor.next().transpose()? {
                     Some(mut row) => (0..row.columns().len())
-                        .map(|index| decode(&mut row, index))
+                        .map(|index| {
+                            if self.deferred_lobs && is_lob(row.columns()[index].db_type()) {
+                                lobs.defer(&mut row, index, cancel)
+                            } else {
+                                decode(&mut row, index, cancel)
+                            }
+                        })
                         .collect::<Result<Vec<_>>>()?,
                     None => break,
                 },
             };
             let row_bytes = row.iter().map(|cell| cell.text().len()).sum::<usize>();
-            if rows.len() == limit || (!rows.is_empty() && bytes + row_bytes > PAGE_LIMIT) {
+            if rows.len() == limit
+                || ((previous_bytes.is_some() || !rows.is_empty())
+                    && bytes + row_bytes > PAGE_LIMIT)
+            {
                 self.next = Some(row);
+                more = true;
                 break;
             }
             bytes += row_bytes;
             rows.push(row);
         }
         check_cancel(cancel)?;
-        Ok(Grid {
-            title: self.title.clone(),
-            columns: self.columns.clone(),
-            rows,
-            more: self.next.as_ref().map(|_| self.id),
+        Ok((
+            Grid {
+                title: self.title.clone(),
+                columns: self.columns.clone(),
+                rows,
+                more: more.then_some(self.id),
+            },
+            bytes,
+        ))
+    }
+}
+
+pub(super) fn is_lob(data_type: &oracledb::DbType) -> bool {
+    [
+        oracledb::DB_TYPE_CLOB,
+        oracledb::DB_TYPE_NCLOB,
+        oracledb::DB_TYPE_BLOB,
+    ]
+    .contains(&data_type)
+}
+
+/// Keeps a deferred value available while a result cell or cursor still owns it.
+pub struct LobPreview {
+    id: u64,
+    released: mpsc::Sender<u64>,
+    preview: OnceLock<String>,
+}
+
+impl LobPreview {
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub(crate) fn preview(&self) -> Option<&str> {
+        self.preview.get().map(String::as_str)
+    }
+
+    pub(crate) fn cache_preview(&self, text: String) {
+        let _ = self.preview.set(text);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture(id: u64) -> Arc<Self> {
+        Arc::new(Self {
+            id,
+            released: mpsc::channel().0,
+            preview: OnceLock::new(),
         })
     }
 }
 
-pub(super) fn decode(row: &mut Row, index: usize) -> Result<Cell> {
+impl PartialEq for LobPreview {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+impl Eq for LobPreview {}
+
+impl Drop for LobPreview {
+    fn drop(&mut self) {
+        let _ = self.released.send(self.id);
+    }
+}
+
+pub(super) struct LobPreviews<T = oracledb::Lob> {
+    locators: BTreeMap<u64, T>,
+    release: mpsc::Sender<u64>,
+    released: mpsc::Receiver<u64>,
+}
+
+impl<T> Default for LobPreviews<T> {
+    fn default() -> Self {
+        let (release, released) = mpsc::channel();
+        Self {
+            locators: BTreeMap::new(),
+            release,
+            released,
+        }
+    }
+}
+
+impl<T> LobPreviews<T> {
+    fn track(&mut self, value: T) -> Cell {
+        let id = NEXT_LOB.fetch_add(1, Ordering::Relaxed);
+        self.locators.insert(id, value);
+        Cell::DeferredLob(Arc::new(LobPreview {
+            id,
+            released: self.release.clone(),
+            preview: OnceLock::new(),
+        }))
+    }
+
+    pub(super) fn reclaim(&mut self) -> bool {
+        for id in self.released.try_iter() {
+            self.locators.remove(&id);
+        }
+        !self.locators.is_empty()
+    }
+}
+
+impl LobPreviews {
+    fn defer(&mut self, row: &mut Row, index: usize, cancel: &AtomicBool) -> Result<Cell> {
+        let Some(mut lob) = row.take::<Option<oracledb::Lob>>(index)? else {
+            return Ok(Cell::Null);
+        };
+        self.reclaim();
+        if self.locators.len() < RETAINED_LOBS && lob.get_size()? > LAZY_LOB_SIZE {
+            Ok(self.track(lob))
+        } else {
+            read_lob(&mut lob, LobRead::Complete, cancel)
+        }
+    }
+
+    pub(super) fn load(&mut self, id: u64, mode: LobRead, cancel: &AtomicBool) -> Result<Cell> {
+        self.with_locator(id, |lob| read_lob(lob, mode, cancel))
+    }
+
+    fn with_locator<T>(
+        &mut self,
+        id: u64,
+        read: impl FnOnce(&mut oracledb::Lob) -> Result<T>,
+    ) -> Result<T> {
+        self.reclaim();
+        let lob = self
+            .locators
+            .get_mut(&id)
+            .ok_or_else(|| super::Error::Input(EXPIRED_LOB.into()))?;
+        match read(lob) {
+            Err(super::Error::Database {
+                code: 22275 | 22990,
+                ..
+            }) => {
+                self.locators.remove(&id);
+                Err(super::Error::Input(EXPIRED_LOB.into()))
+            }
+            result => result,
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.locators.clear();
+    }
+}
+
+pub(super) fn decode(row: &mut Row, index: usize, cancel: &AtomicBool) -> Result<Cell> {
     use oracledb::*;
     let native = row.columns()[index].db_type();
     let value = if native == DB_TYPE_NUMBER || native == DB_TYPE_BINARY_INTEGER {
@@ -194,8 +409,12 @@ pub(super) fn decode(row: &mut Row, index: usize) -> Result<Cell> {
         display::<OracleIntervalDS>(row, index)?
     } else if native == DB_TYPE_INTERVAL_YM {
         display::<OracleIntervalYM>(row, index)?
-    } else if native == DB_TYPE_CLOB || native == DB_TYPE_NCLOB || native == DB_TYPE_BLOB {
-        return lob(row, index, native != DB_TYPE_BLOB);
+    } else if is_lob(native) {
+        return row
+            .take::<Option<oracledb::Lob>>(index)?
+            .map_or(Ok(Cell::Null), |mut lob| {
+                read_lob(&mut lob, LobRead::Complete, cancel)
+            });
     } else if native == DB_TYPE_JSON {
         row.take::<Option<JsonValue>>(index)?
             .map(|json| Cell::shortened(format!("{json:?}")))
@@ -240,19 +459,85 @@ fn binary(mut bytes: Vec<u8>) -> Cell {
     }
 }
 
-fn lob(row: &mut Row, index: usize, text: bool) -> Result<Cell> {
-    let Some(lob) = row.take::<Option<oracledb::Lob>>(index)? else {
-        return Ok(Cell::Null);
-    };
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum LobRead {
+    Preview,
+    Complete,
+}
+
+fn read_lob(lob: &mut oracledb::Lob, mode: LobRead, cancel: &AtomicBool) -> Result<Cell> {
+    let text = lob.db_type() != oracledb::DB_TYPE_BLOB;
     let mut bytes = Vec::new();
-    lob.take((CELL_LIMIT + 4) as u64)
-        .read_to_end(&mut bytes)
-        .map_err(oracledb::Error::from)?;
+    read_lob_chunks(lob, cancel, |chunk| {
+        bytes
+            .try_reserve(chunk.len())
+            .map_err(|_| super::Error::Driver("The LOB is too large to load into memory."))?;
+        bytes.extend_from_slice(chunk);
+        Ok(mode == LobRead::Complete || bytes.len() <= CELL_LIMIT)
+    })?;
     if text {
-        Ok(Cell::shortened(
-            String::from_utf8_lossy(&bytes).into_owned(),
-        ))
-    } else {
+        let value = String::from_utf8(bytes)
+            .map_err(|_| super::Error::Driver("Oracle returned invalid text in a LOB."))?;
+        Ok(if mode == LobRead::Preview {
+            Cell::shortened(value)
+        } else {
+            Cell::Text(value)
+        })
+    } else if mode == LobRead::Preview {
         Ok(binary(bytes))
+    } else {
+        Ok(Cell::Binary(STANDARD.encode(bytes)))
+    }
+}
+
+fn read_lob_chunks(
+    lob: &mut oracledb::Lob,
+    cancel: &AtomicBool,
+    mut consume: impl FnMut(&[u8]) -> Result<bool>,
+) -> Result<()> {
+    check_cancel(cancel)?;
+    lob.seek(SeekFrom::Start(0)).map_err(lob_io_error)?;
+    let size = lob.get_size()?;
+    let chunk_bytes = if lob.db_type() == oracledb::DB_TYPE_BLOB {
+        size
+    } else {
+        size.saturating_mul(3)
+    };
+    let mut buffer = vec![0; chunk_bytes.clamp(4, 96 * 1024)];
+    loop {
+        check_cancel(cancel)?;
+        let read = lob.read(&mut buffer).map_err(lob_io_error)?;
+        if read == 0 || !consume(&buffer[..read])? {
+            return Ok(());
+        }
+    }
+}
+
+fn lob_io_error(error: io::Error) -> super::Error {
+    if error.kind() == io::ErrorKind::UnexpectedEof {
+        return super::Error::Driver("Oracle returned an incomplete LOB. Run the query again.");
+    }
+    error
+        .downcast::<oracledb::Error>()
+        .map_or_else(|error| oracledb::Error::from(error).into(), Into::into)
+}
+
+#[cfg(test)]
+mod deferred_lob_tests {
+    use super::*;
+
+    #[test]
+    fn discarded_cells_release_their_locators_and_live_results_keep_theirs() {
+        let mut previews = LobPreviews::default();
+        let other_sheet = previews.track(1);
+        let previous: Vec<_> = (1..RETAINED_LOBS).map(|i| previews.track(i)).collect();
+        let visible = previous[0].clone();
+        assert_eq!(previews.locators.len(), RETAINED_LOBS);
+        drop(previous);
+        assert!(previews.reclaim());
+        assert_eq!(previews.locators.len(), 2);
+        let replacement = previews.track(3);
+        drop((visible, other_sheet, replacement));
+        assert!(!previews.reclaim());
     }
 }
