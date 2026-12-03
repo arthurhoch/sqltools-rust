@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.2.0
+
 - Added JSON to result copying and export, with optional query, table name, and column names in Copy As.
 - Added cursor tracking to the Code Outline, including automatic expansion and scrolling to the current declaration.
 - Formatted incomplete PL/SQL selections while preserving unfinished expressions and the text outside the selection.
@@ -24,6 +26,8 @@
 - Added a worksheet clipboard ring and restored bookmarked-line commands and workspace key chords.
 - Added dictionary-based object resolution and column completion, including projected aliases and CTEs.
 - Added interactive SQL*Plus connection prompts, configurable calibrated statistics, and the ability to abandon the current Oracle session.
+
+See the [SQLTools 2.0 compatibility report](https://github.com/arthurhoch/sqltools-rust/blob/v0.2.0/docs/compatibility.md) for platform requirements and remaining differences.
 
 ## 0.2.0-beta.1
 

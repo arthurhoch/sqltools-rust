@@ -4,7 +4,15 @@ SQLTools is a native Oracle worksheet and object browser for Windows, macOS, and
 
 ## Install
 
-Download the archive for your platform from [Releases](https://github.com/arthurhoch/sqltools-rust/releases). Each release includes packages for x64 and ARM64 on Windows, macOS, and Linux, plus `SHA256SUMS`. The macOS app is ad hoc signed. Linux needs an X11 or Wayland session with OpenGL and an XDG desktop portal for file dialogs.
+Download and extract the archive for your operating system and processor from the [latest release](https://github.com/arthurhoch/sqltools-rust/releases/latest). Use the ARM64 build for Apple Silicon Macs and the x64 build for Intel Macs.
+
+| Platform | Open after extracting |
+| --- | --- |
+| Windows | `sqltools-rust.exe` |
+| macOS | `SQLTools.app` |
+| Linux | `sqltools-rust` |
+
+Each release includes `SHA256SUMS` for the six archives. The macOS app is ad hoc signed. Linux needs an X11 or Wayland session with OpenGL and an XDG desktop portal for file dialogs.
 
 The Oracle connection uses the [same thin driver as DB MCP](https://github.com/arthurhoch/db-mcp), without Oracle Instant Client. The desktop code is Rust. The driver links AWS-LC for TLS.
 
