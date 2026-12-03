@@ -52,6 +52,7 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::config::Address;
 use crate::config::Config;
@@ -155,6 +156,7 @@ pub(crate) struct Transport {
     full_packet_size: bool,
     print_packets: bool,
     op_num: usize,
+    close_deadline: Option<Instant>,
 }
 
 // a custom client certificate resolver is required because the client
@@ -275,6 +277,7 @@ impl Transport {
     /// Attempts to read a packet from the stream, if it is connected. The
     /// number of bytes read is returned.
     fn read_packet(&mut self) -> Result<usize, Error> {
+        self.apply_close_deadline()?;
         let buf = &mut self.read_buf[self.residual_bytes..];
         self.low_level_transport
             .as_mut()
@@ -284,6 +287,7 @@ impl Transport {
 
     /// Writes a packet to the stream, if the stream is currently connected.
     fn write_packet(&mut self) -> Result<(), Error> {
+        self.apply_close_deadline()?;
         if self.low_level_transport.is_none() {
             return Err(Error::not_connected());
         }
@@ -306,10 +310,26 @@ impl Transport {
             let header = self.get_op_header("Disconnecting transport");
             println!("{}\n", header);
         }
-        self.low_level_transport
-            .take()
-            .ok_or_else(Error::not_connected)
-            .and_then(|mut t| t.shutdown())
+        let remaining = self.apply_close_deadline();
+        let mut transport = self.low_level_transport.take().ok_or_else(Error::not_connected)?;
+        remaining?;
+        transport.shutdown()
+    }
+
+    /// Shares a deadline across rollback, logoff, and transport shutdown.
+    pub(crate) fn begin_close(&mut self, timeout: Duration) {
+        self.close_deadline = Some(Instant::now() + timeout);
+    }
+
+    fn apply_close_deadline(&self) -> Result<(), Error> {
+        if let Some(deadline) = self.close_deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
+            }
+            self.set_timeout(Some(remaining))?;
+        }
+        Ok(())
     }
 
     /// Establishes a TCP connection to the database.
@@ -370,6 +390,7 @@ impl Transport {
             full_packet_size: false,
             print_packets: env::var_os("RSO_DEBUG_PACKETS").is_some(),
             op_num: 0,
+            close_deadline: None,
         }
     }
 
@@ -436,6 +457,7 @@ impl Transport {
                 break;
             }
         }
+        self.apply_close_deadline()?;
         self.low_level_transport
             .as_mut()
             .ok_or_else(Error::not_connected)

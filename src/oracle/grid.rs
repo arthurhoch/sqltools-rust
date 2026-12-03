@@ -167,22 +167,18 @@ impl Fetch {
     }
 
     /// Use the first batch to estimate how many rows fit in the next network fetch.
-    pub(super) fn grow_fetch_for_page(
+    pub(super) fn tune_fetch_for_page(
         &mut self,
         page_rows: usize,
         first_rows: usize,
         first_bytes: usize,
-        initial_fetch: u32,
     ) {
-        const MAX_FETCH_ROWS: usize = 1_024;
-        const FETCH_BYTE_TARGET: usize = 1024 * 1024;
-        let row_bytes = first_bytes.div_ceil(first_rows) + self.columns.len() * size_of::<Cell>();
-        let rows = (page_rows + 1)
-            .min(MAX_FETCH_ROWS)
-            .min(FETCH_BYTE_TARGET / row_bytes.max(1));
-        if rows > initial_fetch as usize {
-            self.cursor.set_fetch_array_size(rows as u32);
-        }
+        self.cursor.set_fetch_array_size(fetch_rows_for_sample(
+            page_rows,
+            first_rows,
+            first_bytes,
+            self.columns.len(),
+        ));
     }
 
     pub(super) fn page(
@@ -251,6 +247,30 @@ impl Fetch {
             bytes,
         ))
     }
+}
+
+fn fetch_rows_for_sample(
+    page_rows: usize,
+    first_rows: usize,
+    first_bytes: usize,
+    columns: usize,
+) -> u32 {
+    const MAX_FETCH_ROWS: usize = 1_024;
+    const FETCH_BYTE_TARGET: usize = 1024 * 1024;
+    let row_bytes = first_bytes.div_ceil(first_rows) + columns * size_of::<Cell>();
+    (page_rows + 1)
+        .min(MAX_FETCH_ROWS)
+        .min(FETCH_BYTE_TARGET / row_bytes.max(1))
+        .max(1) as u32
+}
+
+#[cfg(test)]
+#[test]
+fn scalar_fetch_window_grows_for_narrow_rows_and_shrinks_for_wide_rows() {
+    assert_eq!(fetch_rows_for_sample(1_000, 64, 64 * 8, 1), 1_001);
+    assert_eq!(fetch_rows_for_sample(8, 4, 32, 1), 9);
+    assert!((1..64).contains(&fetch_rows_for_sample(1_000, 64, 64 * 16_384, 2)));
+    assert_eq!(fetch_rows_for_sample(1_000, 1, 2 * 1024 * 1024, 1), 1);
 }
 
 pub(super) fn is_lob(data_type: &oracledb::DbType) -> bool {

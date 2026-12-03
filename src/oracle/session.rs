@@ -465,13 +465,7 @@ impl Session {
     }
 
     pub(super) fn abandon(&mut self) {
-        self.cursors.clear();
-        if self.info.pending_transaction
-            && let Some(connection) = &self.connection
-        {
-            // Attempt rollback with the existing call timeout before driver logout.
-            let _ = connection.rollback();
-        }
+        // Driver teardown rolls back an open transaction within the close deadline.
         self.disconnect();
         if let Some(worker) = self.closing_session.take() {
             let _ = worker.join();
@@ -1039,7 +1033,7 @@ impl Session {
         });
         if filling {
             if !has_lobs {
-                fetch.grow_fetch_for_page(limit, count, bytes, query_batch_size(limit));
+                fetch.tune_fetch_for_page(limit, count, bytes);
             }
             let (grid, _) =
                 fetch.read_page(limit - count, Some(bytes), true, &mut self.lobs, cancel)?;

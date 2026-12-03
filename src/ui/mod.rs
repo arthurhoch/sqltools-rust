@@ -232,6 +232,7 @@ pub(super) struct App {
     output_status: String,
     worker: Option<Worker>,
     job: Option<Job>,
+    grid_transfer: Option<panels::GridTransferJob>,
     pub(super) session: SessionInfo,
     connect: ConnectDialog,
     script_connect_line: Option<usize>,
@@ -315,6 +316,7 @@ impl App {
             output_status: status,
             worker,
             job: None,
+            grid_transfer: None,
             session: SessionInfo::default(),
             connect: ConnectDialog::default(),
             script_connect_line: None,
@@ -670,9 +672,7 @@ impl App {
                     }
                 }
                 Event::LobPreviews(values) => {
-                    if let Some(index) = document {
-                        self.apply_lob_previews(index, values);
-                    }
+                    self.apply_lob_previews(document, values);
                 }
                 Event::Plan(plan) => {
                     if let Some(index) = document {
@@ -799,9 +799,9 @@ impl App {
                     if let Some(job) = self.job.take() {
                         if let Some(index) = document {
                             self.documents[index].results.interrupt_query_page();
-                            if let Some(action) = job.lob_action {
-                                self.finish_lob_action(context, index, action);
-                            }
+                        }
+                        if let Some(action) = job.lob_action {
+                            self.finish_lob_action(context, document, action);
                         }
                         if let Some(line) = job.step_to
                             && let Some(index) = document
@@ -856,10 +856,21 @@ impl App {
         let document = self.document();
         let text = &document.sheet.text;
         let selection = document.editor.selection.clone();
-        let selected =
-            script::char_to_byte(text, selection.start)..script::char_to_byte(text, selection.end);
+        let selected = if selection.is_empty() {
+            0..0
+        } else {
+            script::char_to_byte(text, selection.start)..script::char_to_byte(text, selection.end)
+        };
         let column_selection = document.editor.column_selection_text(text);
         let mut step_to = None;
+        let statement_at_cursor = || {
+            let offset = script::char_to_byte(text, document.editor.caret);
+            if matches!(action, Action::RunStep) {
+                script::step_at_cursor(text, offset)
+            } else {
+                script::at_cursor(text, offset).map(|statement| (statement, None))
+            }
+        };
         let (source, start_line) = if let Some(source) = column_selection.as_deref() {
             (source, document.editor.column_selection_line().unwrap_or(1))
         } else if !selected.is_empty() {
@@ -873,18 +884,11 @@ impl App {
             )
         } else if matches!(action, Action::Script) {
             (text.as_str(), 1)
-        } else if let Some(statement) =
-            script::at_cursor(text, script::char_to_byte(text, document.editor.caret))
-        {
+        } else if let Some((statement, next_line)) = statement_at_cursor() {
             if matches!(action, Action::RunFrom) {
                 (&text[statement.bytes.start..], statement.line)
             } else {
-                if matches!(action, Action::RunStep) {
-                    step_to = script::split(text)
-                        .into_iter()
-                        .find(|next| next.bytes.start > statement.bytes.start)
-                        .map(|next| next.line);
-                }
+                step_to = next_line;
                 (statement.text(text), statement.line)
             }
         } else {
@@ -1748,6 +1752,7 @@ impl App {
 impl eframe::App for App {
     fn logic(&mut self, context: &Context, _: &mut eframe::Frame) {
         self.collect_events(context);
+        self.collect_grid_transfer(context);
         self.collect_connection_password(context);
         self.collect_source_control();
         self.collect_print_events(context);

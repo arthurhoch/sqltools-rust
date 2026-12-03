@@ -125,6 +125,50 @@ fn forward(mut from: &TcpStream, mut to: &TcpStream, discard: Option<&AtomicBool
 
 #[test]
 #[ignore = "requires a disposable Oracle Free database"]
+fn disconnect_finishes_when_the_relay_withholds_oracle_replies() -> Result<(), Box<dyn Error>> {
+    let mut credentials = fixture_credentials()?;
+    let direct_port = credentials.profile.port;
+    let relay = Relay::start(direct_port)?;
+    credentials.profile.port = relay.port;
+    let worker = Worker::start(|| {})?;
+    let connect = |credentials| Task::Connect {
+        credentials,
+        timeout: 1,
+        connect_timeout: 8,
+        dbms_output: false,
+    };
+    assert!(
+        status(&invoke(&worker, connect(credentials.clone()))?)?
+            .connection
+            .is_some()
+    );
+
+    relay.route.discard_replies.store(true, Ordering::Release);
+    assert!(worker.submit(Task::Disconnect, 1));
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut disconnected = false;
+    loop {
+        let (_, event) = worker
+            .events
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))?;
+        match event {
+            Event::Status(info) => disconnected = info.connection.is_none(),
+            Event::Finished => break,
+            _ => {}
+        }
+    }
+    assert!(disconnected);
+    credentials.profile.port = direct_port;
+    assert!(
+        status(&invoke(&worker, connect(credentials))?)?
+            .connection
+            .is_some()
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a disposable Oracle Free database"]
 fn vpn_recovery_and_progressive_page_at_120_ms() -> Result<(), Box<dyn Error>> {
     let observer = connected_worker()?;
     let mut credentials = fixture_credentials()?;

@@ -1,23 +1,23 @@
+mod grid_transfer;
 mod object_reference;
 mod object_tree;
 mod outline;
 mod query_grid;
 
 pub(super) struct GridDrop(pub String);
+pub(super) use grid_transfer::GridTransferJob;
 
 use std::{collections::BTreeSet, ops::RangeInclusive, path::PathBuf, sync::Arc, time::Duration};
 
 use eframe::egui::{self, Align, Color32, Id, RichText, Sense, Ui, vec2};
 use egui_extras::{Column as TableColumn, TableBuilder};
 
-use crate::{
-    oracle::{
-        self, Bind, BindType, Cell, Grid, GridFormat, GridView, ObjectDetails, ObjectRef, Task,
-    },
-    workspace,
+use crate::oracle::{
+    self, Bind, BindType, Cell, Grid, GridFormat, GridView, ObjectDetails, ObjectRef, Task,
 };
 
 use super::{App, Toolbar, bar_frame, print_dialog::PrintMode, theme::grid_font};
+use grid_transfer::GridTransfer;
 use outline::OutlineCache;
 use query_grid::{GridEvent, GridState, OutputOptions, OutputRequest, Transfer};
 
@@ -191,10 +191,7 @@ enum LobActionKind {
         title: String,
         value: Option<String>,
     },
-    Output {
-        index: usize,
-        request: Box<OutputRequest>,
-    },
+    Output(Box<GridTransfer>),
     Print {
         index: usize,
         mode: PrintMode,
@@ -1559,41 +1556,21 @@ impl App {
             self.submit(Task::ExportGrid(Box::new(export)), "Exporting results");
             return;
         }
-        let lobs = request.deferred_lobs(&grid.grid);
-        if !lobs.is_empty() {
-            self.load_lob_previews(
-                lobs,
-                LobAction(LobActionKind::Output {
-                    index: results.active,
-                    request: Box::new(request),
-                }),
-            );
+        if self.grid_transfer.is_some()
+            || self.job.as_ref().is_some_and(|job| {
+                matches!(job.lob_action, Some(LobAction(LobActionKind::Output(_))))
+            })
+        {
+            self.notice("A result transfer is already running.");
             return;
         }
-        let text = match request.render_result(&grid.grid, grid.query.as_deref()) {
-            Ok(text) => text,
-            Err(error) => {
-                self.notice(error.to_string());
-                return;
-            }
-        };
-        match request.operation {
-            Transfer::Copy => context.copy_text(text),
-            Transfer::Open => self.new_document(text, Some("Query Result".into())),
-            Transfer::Export => {
-                if let Some(path) = request.path {
-                    match workspace::write_atomic(&path, text.as_bytes()) {
-                        Ok(()) => self.notice(format!("Saved {}", path.display())),
-                        Err(error) => self.notice(format!("Export failed. {error}")),
-                    }
-                }
-            }
-        }
+        let transfer = GridTransfer::new(request, grid.grid.clone(), grid.query.clone());
+        self.start_grid_transfer(context, transfer, true);
     }
 
     pub(super) fn load_lob_previews(&mut self, ids: Vec<u64>, action: LobAction) {
         let task = match &action.0 {
-            LobActionKind::Output { .. } => Task::ReadLobValues(ids),
+            LobActionKind::Output(_) => Task::ReadLobValues(ids),
             _ => Task::ReadLobPreviews(ids),
         };
         if self.submit(task, "Loading large values")
@@ -1603,10 +1580,10 @@ impl App {
         }
     }
 
-    pub(super) fn apply_lob_previews(&mut self, source: usize, values: Vec<(u64, Cell)>) {
+    pub(super) fn apply_lob_previews(&mut self, source: Option<usize>, values: Vec<(u64, Cell)>) {
         match self.job.as_mut().and_then(|job| job.lob_action.as_mut()) {
-            Some(LobAction(LobActionKind::Output { request, .. })) => {
-                request.lob_values.extend(values);
+            Some(LobAction(LobActionKind::Output(transfer))) => {
+                transfer.add_lob_values(values);
                 return;
             }
             Some(LobAction(LobActionKind::Preview { id, value, .. })) => {
@@ -1617,15 +1594,24 @@ impl App {
             }
             _ => {}
         }
-        self.documents[source].results.apply_lob_previews(values);
+        if let Some(source) = source {
+            self.documents[source].results.apply_lob_previews(values);
+        }
     }
 
     pub(super) fn finish_lob_action(
         &mut self,
         context: &egui::Context,
-        source: usize,
+        source: Option<usize>,
         action: LobAction,
     ) {
+        if let LobActionKind::Output(transfer) = action.0 {
+            self.start_grid_transfer(context, *transfer, false);
+            return;
+        }
+        let Some(source) = source else {
+            return;
+        };
         self.documents[source].results.lob_values_loaded();
         if source != self.active {
             self.notice("Large values are loaded in the original worksheet.");
@@ -1638,9 +1624,6 @@ impl App {
                 value: Some(value),
                 ..
             } => self.cell_view = Some((title, value)),
-            LobActionKind::Output { index, request } if index == active => {
-                self.perform_grid_output(context, *request)
-            }
             LobActionKind::Print { index, mode } if index == active => {
                 self.open_print_dialog(context, super::PrintTarget::Grid, mode)
             }
@@ -2361,7 +2344,8 @@ mod tests {
                     }
                 }
                 assert!(found, "Copy must be reachable by Tab");
-                let output = frame(&mut app, &context, Some((Key::Enter, Modifiers::NONE)));
+                frame(&mut app, &context, Some((Key::Enter, Modifiers::NONE)));
+                let output = finish_test_grid_transfer(&mut app, &context);
                 assert!(output.platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(text) if text.contains('1') && text.contains('2'))));
             } else {
                 frame(&mut app, &context, Some((Key::Escape, Modifiers::NONE)));
@@ -2413,13 +2397,9 @@ mod tests {
         request.explicit_options = true;
         request.include_query = true;
         request.include_table = true;
-        let mut request = Some(request);
-        let mut frame = context.run_ui(egui::RawInput::default(), |ui| {
-            if let Some(request) = request.take() {
-                app.perform_grid_output(ui.ctx(), request);
-            }
-        });
-        frame.textures_delta.clear();
+        app.perform_grid_output(&context, request);
+        app.document_mut().results.active = 1;
+        let frame = finish_test_grid_transfer(&mut app, &context);
         let copied = frame
             .platform_output
             .commands
@@ -2436,6 +2416,67 @@ mod tests {
                 "query": query, "table": "previous_result", "columns": ["ID"], "rows": [[1], [null]],
             })
         );
+    }
+
+    fn finish_test_grid_transfer(app: &mut App, context: &egui::Context) -> egui::FullOutput {
+        let Some(GridTransferJob::Working(receive)) = app.grid_transfer.take() else {
+            panic!("Expected a background grid transfer");
+        };
+        let mut event = Some(receive.recv_timeout(Duration::from_secs(15)).unwrap());
+        let mut frame = context.run_ui(egui::RawInput::default(), |ui| {
+            if let Some(event) = event.take() {
+                app.finish_grid_transfer(ui.ctx(), event);
+            }
+        });
+        frame.textures_delta.clear();
+        frame
+    }
+
+    #[test]
+    fn large_html_export_uses_the_requested_grid_after_the_worksheet_changes() {
+        let context = egui::Context::default();
+        let mut app = App::initialize(&context, None, Vec::new());
+        let directory = tempfile::tempdir().unwrap();
+        let destination = directory.path().join("result.html");
+        std::fs::write(&destination, "previous file").unwrap();
+        let rows = (0..100_000)
+            .map(|row| vec![Cell::Number(row.to_string()), Cell::Text("A&B < C".into())])
+            .collect();
+        let grid = Grid {
+            title: "Query".into(),
+            columns: ["ID", "VALUE"]
+                .into_iter()
+                .map(|name| oracle::Column {
+                    name: name.into(),
+                    data_type: "VARCHAR2".into(),
+                })
+                .collect(),
+            rows,
+            more: None,
+        };
+        let view = GridView::new(&grid, false);
+        let expected = view.export(&view.area(), GridFormat::Html, true).unwrap();
+        let mut request = app.document().results.query_grid.request(
+            view,
+            Transfer::Export,
+            GridFormat::Html,
+            true,
+            true,
+            false,
+        );
+        request.path = Some(destination.clone());
+        app.document_mut().results.add_grid(grid, None, None);
+        app.perform_grid_output(&context, request);
+        app.new_document("New worksheet".into(), None);
+        let Some(GridTransferJob::Working(receive)) = app.grid_transfer.take() else {
+            panic!("Expected a background grid transfer");
+        };
+        receive
+            .recv_timeout(Duration::from_secs(15))
+            .unwrap()
+            .unwrap();
+        assert!(std::fs::read_to_string(destination).unwrap() == expected);
+        assert_eq!(app.document().sheet.text, "New worksheet");
     }
 
     #[test]

@@ -79,8 +79,13 @@ impl SortedRows {
             return;
         }
 
+        // Copy the unchanged prefix in bulk. Sequential fetches often sort after it.
+        let prefix = self
+            .indices
+            .partition_point(|&existing| compare(existing, added[0]).is_le());
         let mut merged = Vec::with_capacity(grid.rows.len());
-        let mut previous = self.indices.iter().copied().peekable();
+        merged.extend_from_slice(&self.indices[..prefix]);
+        let mut previous = self.indices[prefix..].iter().copied().peekable();
         for row in added {
             while previous
                 .peek()

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.3
+
+- Run Step finds the current and next statements in a single pass through the worksheet.
+- Result copying and non-streaming file exports format data in the background. The operation uses the selection and order from the original grid.
+- Progressive scalar results adapt the fetch size in both directions. Incremental grid sorting copies the unchanged prefix in bulk.
+- Oracle logout and rollback during teardown share a deadline, so a lost reply cannot hold a disconnect indefinitely.
+
 ## 0.4.2
 
 - The interface and PDF exporter share the bundled Hack and Ubuntu Light fonts, eliminating duplicate font data on Windows.
