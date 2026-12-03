@@ -773,7 +773,14 @@ mod tests {
             ));
             let mut socket = accept_handshake(&listener, wait)
                 .map_err(|error| format!("Login {attempt} did not open a socket: {error}"))?;
+            socket.set_read_timeout(Some(wait))?;
             let expected = if attempt == 4 {
+                // TCP accept can precede the driver's socket registration.
+                // Wait for the Oracle handshake so cancellation exercises pending input.
+                let mut handshake_byte = [0_u8; 1];
+                socket.read_exact(&mut handshake_byte).map_err(|error| {
+                    format!("Login {attempt} did not begin its Oracle handshake: {error}")
+                })?;
                 worker.cancel();
                 Error::Cancelled
             } else {
@@ -790,7 +797,6 @@ mod tests {
                 Event::Finished
             ));
             // Drain the client's handshake. EOF (or reset) must come from the client.
-            socket.set_read_timeout(Some(wait))?;
             match socket.read_to_end(&mut Vec::new()) {
                 Ok(_) => (),
                 Err(error) if error.kind() == io::ErrorKind::ConnectionReset => (),

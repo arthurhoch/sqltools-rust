@@ -26,6 +26,7 @@ impl LoginInterrupt {
     pub(crate) fn track(&self, socket: &TcpStream) -> io::Result<()> {
         let mut state = self.0.state.lock().unwrap();
         if state.cancelled {
+            let _ = socket.shutdown(Shutdown::Both);
             return Err(io::ErrorKind::ConnectionAborted.into());
         }
         state.socket = Some(socket.try_clone()?);
