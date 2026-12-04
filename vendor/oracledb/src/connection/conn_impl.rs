@@ -245,6 +245,10 @@ impl ConnImpl {
         self.client_ref.lock()?.ping()
     }
 
+    pub fn ping_with_deadline(&self, timeout: Duration) -> Result<(), Error> {
+        self.client_ref.lock()?.ping_with_deadline(timeout)
+    }
+
     /// Executes a query against the database.
     pub fn query(
         &self,

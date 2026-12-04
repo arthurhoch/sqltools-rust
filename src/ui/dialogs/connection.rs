@@ -395,6 +395,9 @@ impl App {
                                 allow_busy_login,
                             );
                         });
+                        if ui.rect_contains_pointer(layout.profile_area(body)) {
+                            ui.set_cursor_icon(egui::CursorIcon::Default);
+                        }
                         super::reveal_focus(ui);
                     });
                 ui.allocate_ui_with_layout(
@@ -431,12 +434,14 @@ impl App {
         }
         if let Some((index, connect)) = chosen {
             let profile = &self.preferences.profiles[index];
-            self.connect.select(
-                profile,
-                self.preferences
-                    .profile_passwords
-                    .contains_key(&profile.name),
-            );
+            if connect || self.connect.selected.as_deref() != Some(&profile.name) {
+                self.connect.select(
+                    profile,
+                    self.preferences
+                        .profile_passwords
+                        .contains_key(&profile.name),
+                );
+            }
             if connect && (self.job.is_none() || allow_busy_login) {
                 action = Some(Click::Connect);
             }
@@ -939,6 +944,92 @@ mod tests {
     use egui::pos2;
 
     #[test]
+    fn clicking_profile_text_or_empty_cell_selects_the_profile() {
+        let context = Context::default();
+        let mut app = App::initialize(&context, None, Vec::new());
+        let long_tag = "Long reporting connection profile";
+        app.preferences.profiles = [(long_tag, "reader"), ("Second", "writer")]
+            .map(|(name, username)| Profile {
+                name: name.into(),
+                username: username.into(),
+                ..Default::default()
+            })
+            .into();
+        app.open_connection_dialog();
+        app.connect.profile.username = "draft user".into();
+
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1060.0, 720.0));
+        let render = |app: &mut App, events| {
+            let mut output = context.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    // A widget painted earlier can already have requested a text cursor.
+                    ui.set_cursor_icon(egui::CursorIcon::Text);
+                    app.desktop(ui);
+                },
+            );
+            output.textures_delta.clear();
+            output
+        };
+        render(&mut app, Vec::new());
+        let initial = render(&mut app, Vec::new());
+        let label_center = |label| {
+            initial
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == label => {
+                        Some(text.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing Connect label {label}"))
+        };
+        let empty_cell = pos2(label_center("Last usage").x, label_center("Second").y);
+        let hover =
+            |app: &mut App, position| render(app, vec![egui::Event::PointerMoved(position)]);
+        let field = hover(&mut app, label_center("draft user"));
+        assert_eq!(field.platform_output.cursor_icon, egui::CursorIcon::Text);
+        let row = hover(&mut app, label_center(long_tag));
+        assert_eq!(row.platform_output.cursor_icon, egui::CursorIcon::Default);
+        assert!(row.shapes.iter().any(|shape| {
+            matches!(&shape.shape, egui::Shape::Text(text)
+                if text.galley.text() == long_tag && text.galley.elided)
+        }));
+
+        let click = |app: &mut App, position| {
+            let pointer = |pressed| egui::Event::PointerButton {
+                pos: position,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let hover = hover(app, position);
+            render(app, vec![pointer(true)]);
+            render(app, vec![pointer(false)]);
+            hover
+        };
+        for (position, name, username) in [
+            (label_center(long_tag), long_tag, "reader"),
+            (empty_cell, "Second", "writer"),
+        ] {
+            let hover = click(&mut app, position);
+            assert_eq!(app.connect.selected.as_deref(), Some(name));
+            assert_eq!(app.connect.profile.username, username);
+            assert_eq!(hover.platform_output.cursor_icon, egui::CursorIcon::Default);
+            assert!(app.job.is_none());
+        }
+
+        app.connect.profile.username = "edited user".into();
+        click(&mut app, label_center("Second"));
+        assert_eq!(app.connect.profile.username, "edited user");
+    }
+
+    #[test]
     fn connection_keyboard_navigation_selects_profiles_and_does_not_submit_from_a_checkbox() {
         let context = Context::default();
         let mut app = App::initialize(&context, None, Vec::new());
@@ -1098,6 +1189,11 @@ mod tests {
         for (width, height) in [(740.0, 470.0), (1060.0, 720.0)] {
             let context = Context::default();
             let mut app = App::initialize(&context, None, Vec::new());
+            app.preferences.profiles.push(Profile {
+                name: "Reporting".into(),
+                username: "report_reader".into(),
+                ..Default::default()
+            });
             app.open_connection_dialog();
             let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, height));
             let paint = |app: &mut App| {
@@ -1119,7 +1215,23 @@ mod tests {
             let copy_sqlplus = label_position(&direct, "Copy SQL*Plus");
             assert!(copy_password.right() < copy_sqlplus.left());
             assert!(label_position(&direct, "Password:").bottom() < copy_password.top());
-            assert!(copy_sqlplus.bottom() < label_position(&direct, "TNS:").top());
+            assert!(copy_sqlplus.bottom() < label_position(&direct, "Connect by:").top());
+            label_position(&direct, "Host:");
+            label_position(&direct, "Service:");
+            for label in ["report_reader", "FREEPDB1 @ localhost"] {
+                assert!(
+                    direct.iter().any(|shape| {
+                        matches!(&shape.shape, Shape::Text(text)
+                        if text.galley.text() == label && !text.galley.elided)
+                    }),
+                    "{label} must fit in the saved connections table at {width} px"
+                );
+            }
+            let options = ["Read Only", "Autocommit", "Save password"]
+                .map(|label| label_position(&direct, label));
+            assert!(options.windows(2).all(|pair| {
+                (pair[0].left() - pair[1].left()).abs() < 2.0 && pair[0].bottom() < pair[1].top()
+            }));
             let expected = buttons.map(|label| label_position(&direct, label));
             assert!(expected[0].bottom() < expected[3].top());
             for (left, right) in [(0, 1), (1, 2), (3, 4), (4, 5)] {
@@ -1127,6 +1239,10 @@ mod tests {
             }
             app.connect.profile.target = Target::Tns;
             let tns = paint(&mut app);
+            label_position(&tns, "TNS alias:");
+            assert!(!tns.iter().any(
+                |shape| matches!(&shape.shape, Shape::Text(text) if text.galley.text() == "Host:")
+            ));
             for (index, label) in buttons.into_iter().enumerate() {
                 let actual = label_position(&tns, label);
                 assert!(

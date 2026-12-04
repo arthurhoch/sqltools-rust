@@ -603,6 +603,9 @@ impl App {
                         job.label = "Waiting for a substitution variable";
                     }
                 }
+                Event::RestoringConnection => {
+                    self.notice("Restoring Oracle connection before executing.")
+                }
                 Event::Status(status) => {
                     if self.session.can_reconnect && !status.can_reconnect {
                         self.connect.forget_session_profile();

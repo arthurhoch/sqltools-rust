@@ -215,6 +215,7 @@ pub enum Event {
     },
     ExportSaved(std::path::PathBuf),
     Status(SessionInfo),
+    RestoringConnection,
     Grid(Grid),
     LobPreviews(Vec<(u64, Cell)>),
     QueryResult {

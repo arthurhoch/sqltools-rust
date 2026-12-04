@@ -7,7 +7,7 @@ use std::{
     collections::{BTreeMap, VecDeque},
     sync::{OnceLock, atomic::AtomicBool},
     thread::{self, JoinHandle},
-    time::Instant,
+    time::{Duration, Instant, SystemTime},
 };
 
 use oracledb::{Connection, Cursor, ToDbValue};
@@ -25,6 +25,7 @@ use super::{
 const CURSORS: usize = 8;
 const SESSION_TIMEOUT: u64 = 30;
 const CONNECT_TIMEOUT: u64 = 8;
+const WORKSHEET_IDLE: Duration = Duration::from_secs(5);
 const OUTPUT_BATCH: usize = 16;
 const OUTPUT_EVENT_BYTES: usize = 256 * 1024;
 const PLAN_NODES: u32 = 4_096;
@@ -47,8 +48,20 @@ struct QueryFetch {
 }
 
 #[derive(Default)]
+enum WorksheetConnection {
+    #[default]
+    Offline,
+    Active(SystemTime),
+    LostWhileIdle {
+        schema: String,
+        autocommit: bool,
+    },
+}
+
+#[derive(Default)]
 pub(super) struct Session {
     connection: Option<Connection>,
+    worksheet_connection: WorksheetConnection,
     info: SessionInfo,
     dictionary: objects::DictionaryAccess,
     object_cache: objects::ObjectCache,
@@ -119,7 +132,11 @@ impl Session {
 
     fn report(&mut self, error: Error, line: Option<usize>, emit: &impl Fn(Event)) {
         let unconfirmed = matches!(error, Error::UnconfirmedWrite(_));
-        if unconfirmed || matches!(error, Error::Lost | Error::Timeout) {
+        let already_retired = matches!(
+            self.worksheet_connection,
+            WorksheetConnection::LostWhileIdle { .. }
+        );
+        if unconfirmed || matches!(error, Error::Lost | Error::Timeout) && !already_retired {
             let prior = self.info.unconfirmed_write;
             self.retire_connection();
             self.clear_session();
@@ -220,7 +237,7 @@ impl Session {
                         start_line,
                         statistics,
                         halt_on_error,
-                        allow_substitution: true,
+                        worksheet: true,
                     },
                     cancel,
                     emit,
@@ -324,7 +341,7 @@ impl Session {
                         start_line: 1,
                         statistics,
                         halt_on_error: true,
-                        allow_substitution: false,
+                        worksheet: false,
                     },
                     cancel,
                     emit,
@@ -384,16 +401,20 @@ impl Session {
             ));
         }
         self.ensure_close_slot()?;
+        let candidate = self.open_last_login(cancel)?;
+        check_cancel(cancel)?;
+        self.activate(candidate, emit);
+        Ok(())
+    }
+
+    fn open_last_login(&self, cancel: &AtomicBool) -> Result<connect::Candidate> {
         let request = self
             .last_connection
             .lock()
             .ok()
             .and_then(|request| request.clone())
             .ok_or_else(|| Error::Input("Open a connection before reconnecting.".into()))?;
-        let candidate = connect::Candidate::open(&request, cancel)?;
-        check_cancel(cancel)?;
-        self.activate(candidate, emit);
-        Ok(())
+        connect::Candidate::open(&request, cancel)
     }
 
     fn activate(&mut self, candidate: connect::Candidate, emit: &impl Fn(Event)) {
@@ -401,6 +422,7 @@ impl Session {
         self.retire_connection();
         self.clear_session();
         self.connection = Some(candidate.connection);
+        self.worksheet_connection = WorksheetConnection::Active(SystemTime::now());
         self.login_user = candidate.login_user;
         self.instance_name = candidate.instance_name;
         self.info = candidate.info;
@@ -454,6 +476,7 @@ impl Session {
         self.cursors.clear();
         self.lobs.clear();
         self.connection.take();
+        self.worksheet_connection = WorksheetConnection::Offline;
         self.info = SessionInfo::default();
         self.dictionary = objects::DictionaryAccess::default();
         self.object_cache.clear();
@@ -511,6 +534,56 @@ impl Session {
         Ok(())
     }
 
+    fn prepare_worksheet_connection(
+        &mut self,
+        cancel: &AtomicBool,
+        emit: &impl Fn(Event),
+    ) -> Result<()> {
+        if let WorksheetConnection::Active(last_call) = self.worksheet_connection {
+            // Wall time includes time spent asleep, even if the platform pauses Instant.
+            let recent = last_call
+                .elapsed()
+                .is_ok_and(|elapsed| elapsed < WORKSHEET_IDLE);
+            if recent || self.info.pending_transaction || self.info.unconfirmed_write {
+                return Ok(());
+            }
+            match connect::probe(self.connection()?) {
+                Ok(()) => {
+                    self.worksheet_connection = WorksheetConnection::Active(SystemTime::now());
+                    return Ok(());
+                }
+                Err(Error::Lost | Error::Timeout) => {
+                    let schema = std::mem::take(&mut self.info.schema);
+                    let autocommit = self.info.autocommit;
+                    self.retire_connection();
+                    self.clear_session();
+                    self.worksheet_connection =
+                        WorksheetConnection::LostWhileIdle { schema, autocommit };
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        if let WorksheetConnection::LostWhileIdle { schema, autocommit } =
+            &self.worksheet_connection
+        {
+            emit(Event::Status(self.info()));
+            check_cancel(cancel)?;
+            emit(Event::RestoringConnection);
+            let mut candidate = self.open_last_login(cancel)?;
+            check_cancel(cancel)?;
+            if candidate.info.schema != *schema {
+                self.worksheet_connection = WorksheetConnection::Offline;
+                return Err(Error::Input(
+                    "The new Oracle session has a different current schema. Reconnect explicitly before running the worksheet.".into(),
+                ));
+            }
+            candidate.info.autocommit = *autocommit;
+            self.activate(candidate, emit);
+            emit(Event::Status(self.info()));
+        }
+        Ok(())
+    }
+
     fn run_script(
         &mut self,
         run: ScriptRun<'_>,
@@ -519,7 +592,7 @@ impl Session {
         ask: &impl Fn(&str, usize) -> Result<String>,
         ask_connection: &impl Fn(usize) -> Result<ConnectionReply>,
     ) {
-        if run.allow_substitution {
+        if run.worksheet {
             self.reset_connection_defines();
         }
         let mut statements = script::statements(run.source).peekable();
@@ -527,23 +600,31 @@ impl Session {
             emit(Event::Output("No statement to execute.".into()));
             return;
         }
-        let generation = self.connection_generation;
-        let before = run.statistics.then(|| {
-            self.connection
-                .as_ref()
-                .ok_or(Error::Offline)
-                .and_then(|connection| self.statistics.begin(connection, cancel))
-        });
+        let initial_generation = self.connection_generation;
+        let mut first_sql = true;
+        let mut sample = None;
         for statement in statements {
             let line = run.start_line + statement.line - 1;
+            let sends_sql = matches!(statement.command, Command::Sql | Command::Execute);
+            let same_session = self.connection_generation == initial_generation;
+            if first_sql
+                && sends_sql
+                && run.worksheet
+                && same_session
+                && let Err(error) = check_cancel(cancel)
+                    .and_then(|()| self.prepare_worksheet_connection(cancel, emit))
+            {
+                self.report(error, Some(line), emit);
+                break;
+            }
             let result = check_cancel(cancel).and_then(|()| {
-                if !run.allow_substitution && statement.command != Command::Sql {
+                if !run.worksheet && statement.command != Command::Sql {
                     return Err(Error::Input(
                         "Object administration accepts Oracle SQL statements only.".into(),
                     ));
                 }
                 let source = statement.text(run.source);
-                let expanded = if run.allow_substitution
+                let expanded = if run.worksheet
                     && self.substitution.unwrap_or_default()
                     && !matches!(
                         statement.command,
@@ -564,14 +645,30 @@ impl Session {
                     let request = ask_connection(line)?;
                     return self.connect(request, cancel, emit);
                 }
-                self.run_statement(
+                if first_sql && sends_sql {
+                    first_sql = false;
+                    if run.statistics
+                        && same_session
+                        && let Some(connection) = &self.connection
+                    {
+                        sample = Some((
+                            self.connection_generation,
+                            self.statistics.begin(connection, cancel),
+                        ));
+                    }
+                }
+                let result = self.run_statement(
                     statement.command,
                     &expanded,
                     source,
                     run.fetch,
                     cancel,
                     emit,
-                )
+                );
+                if sends_sql && self.connection.is_some() {
+                    self.worksheet_connection = WorksheetConnection::Active(SystemTime::now());
+                }
+                result
             });
             if let Err(error) = result {
                 let recoverable = matches!(error, Error::Database { .. } | Error::Input(_));
@@ -581,9 +678,9 @@ impl Session {
                 }
             }
         }
-        if generation == self.connection_generation
+        if let (Some((generation, before)), Some(connection)) = (sample, &self.connection)
+            && generation == self.connection_generation
             && check_cancel(cancel).is_ok()
-            && let (Some(before), Some(connection)) = (before, &self.connection)
         {
             match before.and_then(|before| self.statistics.finish(connection, cancel, &before)) {
                 Ok(grid) => emit(Event::Statistics(grid)),
@@ -1288,7 +1385,7 @@ struct ScriptRun<'a> {
     start_line: usize,
     statistics: bool,
     halt_on_error: bool,
-    allow_substitution: bool,
+    worksheet: bool,
 }
 
 fn query_batch_size(page_rows: usize) -> u32 {

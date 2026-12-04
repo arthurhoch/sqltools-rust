@@ -35,6 +35,7 @@ use std::mem;
 use std::net::SocketAddr;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::bind_params::BindParameters;
 use crate::config::Address;
@@ -581,7 +582,7 @@ impl Client {
     pub(crate) fn close(&mut self) -> Result<(), Error> {
         const MAX_CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
         let timeout = self.get_call_timeout()?.unwrap_or(MAX_CLOSE_WAIT).min(MAX_CLOSE_WAIT);
-        self.transport.begin_close(timeout);
+        self.transport.set_deadline(Some(Instant::now() + timeout));
         self.dbobject_type_cache.clear();
         let result = self.end_request()
             .and_then(|()| self.process_message(&mut LogoffMessage::new()))
@@ -924,10 +925,22 @@ impl Client {
         }
     }
 
-    /// Commits any pending transaction.
+    /// Pings the database.
     pub(crate) fn ping(&mut self) -> Result<(), Error> {
         self.process_message(&mut PingMessage::new())?;
         Ok(())
+    }
+
+    /// Gives both the probe and protocol recovery a single deadline.
+    pub(crate) fn ping_with_deadline(&mut self, timeout: Duration) -> Result<(), Error> {
+        let original_timeout = self.get_call_timeout()?;
+        let timeout = original_timeout.map_or(timeout, |original| original.min(timeout));
+        let deadline = Instant::now() + timeout;
+        self.transport.set_deadline(Some(deadline));
+        let result = self.ping();
+        self.transport.set_deadline(None);
+        let restore_timeout = self.set_call_timeout(original_timeout);
+        result.and(restore_timeout)
     }
 
     /// Runs activities after the auth message has been processed. The auth

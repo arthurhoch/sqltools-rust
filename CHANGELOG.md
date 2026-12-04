@@ -7,6 +7,8 @@
 - Foreign-key connectors attach to the corresponding columns and show cardinality. The inspector shows each named constraint and the ordered column mappings for composite keys.
 - Read foreign-key metadata without joining the Oracle dictionary views, reducing catalog load time for dense schemas.
 - Table outlines stay visible over the last column row. Separate connectors sharing a column keep their cardinality markers attached.
+- Saved connections use wider columns and full-row selection with an arrow cursor. Session options line up vertically, and the connection method shows the fields it needs.
+- The worksheet checks idle Oracle sessions before sending SQL. If the connection has stopped responding, it can restore the session and send the pending query once. An open transaction still requires explicit handling.
 
 ## 0.4.3
 

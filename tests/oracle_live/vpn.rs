@@ -55,6 +55,7 @@ impl Relay {
                         forward(&server, &client, Some(&route.discard_replies));
                     });
                     route.sockets.lock().unwrap().take();
+                    route.discard_replies.store(false, Ordering::Release);
                 }
                 Ok(())
             })
@@ -121,6 +122,72 @@ fn forward(mut from: &TcpStream, mut to: &TcpStream, discard: Option<&AtomicBool
         }
         let _ = to.shutdown(Shutdown::Write);
     });
+}
+
+#[test]
+#[ignore = "requires a disposable Oracle Free database"]
+fn worksheet_restores_a_silent_idle_connection_before_sending_sql() -> Result<(), Box<dyn Error>> {
+    let mut credentials = fixture_credentials()?;
+    let relay = Relay::start(credentials.profile.port)?;
+    credentials.profile.port = relay.port;
+    let worker = Worker::start(|| {})?;
+    invoke(
+        &worker,
+        Task::Connect {
+            credentials,
+            timeout: 15,
+            connect_timeout: 5,
+            dbms_output: false,
+        },
+    )?;
+    run(&worker, "SET AUTOCOMMIT ON", 1)?;
+    let query = "SELECT SYS_CONTEXT('USERENV', 'SESSIONID') FROM SYS.DUAL";
+    let before = run(&worker, query, 1)?;
+    let generation = status(&before)?.generation;
+    thread::sleep(Duration::from_secs(6));
+    let slow_call = run(&worker, "BEGIN SYS.DBMS_SESSION.SLEEP(1); END;\n/", 1)?;
+    assert_eq!(status(&slow_call)?.generation, generation);
+    relay.route.discard_replies.store(true, Ordering::Release);
+    thread::sleep(Duration::from_secs(6));
+
+    let started = Instant::now();
+    assert!(worker.submit(worksheet(query, 1, 1), 1));
+    let (_, offline) = worker.events.recv_timeout(Duration::from_millis(1600))?;
+    assert!(matches!(offline, Event::Status(info) if info.connection.is_none()));
+    assert!(matches!(
+        worker.events.recv_timeout(Duration::from_secs(1))?.1,
+        Event::RestoringConnection
+    ));
+    let events = collect(&worker)?;
+    let elapsed = started.elapsed();
+    assert!(elapsed < Duration::from_secs(8));
+    eprintln!("Idle Oracle recovery and query took {elapsed:?}");
+    let [Event::Output(_), Event::Status(online), results @ ..] = events.as_slice() else {
+        return Err("The worker did not report a restored connection before executing".into());
+    };
+    assert!(online.connection.is_some() && online.generation != generation && online.autocommit);
+    assert_eq!(
+        results
+            .iter()
+            .filter(|event| matches!(event, Event::QueryResult { .. }))
+            .count(),
+        1
+    );
+    assert!(grid(&before)?.rows[0][0] != grid(&events)?.rows[0][0]);
+
+    run(&worker, "ALTER SESSION SET CURRENT_SCHEMA = SYS", 1)?;
+    relay.route.discard_replies.store(true, Ordering::Release);
+    thread::sleep(Duration::from_secs(6));
+    let error = run(&worker, query, 1)
+        .err()
+        .ok_or("The worksheet ran in a different schema")?;
+    assert!(error.to_string().contains("different current schema"));
+    assert!(
+        status(&invoke(&worker, Task::SetSubstitution(false))?)?
+            .connection
+            .is_none()
+    );
+    Ok(())
 }
 
 #[test]
@@ -222,6 +289,7 @@ fn vpn_recovery_and_progressive_page_at_120_ms() -> Result<(), Box<dyn Error>> {
             assert!(error.to_string().contains("previous write"));
             assert!(status(&invoke(&client, Task::SetSubstitution(false))?)?.unconfirmed_write);
             let start = relay.restore();
+            assert!(run(&client, &count, 1).is_err());
             let reconnected = invoke(&client, Task::Reconnect)?;
             assert!(reconnected.iter().any(|e| matches!(e, Event::Output(text) if text.contains("previous write is unconfirmed"))));
             let login = start.elapsed();

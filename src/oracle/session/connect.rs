@@ -22,7 +22,12 @@ pub(super) struct Candidate {
 
 const MAX_CONNECT_ATTEMPTS: usize = 3;
 const CANCEL_POLL: Duration = Duration::from_millis(25);
+const PROBE_TIMEOUT: Duration = Duration::from_millis(750);
 static CONNECT_ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
+
+pub(super) fn probe(connection: &Connection) -> Result<()> {
+    Ok(connection.ping_with_deadline(PROBE_TIMEOUT)?)
+}
 
 struct ConnectPermit;
 

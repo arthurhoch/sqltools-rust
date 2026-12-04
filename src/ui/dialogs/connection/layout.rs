@@ -40,6 +40,10 @@ impl DialogLayout {
             vec2(width, height * 1.625),
         )
     }
+
+    pub(super) fn profile_area(self, body: Rect) -> Rect {
+        self.rect(body, 7.0, 8.0, 306.0, 215.0)
+    }
 }
 
 pub(super) fn profile_table(
@@ -51,7 +55,9 @@ pub(super) fn profile_table(
     selected: Option<&str>,
 ) -> Option<(usize, bool)> {
     use egui_extras::{Column, TableBuilder};
-    let area = layout.rect(body, 7.0, 6.0, 306.0, 217.0);
+    const HEADER_HEIGHT: f32 = 25.0;
+    const ROW_HEIGHT: f32 = 26.0;
+    let area = layout.profile_area(body);
     let focus = ui.interact(
         area,
         ui.make_persistent_id("oracle-profile-table-focus"),
@@ -75,12 +81,6 @@ pub(super) fn profile_table(
     } else {
         None
     };
-    let mut list = ui.new_child(
-        UiBuilder::new()
-            .id_salt("oracle-profile-list")
-            .max_rect(area),
-    );
-    list.set_clip_rect(ui.clip_rect().intersect(area));
     ui.painter().rect(
         area,
         0.0,
@@ -88,64 +88,109 @@ pub(super) fn profile_table(
         ui.visuals().window_stroke,
         egui::StrokeKind::Inside,
     );
-    let height = (area.height() - 20.0).max(18.0);
+    let table_area = area.shrink(1.0);
+    let mut list = ui.new_child(
+        UiBuilder::new()
+            .id_salt("oracle-profile-list")
+            .max_rect(table_area)
+            .layout(egui::Layout::top_down(Align::Min)),
+    );
+    list.set_clip_rect(ui.clip_rect().intersect(table_area));
+    list.spacing_mut().item_spacing = vec2(0.0, 0.0);
+    let details = table_area.width() >= 410.0;
+    let width = table_area.width() - list.spacing().scroll.allocated_width();
+    let (count_width, last_width) = (45.0, 104.0);
+    let primary_width = if details {
+        width - count_width - last_width
+    } else {
+        width
+    };
+    let header = Rect::from_min_size(table_area.min, vec2(table_area.width(), HEADER_HEIGHT));
+    list.painter()
+        .rect_filled(header, 0.0, list.visuals().faint_bg_color);
+    list.painter().line_segment(
+        [header.left_bottom(), header.right_bottom()],
+        list.visuals().window_stroke,
+    );
+    let height = table_area.height() - HEADER_HEIGHT;
     let mut table = TableBuilder::new(&mut list)
-        .resizable(true)
+        .id_salt("saved-profiles")
         .sense(egui::Sense::CLICK)
-        .column(Column::initial(area.width() * 0.23).clip(true))
-        .column(Column::initial(area.width() * 0.18).clip(true))
-        .column(Column::initial(area.width() * 0.21).clip(true))
-        .column(Column::initial(area.width() * 0.10).clip(true))
+        .striped(true)
+        .cell_layout(egui::Layout::left_to_right(Align::Center))
+        .column(Column::exact(primary_width * 0.27))
+        .column(Column::exact(primary_width * 0.27))
         .column(Column::remainder().clip(true))
         .min_scrolled_height(height)
         .max_scroll_height(height);
+    let headings = ["Tag", "User", "Destination", "Count", "Last usage"];
+    let column_count = if details { headings.len() } else { 3 };
+    if details {
+        table = table
+            .column(Column::exact(count_width))
+            .column(Column::exact(last_width));
+    }
     if let Some((index, false)) = chosen {
         table = table.scroll_to_row(index, None);
     }
     table
-        .header(19.0, |mut header| {
-            for column in ["Tag", "User", "Alias", "Count", "Last usage"] {
+        .header(HEADER_HEIGHT, |mut header| {
+            for &column in &headings[..column_count] {
                 header.col(|ui| {
-                    ui.label(column);
+                    ui.add_space(8.0);
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(column).strong()).selectable(false),
+                    );
                 });
             }
         })
         .body(|body| {
-            body.rows(18.0, profiles.len(), |mut row| {
+            body.rows(ROW_HEIGHT, profiles.len(), |mut row| {
                 let index = row.index();
                 let profile = &profiles[index];
-                let alias = if profile.target == Target::Tns {
-                    profile.database.clone()
-                } else {
-                    format!("{}:{}", profile.database, profile.host)
+                let destination = match profile.target {
+                    Target::Tns if profile.database.trim_start().starts_with('(') => {
+                        "TNS descriptor".into()
+                    }
+                    Target::Tns => profile.database.clone(),
+                    _ if profile.port == 1521 => format!("{} @ {}", profile.database, profile.host),
+                    _ => format!("{} @ {}:{}", profile.database, profile.host, profile.port),
                 };
                 let usage = activity.get(&profile.name);
-                let count = usage
-                    .map(|usage| usage.count.to_string())
-                    .unwrap_or_default();
-                let last = usage.map_or("", |usage| {
+                let count = usage.map_or_else(|| "0".into(), |usage| usage.count.to_string());
+                let last = usage.map_or("—", |usage| {
                     usage.last_used.get(..16).unwrap_or(&usage.last_used)
                 });
                 row.set_selected(selected == Some(&profile.name));
-                for field in [
+                let fields = [
                     profile.name.as_str(),
                     &profile.username,
-                    &alias,
+                    &destination,
                     &count,
                     last,
-                ] {
+                ];
+                for field in &fields[..column_count] {
                     row.col(|ui| {
-                        ui.add(egui::Label::new(field).truncate())
-                            .on_hover_text(field);
+                        ui.add_space(8.0);
+                        ui.add(egui::Label::new(*field).truncate().selectable(false));
                     });
                 }
                 let response = row.response();
-                if response.clicked() {
+                if response.clicked() || response.double_clicked() {
                     focus.request_focus();
                     chosen = Some((index, response.double_clicked()));
                 }
             });
         });
+    if profiles.is_empty() {
+        let empty = Rect::from_min_max(pos2(area.left() + 9.0, header.bottom() + 8.0), area.max);
+        ui.put(
+            empty,
+            egui::Label::new("No saved connections. Select New to add one.")
+                .selectable(false)
+                .wrap(),
+        );
+    }
     if focus.has_focus() {
         ui.painter().rect_stroke(
             area,
@@ -198,13 +243,13 @@ pub(super) fn form(
     allow_busy_login: bool,
 ) -> Option<Click> {
     let mut action = None;
-    let field = |top| layout.rect(body, 365.0, top, 101.0, 12.0);
+    let field = |top| layout.rect(body, 365.0, top, 113.0, 12.0);
     let tag = text_field(ui, field(8.0), "Tag:", &mut dialog.profile.name, true);
-    let user = text_field(ui, field(27.0), "User:", &mut dialog.profile.username, true);
+    let user = text_field(ui, field(24.0), "User:", &mut dialog.profile.username, true);
     let mut submit = tag.lost_focus() || user.lost_focus();
     // Keep later tab stops stable when the password and Show controls change.
     ui.scope(|ui| {
-        let mut password_rect = field(43.0);
+        let mut password_rect = field(40.0);
         label(ui, password_rect, "Password:");
         let can_reveal = saved || !dialog.password.is_empty();
         if can_reveal {
@@ -240,7 +285,7 @@ pub(super) fn form(
         if can_reveal {
             let show_rect = Rect::from_min_max(
                 pos2(password_rect.right() + 3.0, password_rect.top()),
-                field(43.0).max,
+                field(40.0).max,
             );
             if ui
                 .put(
@@ -257,7 +302,7 @@ pub(super) fn form(
             }
         }
     });
-    let copy_password = layout.rect(body, 322.0, 58.0, 73.0, 13.0);
+    let copy_password = layout.rect(body, 322.0, 56.0, 73.0, 13.0);
     ui.add_enabled_ui(dialog.revealed.is_some(), |ui| {
         if ui
             .put(copy_password, egui::Button::new("Copy password"))
@@ -266,7 +311,7 @@ pub(super) fn form(
             action = Some(Click::CopyPassword);
         }
     });
-    let copy_sqlplus = layout.rect(body, 399.0, 58.0, 79.0, 13.0);
+    let copy_sqlplus = layout.rect(body, 399.0, 56.0, 79.0, 13.0);
     ui.add_enabled_ui(dialog.candidate().is_some(), |ui| {
         let hint = if dialog.revealed.is_some() {
             "Copy a CONNECT command for the SQL*Plus prompt, including the visible password when supported."
@@ -277,41 +322,47 @@ pub(super) fn form(
             action = Some(Click::CopySqlPlus);
         }
     });
-    let mut direct = dialog.profile.target != Target::Tns;
-    submit |= text_field(ui, field(75.0), "TNS:", &mut dialog.tns, !direct).lost_focus();
-    if checkbox(ui, field(92.0), &mut direct, "Bypass tnsnames.ora") {
-        dialog.profile.target = if direct { Target::Service } else { Target::Tns };
+    let previous_target = dialog.profile.target;
+    let method = field(77.0);
+    label(ui, method, "Connect by:");
+    ui.scope_builder(UiBuilder::new().max_rect(method), |ui| {
+        egui::ComboBox::from_id_salt("oracle-connection-target")
+            .width(method.width())
+            .selected_text(target_label(dialog.profile.target))
+            .show_ui(ui, |ui| {
+                for target in [Target::Tns, Target::Service, Target::Sid] {
+                    ui.selectable_value(&mut dialog.profile.target, target, target_label(target));
+                }
+            });
+    });
+    if dialog.profile.target != previous_target {
         dialog.revealed = None;
     }
-    submit |= text_field(ui, field(105.0), "Host:", &mut dialog.profile.host, direct).lost_focus();
-    submit |= text_field(ui, field(121.0), "TCP Port:", &mut dialog.port, direct).lost_focus();
-    let service = dialog.profile.target == Target::Service;
-    submit |= text_field(
-        ui,
-        field(137.0),
-        if service { "Service:" } else { "SID:" },
-        &mut dialog.direct_database,
-        direct,
-    )
-    .lost_focus();
-    let mut use_service = service;
-    ui.add_enabled_ui(direct, |ui| {
-        if checkbox(
-            ui,
-            field(153.0),
-            &mut use_service,
-            "Use Service instead of SID",
-        ) {
-            dialog.profile.target = if use_service {
-                Target::Service
-            } else {
-                Target::Sid
-            };
-            dialog.revealed = None;
+    match dialog.profile.target {
+        Target::Tns => {
+            submit |= text_field(ui, field(93.0), "TNS alias:", &mut dialog.tns, true).lost_focus();
         }
-    });
-    label(ui, field(167.0), "Mode:");
-    let rect = field(167.0);
+        target => {
+            submit |=
+                text_field(ui, field(93.0), "Host:", &mut dialog.profile.host, true).lost_focus();
+            submit |=
+                text_field(ui, field(109.0), "TCP Port:", &mut dialog.port, true).lost_focus();
+            submit |= text_field(
+                ui,
+                field(125.0),
+                if target == Target::Service {
+                    "Service:"
+                } else {
+                    "SID:"
+                },
+                &mut dialog.direct_database,
+                true,
+            )
+            .lost_focus();
+        }
+    }
+    label(ui, field(142.0), "Mode:");
+    let rect = field(142.0);
     ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
         egui::ComboBox::from_id_salt("oracle-connection-mode")
             .width(rect.width())
@@ -322,19 +373,14 @@ pub(super) fn form(
                 }
             });
     });
+    checkbox(ui, field(161.0), &mut dialog.profile.read_only, "Read Only");
     checkbox(
         ui,
-        layout.rect(body, 322.0, 183.0, 73.0, 12.0),
-        &mut dialog.profile.read_only,
-        "Read Only",
-    );
-    checkbox(
-        ui,
-        layout.rect(body, 399.0, 183.0, 79.0, 12.0),
+        field(175.0),
         &mut dialog.profile.autocommit,
         "Autocommit",
     );
-    if checkbox(ui, field(195.0), &mut dialog.remember, "Save password") {
+    if checkbox(ui, field(189.0), &mut dialog.remember, "Save password") {
         dialog.revealed = None;
     }
     let candidate = dialog.candidate();
@@ -447,5 +493,13 @@ fn role_label(role: Role) -> &'static str {
         Role::Normal => "Normal",
         Role::Sysdba => "SYSDBA",
         Role::Sysoper => "SYSOPER",
+    }
+}
+
+fn target_label(target: Target) -> &'static str {
+    match target {
+        Target::Tns => "TNS alias",
+        Target::Service => "Service name",
+        Target::Sid => "SID",
     }
 }

@@ -206,6 +206,11 @@ impl Connection {
         self.get_impl()?.ping()
     }
 
+    /// Pings the database with one time budget for the probe and protocol recovery.
+    pub fn ping_with_deadline(&self, timeout: std::time::Duration) -> Result<(), Error> {
+        self.get_impl()?.ping_with_deadline(timeout)
+    }
+
     /// Executes a query against the database.
     pub fn query(
         &self,
