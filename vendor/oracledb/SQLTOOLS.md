@@ -20,3 +20,7 @@ The option applies to one execution for both new and cached statements.
 
 Character LOB reads preserve a UTF-16 surrogate pair when an Oracle read
 ends between its two code units.
+
+Physical connection teardown gives rollback and logoff a shared deadline of
+three seconds or the configured call timeout, whichever is shorter. It releases
+the transport even when Oracle does not confirm the teardown.

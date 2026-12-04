@@ -579,11 +579,15 @@ impl Client {
 
     /// Closes the connection to the database.
     pub(crate) fn close(&mut self) -> Result<(), Error> {
+        const MAX_CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+        let timeout = self.get_call_timeout()?.unwrap_or(MAX_CLOSE_WAIT).min(MAX_CLOSE_WAIT);
+        self.transport.begin_close(timeout);
         self.dbobject_type_cache.clear();
-        self.end_request()?;
-        self.process_message(&mut LogoffMessage::new())?;
-        self.send_message(&mut EofMessage::new())?;
-        self.transport.close()
+        let result = self.end_request()
+            .and_then(|()| self.process_message(&mut LogoffMessage::new()))
+            .and_then(|_| self.send_message(&mut EofMessage::new()));
+        let closed = self.transport.close();
+        result.and(closed)
     }
 
     /// Ensures that a statement is closed and the cursor number cleared for
@@ -735,7 +739,6 @@ impl Client {
     pub(crate) fn end_request(&mut self) -> Result<(), Error> {
         self.security_context = None;
         self.last_warning = None;
-        self.transport.set_timeout(None)?;
         if self.in_request && self.pending_session_state != 0 {
             self.in_request = false;
         }

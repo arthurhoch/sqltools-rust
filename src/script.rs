@@ -506,17 +506,35 @@ pub fn statements(source: &str) -> impl Iterator<Item = Statement> + '_ {
 }
 
 pub fn at_cursor(source: &str, byte: usize) -> Option<Statement> {
+    let (statement, _) = find_statement(&mut statements(source), byte)?;
+    Some(statement)
+}
+
+pub(crate) fn step_at_cursor(source: &str, byte: usize) -> Option<(Statement, Option<usize>)> {
+    let mut statements = statements(source);
+    let (statement, next) = find_statement(&mut statements, byte)?;
+    let next_line = next.or_else(|| statements.next()).map(|next| next.line);
+    Some((statement, next_line))
+}
+
+fn find_statement(
+    statements: &mut impl Iterator<Item = Statement>,
+    byte: usize,
+) -> Option<(Statement, Option<Statement>)> {
     let mut previous = None;
-    for statement in statements(source) {
+    for statement in statements {
         if statement.bytes.start > byte {
-            return previous.or(Some(statement));
+            return Some(match previous {
+                Some(previous) => (previous, Some(statement)),
+                None => (statement, None),
+            });
         }
         if statement.bytes.end >= byte {
-            return Some(statement);
+            return Some((statement, None));
         }
         previous = Some(statement);
     }
-    previous
+    previous.map(|statement| (statement, None))
 }
 
 pub fn char_to_byte(text: &str, character: usize) -> usize {
@@ -588,6 +606,26 @@ pub fn outline(text: &str) -> Vec<(usize, &str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn step_finds_the_next_command_from_statements_and_gaps() {
+        let source = " -- before\nselect 1;\n\nbegin null; end;\n/\nPROMPT finished\n";
+        let statements = split(source);
+        assert_eq!(statements.len(), 3);
+        for (position, current, next_line) in [
+            (0, 0, Some(4)),
+            (statements[0].bytes.end, 0, Some(4)),
+            (source.find("begin").unwrap(), 1, Some(6)),
+            (source.find("PROMPT").unwrap(), 2, None),
+            (source.len(), 2, None),
+        ] {
+            assert_eq!(
+                step_at_cursor(source, position),
+                Some((statements[current].clone(), next_line))
+            );
+        }
+        assert_eq!(step_at_cursor("-- comment only", 0), None);
+    }
 
     #[test]
     fn splits_oracle_blocks_and_literals_without_breaking_inner_semicolons() {
