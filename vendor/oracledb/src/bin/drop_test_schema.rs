@@ -30,10 +30,7 @@
 
 extern crate oracledb;
 
-fn drop_user(
-    admin_conn: &oracledb::Connection,
-    user: &str,
-) -> Result<(), oracledb::Error> {
+fn drop_user(admin_conn: &oracledb::Connection, user: &str) -> Result<(), oracledb::Error> {
     let drop_statement = format!("drop user {user} cascade");
     match admin_conn.execute(&drop_statement, &[]) {
         Ok(_) => {

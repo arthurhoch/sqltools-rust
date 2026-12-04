@@ -46,11 +46,7 @@ impl MarkerMessage {
 }
 
 impl Message for MarkerMessage {
-    fn deserialize(
-        &mut self,
-        _client: &Client,
-        resp: &mut Response,
-    ) -> Result<(), Error> {
+    fn deserialize(&mut self, _client: &Client, resp: &mut Response) -> Result<(), Error> {
         resp.advance(2)?;
         self.marker_type = resp.read_u8()?;
         Ok(())

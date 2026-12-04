@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.7
+
+- Fixed potential bug in bind variable handling where clippy detected suspicious comparison pattern
+- Fixed clippy warning for unnested or-patterns in SQL output formatting
+- CI pipeline now passes all checks (fmt, clippy, tests, build, actionlint, cargo audit)
+
 ## 0.4.6
 
 - Schema Diagram reads Oracle metadata without joining the dictionary views. It uses the owner's views for the connected user's schema and stops as soon as it confirms a schema has no visible tables.

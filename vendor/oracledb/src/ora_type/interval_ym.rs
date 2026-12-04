@@ -68,7 +68,9 @@ impl fmt::Display for OracleIntervalYM {
 
 impl fmt::Debug for OracleIntervalYM {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.debug_tuple("OracleIntervalYM").field(&self.to_string()).finish()
+        f.debug_tuple("OracleIntervalYM")
+            .field(&self.to_string())
+            .finish()
     }
 }
 
@@ -83,20 +85,11 @@ impl FromBuf for OracleIntervalYM {
 }
 
 impl ToBuf for OracleIntervalYM {
-    fn to_buf(
-        &self,
-        buf: &mut WriteBuffer,
-        db_type: &'static DbType,
-        write_length: bool,
-    ) {
+    fn to_buf(&self, buf: &mut WriteBuffer, db_type: &'static DbType, write_length: bool) {
         if write_length {
             buf.write_u8(db_type.buffer_size_factor.try_into().unwrap());
         }
-        buf.write_u32be(
-            (self.years() as u32).wrapping_add(constants::DURATION_MID),
-        );
-        buf.write_u8(
-            (self.months() as u8).wrapping_add(constants::DURATION_OFFSET),
-        );
+        buf.write_u32be((self.years() as u32).wrapping_add(constants::DURATION_MID));
+        buf.write_u8((self.months() as u8).wrapping_add(constants::DURATION_OFFSET));
     }
 }

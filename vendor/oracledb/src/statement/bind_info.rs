@@ -59,21 +59,14 @@ impl BindInfo {
             if metadata.db_type() == desired_type {
                 matches = metadata.max_size() as usize >= desired_max_size;
             } else if !replace {
-                return Err(Error::different_types(
-                    metadata.db_type(),
-                    desired_type,
-                ));
+                return Err(Error::different_types(metadata.db_type(), desired_type));
             }
         }
 
         // set metadata for the bind variable if no match has taken place
         if !matches {
             *binds_changed = true;
-            let mut metadata = Metadata::new_scalar(
-                &self.name,
-                desired_type,
-                desired_max_size,
-            );
+            let mut metadata = Metadata::new_scalar(&self.name, desired_type, desired_max_size);
             if self.is_return_bind {
                 metadata.set_is_array(true);
             }
@@ -84,13 +77,11 @@ impl BindInfo {
 
     /// Returns whether or not the bind is an input bind.
     pub(crate) fn is_input_bind(&self) -> bool {
-        !self.is_return_bind
-            && self.bind_direction & constants::TTC_BIND_DIR_INPUT != 0
+        !self.is_return_bind && self.bind_direction & constants::TTC_BIND_DIR_INPUT != 0
     }
 
     /// Returns whether or not the bind is an output bind.
     pub(crate) fn is_output_bind(&self) -> bool {
-        self.is_return_bind
-            || self.bind_direction & constants::TTC_BIND_DIR_OUTPUT != 0
+        self.is_return_bind || self.bind_direction & constants::TTC_BIND_DIR_OUTPUT != 0
     }
 }

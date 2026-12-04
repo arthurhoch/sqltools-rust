@@ -54,7 +54,9 @@ impl WriteBuffer {
 
     /// Creates a new instance.
     pub fn new() -> Self {
-        Self { buf: Vec::<u8>::new() }
+        Self {
+            buf: Vec::<u8>::new(),
+        }
     }
 
     /// Reserves the specified number of bytes in the buffer for later use. The
@@ -94,8 +96,7 @@ impl WriteBuffer {
             self.write_u8(constants::TTC_LONG_LENGTH_INDICATOR);
             let mut remaining_data = value;
             while num_bytes > 0 {
-                let chunk_len =
-                    std::cmp::min(num_bytes, constants::TTC_CHUNK_SIZE);
+                let chunk_len = std::cmp::min(num_bytes, constants::TTC_CHUNK_SIZE);
                 self.write_ub4(chunk_len.try_into().unwrap());
                 self.buf.extend(&remaining_data[..chunk_len]);
                 remaining_data = &remaining_data[chunk_len..];
@@ -107,24 +108,12 @@ impl WriteBuffer {
 
     /// Writes the function header to the buffer.
     pub fn write_function_header(&mut self, client: &Client, fn_type: u8) {
-        self.write_rpc_header(
-            client,
-            constants::TTC_MSG_TYPE_FUNCTION,
-            fn_type,
-        );
+        self.write_rpc_header(client, constants::TTC_MSG_TYPE_FUNCTION, fn_type);
     }
 
     /// Writes the piggyback header to the buffer.
-    pub fn write_piggyback_header(
-        &mut self,
-        client: &Client,
-        piggyback_type: u8,
-    ) {
-        self.write_rpc_header(
-            client,
-            constants::TTC_MSG_TYPE_PIGGYBACK,
-            piggyback_type,
-        );
+    pub fn write_piggyback_header(&mut self, client: &Client, piggyback_type: u8) {
+        self.write_rpc_header(client, constants::TTC_MSG_TYPE_PIGGYBACK, piggyback_type);
     }
 
     /// Writes a QLocator (quasi-locator) which is used for writing values
@@ -155,18 +144,11 @@ impl WriteBuffer {
     /// Writes the RPC header to the buffer. The RPC could be a function or a
     /// piggyback. Only one function is sent in a request but many piggybacks
     /// could be sent at the same time.
-    pub fn write_rpc_header(
-        &mut self,
-        client: &Client,
-        message_type: u8,
-        rpc_type: u8,
-    ) {
+    pub fn write_rpc_header(&mut self, client: &Client, message_type: u8, rpc_type: u8) {
         self.write_u8(message_type);
         self.write_u8(rpc_type);
         self.write_u8(0); // RPC sequence number (unused)
-        if client.supports_ttc_field_version(
-            constants::TTC_FIELD_VERSION_23_1_EXT_1,
-        ) {
+        if client.supports_ttc_field_version(constants::TTC_FIELD_VERSION_23_1_EXT_1) {
             self.write_ub8(0); // token number
         }
     }
@@ -260,12 +242,7 @@ impl WriteBuffer {
 
 pub trait ToBuf {
     /// Writes the value to the buffer.
-    fn to_buf(
-        &self,
-        buf: &mut WriteBuffer,
-        db_type: &'static DbType,
-        write_length: bool,
-    );
+    fn to_buf(&self, buf: &mut WriteBuffer, db_type: &'static DbType, write_length: bool);
 
     /// Writes a null value to the buffer.
     fn to_buf_null(&self, buf: &mut WriteBuffer) {
@@ -274,12 +251,7 @@ pub trait ToBuf {
 }
 
 impl ToBuf for bool {
-    fn to_buf(
-        &self,
-        buf: &mut WriteBuffer,
-        _db_type: &'static DbType,
-        write_length: bool,
-    ) {
+    fn to_buf(&self, buf: &mut WriteBuffer, _db_type: &'static DbType, write_length: bool) {
         if *self {
             if write_length {
                 buf.write_u8(2);
@@ -296,12 +268,7 @@ impl ToBuf for bool {
 }
 
 impl ToBuf for f32 {
-    fn to_buf(
-        &self,
-        buf: &mut WriteBuffer,
-        _db_type: &'static DbType,
-        write_length: bool,
-    ) {
+    fn to_buf(&self, buf: &mut WriteBuffer, _db_type: &'static DbType, write_length: bool) {
         let mut conv_buf = self.to_be_bytes();
         if conv_buf[0] & 0x80 == 0 {
             conv_buf[0] |= 0x80;
@@ -319,12 +286,7 @@ impl ToBuf for f32 {
 }
 
 impl ToBuf for f64 {
-    fn to_buf(
-        &self,
-        buf: &mut WriteBuffer,
-        _db_type: &'static DbType,
-        write_length: bool,
-    ) {
+    fn to_buf(&self, buf: &mut WriteBuffer, _db_type: &'static DbType, write_length: bool) {
         let mut conv_buf = self.to_be_bytes();
         if conv_buf[0] & 0x80 == 0 {
             conv_buf[0] |= 0x80;
@@ -342,12 +304,7 @@ impl ToBuf for f64 {
 }
 
 impl ToBuf for String {
-    fn to_buf(
-        &self,
-        buf: &mut WriteBuffer,
-        _db_type: &'static DbType,
-        write_length: bool,
-    ) {
+    fn to_buf(&self, buf: &mut WriteBuffer, _db_type: &'static DbType, write_length: bool) {
         if write_length {
             buf.write_bytes_with_length(self.as_bytes());
         } else {
@@ -357,12 +314,7 @@ impl ToBuf for String {
 }
 
 impl ToBuf for &str {
-    fn to_buf(
-        &self,
-        buf: &mut WriteBuffer,
-        _db_type: &'static DbType,
-        write_length: bool,
-    ) {
+    fn to_buf(&self, buf: &mut WriteBuffer, _db_type: &'static DbType, write_length: bool) {
         if write_length {
             buf.write_bytes_with_length(self.as_bytes());
         } else {
@@ -372,12 +324,7 @@ impl ToBuf for &str {
 }
 
 impl ToBuf for Vec<u8> {
-    fn to_buf(
-        &self,
-        buf: &mut WriteBuffer,
-        _db_type: &'static DbType,
-        write_length: bool,
-    ) {
+    fn to_buf(&self, buf: &mut WriteBuffer, _db_type: &'static DbType, write_length: bool) {
         if write_length {
             buf.write_bytes_with_length(self);
         } else {
@@ -387,12 +334,7 @@ impl ToBuf for Vec<u8> {
 }
 
 impl ToBuf for &[u8] {
-    fn to_buf(
-        &self,
-        buf: &mut WriteBuffer,
-        _db_type: &'static DbType,
-        write_length: bool,
-    ) {
+    fn to_buf(&self, buf: &mut WriteBuffer, _db_type: &'static DbType, write_length: bool) {
         if write_length {
             buf.write_bytes_with_length(self);
         } else {
@@ -405,12 +347,7 @@ impl<T> ToBuf for Option<T>
 where
     T: ToBuf + Default,
 {
-    fn to_buf(
-        &self,
-        buf: &mut WriteBuffer,
-        db_type: &'static DbType,
-        write_length: bool,
-    ) {
+    fn to_buf(&self, buf: &mut WriteBuffer, db_type: &'static DbType, write_length: bool) {
         if let Some(value) = self {
             <T>::to_buf(value, buf, db_type, write_length);
         } else {
@@ -420,12 +357,7 @@ where
 }
 
 impl ToBuf for &'static DbType {
-    fn to_buf(
-        &self,
-        buf: &mut WriteBuffer,
-        _db_type: &'static DbType,
-        _write_length: bool,
-    ) {
+    fn to_buf(&self, buf: &mut WriteBuffer, _db_type: &'static DbType, _write_length: bool) {
         match *self {
             crate::DB_TYPE_CURSOR => {
                 buf.write_u8(1); // length of integer

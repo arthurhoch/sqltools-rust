@@ -78,7 +78,10 @@ pub(crate) struct PendingDbObject {
 impl DbCollection {
     /// Creates a new database collection.
     fn new(object_type: &Arc<DbObjectType>, values: DbRow) -> Self {
-        Self { object_type: Arc::clone(object_type), values }
+        Self {
+            object_type: Arc::clone(object_type),
+            values,
+        }
     }
 
     /// Transforms an owned DbCollection into a vector of the requested type.
@@ -98,14 +101,14 @@ impl DbCollection {
 impl DbObject {
     /// Creates a new database object.
     fn new(object_type: &Arc<DbObjectType>, data: Row) -> Self {
-        Self { object_type: Arc::clone(object_type), data }
+        Self {
+            object_type: Arc::clone(object_type),
+            data,
+        }
     }
 
     /// Returns an object attribute by name or zero-based position.
-    pub fn get<'a, T: FromDbValue<'a>>(
-        &'a self,
-        index: impl ColumnIndex,
-    ) -> Result<T, Error> {
+    pub fn get<'a, T: FromDbValue<'a>>(&'a self, index: impl ColumnIndex) -> Result<T, Error> {
         self.data.get(index)
     }
 
@@ -115,19 +118,14 @@ impl DbObject {
     }
 
     /// Transfers an object attribute to the caller, replacing it with NULL.
-    pub fn take<'a, T: FromDbValue<'a>>(
-        &'a mut self,
-        index: impl ColumnIndex,
-    ) -> Result<T, Error> {
+    pub fn take<'a, T: FromDbValue<'a>>(&'a mut self, index: impl ColumnIndex) -> Result<T, Error> {
         self.data.take(index)
     }
 }
 
 impl PendingDbObject {
     /// Reads the TTC envelope and retains the packed image.
-    pub(crate) fn from_response(
-        resp: &mut Response,
-    ) -> Result<Option<Self>, Error> {
+    pub(crate) fn from_response(resp: &mut Response) -> Result<Option<Self>, Error> {
         let _type_oid = resp.read_bytes_with_double_length()?;
         let _instance_oid = resp.read_bytes_with_double_length()?;
         let _snapshot = resp.read_bytes_with_double_length()?;
@@ -152,9 +150,7 @@ impl PendingDbObject {
     ) -> Result<DbValue, Error> {
         let mut buf = DbObjectReadBuffer::new(&self.bytes, client, client_ref);
         match buf.decode_image(object_type)? {
-            DbObjectOrCollection::DbCollection(coll) => {
-                Ok(DbValue::DbCollection(coll))
-            }
+            DbObjectOrCollection::DbCollection(coll) => Ok(DbValue::DbCollection(coll)),
             DbObjectOrCollection::DbObject(obj) => Ok(DbValue::DbObject(obj)),
         }
     }
@@ -226,7 +222,10 @@ impl DbObjectReadBuffer<'_> {
                 &Arc::new(object_type.attributes().to_vec()),
                 DbRow::new(values),
             );
-            Ok(DbObjectOrCollection::DbObject(DbObject::new(object_type, row)))
+            Ok(DbObjectOrCollection::DbObject(DbObject::new(
+                object_type,
+                row,
+            )))
         }
     }
 
@@ -265,32 +264,23 @@ impl DbObjectReadBuffer<'_> {
             let child_object_type = metadata
                 .object_type()?
                 .ok_or_else(Error::db_object_type_unavailable)?;
-            let has_image = object_type.is_collection()
-                || child_object_type.is_collection();
+            let has_image = object_type.is_collection() || child_object_type.is_collection();
             if marker == TTC_OBJ_ATOMIC_NULL
-                || (has_image
-                    && marker == constants::TTC_NULL_LENGTH_INDICATOR)
+                || (has_image && marker == constants::TTC_NULL_LENGTH_INDICATOR)
             {
                 self.buf.read_u8()?;
                 return Ok(None);
             }
             let result = if has_image {
-                let mut child_buf = DbObjectReadBuffer::new(
-                    self.read_bytes_with_length()?,
-                    client,
-                    client_ref,
-                );
+                let mut child_buf =
+                    DbObjectReadBuffer::new(self.read_bytes_with_length()?, client, client_ref);
                 child_buf.decode_image(&child_object_type)?
             } else {
                 self.decode_body(&child_object_type)?
             };
             return match result {
-                DbObjectOrCollection::DbCollection(coll) => {
-                    Ok(Some(DbValue::DbCollection(coll)))
-                }
-                DbObjectOrCollection::DbObject(obj) => {
-                    Ok(Some(DbValue::DbObject(obj)))
-                }
+                DbObjectOrCollection::DbCollection(coll) => Ok(Some(DbValue::DbCollection(coll))),
+                DbObjectOrCollection::DbObject(obj) => Ok(Some(DbValue::DbObject(obj))),
             };
         }
         if marker == 0 || marker == constants::TTC_NULL_LENGTH_INDICATOR {
@@ -312,9 +302,7 @@ impl DbObjectReadBuffer<'_> {
                     }
                 };
                 let value = match charset {
-                    crate::constants::CHARSET_ID_UTF8 => {
-                        String::from_utf8(bytes.to_vec())?
-                    }
+                    crate::constants::CHARSET_ID_UTF8 => String::from_utf8(bytes.to_vec())?,
                     crate::constants::CHARSET_ID_UTF16 => {
                         crate::utils::utf16be_bytes_to_string(bytes)?
                     }
@@ -327,20 +315,13 @@ impl DbObjectReadBuffer<'_> {
                 DbValue::String(value)
             }
             crate::DB_TYPE_RAW => DbValue::Bytes(bytes.to_vec()),
-            crate::DB_TYPE_NUMBER => {
-                DbValue::Number(crate::OracleNumber::from_buf(bytes))
-            }
+            crate::DB_TYPE_NUMBER => DbValue::Number(crate::OracleNumber::from_buf(bytes)),
             crate::DB_TYPE_BINARY_INTEGER => {
-                let value =
-                    i32::from_be_bytes(bytes.to_vec().try_into().unwrap());
+                let value = i32::from_be_bytes(bytes.to_vec().try_into().unwrap());
                 DbValue::Number(value.to_string().parse()?)
             }
-            crate::DB_TYPE_BINARY_FLOAT => {
-                DbValue::BinaryFloat(f32::from_buf(bytes))
-            }
-            crate::DB_TYPE_BINARY_DOUBLE => {
-                DbValue::BinaryDouble(f64::from_buf(bytes))
-            }
+            crate::DB_TYPE_BINARY_FLOAT => DbValue::BinaryFloat(f32::from_buf(bytes)),
+            crate::DB_TYPE_BINARY_DOUBLE => DbValue::BinaryDouble(f64::from_buf(bytes)),
             crate::DB_TYPE_BOOLEAN => DbValue::Boolean(bool::from_buf(bytes)),
             crate::DB_TYPE_INTERVAL_DS => {
                 DbValue::IntervalDS(crate::OracleIntervalDS::from_buf(bytes))
@@ -407,29 +388,16 @@ impl DbObjectReadBuffer<'_> {
 }
 
 /// Validates the encoded length of a scalar object value.
-fn validate_scalar_length(
-    typ: &'static crate::DbType,
-    length: usize,
-) -> Result<(), Error> {
+fn validate_scalar_length(typ: &'static crate::DbType, length: usize) -> Result<(), Error> {
     use crate::constants;
 
     let expected = match typ {
-        crate::DB_TYPE_BINARY_FLOAT => {
-            Some(constants::ORA_TYPE_SIZE_BINARY_FLOAT)
-        }
-        crate::DB_TYPE_BINARY_INTEGER => {
-            Some(constants::ORA_TYPE_SIZE_BINARY_INTEGER)
-        }
+        crate::DB_TYPE_BINARY_FLOAT => Some(constants::ORA_TYPE_SIZE_BINARY_FLOAT),
+        crate::DB_TYPE_BINARY_INTEGER => Some(constants::ORA_TYPE_SIZE_BINARY_INTEGER),
         crate::DB_TYPE_BOOLEAN => Some(constants::ORA_TYPE_SIZE_BOOLEAN),
-        crate::DB_TYPE_BINARY_DOUBLE => {
-            Some(constants::ORA_TYPE_SIZE_BINARY_DOUBLE)
-        }
-        crate::DB_TYPE_INTERVAL_DS => {
-            Some(constants::ORA_TYPE_SIZE_INTERVAL_DS)
-        }
-        crate::DB_TYPE_INTERVAL_YM => {
-            Some(constants::ORA_TYPE_SIZE_INTERVAL_YM)
-        }
+        crate::DB_TYPE_BINARY_DOUBLE => Some(constants::ORA_TYPE_SIZE_BINARY_DOUBLE),
+        crate::DB_TYPE_INTERVAL_DS => Some(constants::ORA_TYPE_SIZE_INTERVAL_DS),
+        crate::DB_TYPE_INTERVAL_YM => Some(constants::ORA_TYPE_SIZE_INTERVAL_YM),
         _ => None,
     };
     let valid_date_length = matches!(

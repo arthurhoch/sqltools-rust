@@ -45,9 +45,7 @@ pub(crate) struct DbObjectTypeIdentity {
 impl DbObjectTypeIdentity {
     /// Reports whether the identity refers to the built-in XML type.
     pub(crate) fn is_xmltype(&self) -> bool {
-        self.schema == "SYS"
-            && self.package_name.is_none()
-            && self.name == "XMLTYPE"
+        self.schema == "SYS" && self.package_name.is_none() && self.name == "XMLTYPE"
     }
 
     /// Returns a quoted name suitable for database type discovery.
@@ -100,14 +98,18 @@ pub(super) struct DbObjectTypeBody {
 impl fmt::Debug for DbObjectType {
     /// Formats the identity without traversing nested metadata.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("DbObjectType").field("fqn", &self.fqn()).finish()
+        f.debug_struct("DbObjectType")
+            .field("fqn", &self.fqn())
+            .finish()
     }
 }
 
 impl DbObjectType {
     /// Returns the body completed before the public handle is returned.
     fn body(&self) -> &DbObjectTypeBody {
-        self.body.get().expect("get_type completes all reachable metadata")
+        self.body
+            .get()
+            .expect("get_type completes all reachable metadata")
     }
 
     /// Reports whether discovery has populated this type's own metadata.
@@ -127,7 +129,10 @@ impl DbObjectType {
 
     /// Creates an identity whose body will be populated during discovery.
     pub(super) fn new_internal(identity: DbObjectTypeIdentity) -> Self {
-        Self { identity, body: OnceLock::new() }
+        Self {
+            identity,
+            body: OnceLock::new(),
+        }
     }
 
     /// Returns the type OID used in metadata descriptors.
@@ -136,10 +141,7 @@ impl DbObjectType {
     }
 
     /// Publishes the type's attribute and collection element metadata once.
-    pub(super) fn set_body(
-        &self,
-        body: DbObjectTypeBody,
-    ) -> Result<(), Error> {
+    pub(super) fn set_body(&self, body: DbObjectTypeBody) -> Result<(), Error> {
         self.body.set(body).map_err(|_| Error::unexpected_result())
     }
 

@@ -56,8 +56,7 @@ pub(crate) enum PoolAcquireResponse {
     Wait(mpsc::Receiver<Result<ConnImpl, Error>>),
 }
 
-pub(crate) type PoolContentsRef =
-    std::sync::Arc<std::sync::Mutex<PoolContents>>;
+pub(crate) type PoolContentsRef = std::sync::Arc<std::sync::Mutex<PoolContents>>;
 
 impl PoolContents {
     /// Returns a boolean indicating if the pool can grow.
@@ -103,18 +102,14 @@ impl PoolContents {
     fn notify_manager(&mut self) {
         if let Some(conn_impl) = self.connections_requiring_ping.pop_front() {
             self.num_being_pinged += 1;
-            self.send_manager_request(PoolManagerRequest::PingConnection(
-                conn_impl,
-            ));
+            self.send_manager_request(PoolManagerRequest::PingConnection(conn_impl));
         } else if self.num_being_created == 0
             && !self.pending_requests.is_empty()
             && self.can_pool_grow()
         {
             self.send_manager_request(PoolManagerRequest::GrowPool);
         } else if let Some(conn_impl) = self.connections_requiring_drop.pop() {
-            self.send_manager_request(PoolManagerRequest::DropConnection(
-                conn_impl,
-            ));
+            self.send_manager_request(PoolManagerRequest::DropConnection(conn_impl));
         }
     }
 
@@ -148,9 +143,7 @@ impl PoolContents {
 
     /// Satisfies any pending requests, if possible.
     fn satisfy_requests(&mut self) {
-        while !self.free_connections.is_empty()
-            && !self.pending_requests.is_empty()
-        {
+        while !self.free_connections.is_empty() && !self.pending_requests.is_empty() {
             if let Some(conn_impl) = self.get_connection() {
                 self.satisfy_request(Ok(conn_impl));
             }
@@ -176,10 +169,7 @@ impl PoolContents {
 
     /// Adds a new connection to the pool. This is called by the manager when
     /// the pool is growing.
-    pub(super) fn add_new_connection(
-        &mut self,
-        conn_impl_result: Result<ConnImpl, Error>,
-    ) {
+    pub(super) fn add_new_connection(&mut self, conn_impl_result: Result<ConnImpl, Error>) {
         self.num_being_created -= 1;
         self.satisfy_request(conn_impl_result);
         self.notify_manager();
@@ -188,10 +178,7 @@ impl PoolContents {
     /// Adds a pinged connection back to the pool. This is called by the
     /// manager when a ping has completed. If no connection is supplied, the
     /// connection has been dropped because the ping failed.
-    pub(super) fn add_pinged_connection(
-        &mut self,
-        conn_impl_opt: Option<ConnImpl>,
-    ) {
+    pub(super) fn add_pinged_connection(&mut self, conn_impl_opt: Option<ConnImpl>) {
         self.num_being_pinged -= 1;
         if let Some(conn_impl) = conn_impl_opt {
             self.satisfy_request(Ok(conn_impl));
@@ -248,10 +235,7 @@ impl PoolContents {
     }
 
     /// Returns a connection to the pool.
-    pub(crate) fn return_connection(
-        &mut self,
-        mut conn_impl: ConnImpl,
-    ) -> Result<(), Error> {
+    pub(crate) fn return_connection(&mut self, mut conn_impl: ConnImpl) -> Result<(), Error> {
         let result = conn_impl.set_returned_to_pool();
         self.num_busy -= 1;
         if result.is_err() {

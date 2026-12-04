@@ -69,14 +69,14 @@ impl OracleIntervalDS {
     }
 
     /// Creates a new interval and returns it.
-    pub fn new(
-        days: i32,
-        hours: i8,
-        minutes: i8,
-        seconds: i8,
-        nanoseconds: i32,
-    ) -> Self {
-        Self { days, hours, minutes, seconds, nanoseconds }
+    pub fn new(days: i32, hours: i8, minutes: i8, seconds: i8, nanoseconds: i32) -> Self {
+        Self {
+            days,
+            hours,
+            minutes,
+            seconds,
+            nanoseconds,
+        }
     }
 
     /// Returns the number of seconds in the interval.
@@ -101,7 +101,9 @@ impl fmt::Display for OracleIntervalDS {
 
 impl fmt::Debug for OracleIntervalDS {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.debug_tuple("OracleIntervalDS").field(&self.to_string()).finish()
+        f.debug_tuple("OracleIntervalDS")
+            .field(&self.to_string())
+            .finish()
     }
 }
 
@@ -114,36 +116,20 @@ impl FromBuf for OracleIntervalDS {
             hours: buf[4].wrapping_sub(constants::DURATION_OFFSET) as i8,
             minutes: buf[5].wrapping_sub(constants::DURATION_OFFSET) as i8,
             seconds: buf[6].wrapping_sub(constants::DURATION_OFFSET) as i8,
-            nanoseconds: nanoseconds.wrapping_sub(constants::DURATION_MID)
-                as i32,
+            nanoseconds: nanoseconds.wrapping_sub(constants::DURATION_MID) as i32,
         }
     }
 }
 
 impl ToBuf for OracleIntervalDS {
-    fn to_buf(
-        &self,
-        buf: &mut WriteBuffer,
-        db_type: &'static DbType,
-        write_length: bool,
-    ) {
+    fn to_buf(&self, buf: &mut WriteBuffer, db_type: &'static DbType, write_length: bool) {
         if write_length {
             buf.write_u8(db_type.buffer_size_factor.try_into().unwrap());
         }
-        buf.write_u32be(
-            (self.days() as u32).wrapping_add(constants::DURATION_MID),
-        );
-        buf.write_u8(
-            (self.hours() as u8).wrapping_add(constants::DURATION_OFFSET),
-        );
-        buf.write_u8(
-            (self.minutes() as u8).wrapping_add(constants::DURATION_OFFSET),
-        );
-        buf.write_u8(
-            (self.seconds() as u8).wrapping_add(constants::DURATION_OFFSET),
-        );
-        buf.write_u32be(
-            (self.nanoseconds() as u32).wrapping_add(constants::DURATION_MID),
-        );
+        buf.write_u32be((self.days() as u32).wrapping_add(constants::DURATION_MID));
+        buf.write_u8((self.hours() as u8).wrapping_add(constants::DURATION_OFFSET));
+        buf.write_u8((self.minutes() as u8).wrapping_add(constants::DURATION_OFFSET));
+        buf.write_u8((self.seconds() as u8).wrapping_add(constants::DURATION_OFFSET));
+        buf.write_u32be((self.nanoseconds() as u32).wrapping_add(constants::DURATION_MID));
     }
 }

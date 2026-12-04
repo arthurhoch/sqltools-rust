@@ -123,10 +123,7 @@ impl Metadata {
     }
 
     /// Returns a new structure from the metadata returned by the database.
-    pub(crate) fn from_response(
-        resp: &mut Response,
-        client: &Client,
-    ) -> Result<Self, Error> {
+    pub(crate) fn from_response(resp: &mut Response, client: &Client) -> Result<Self, Error> {
         let mut metadata = Self {
             name: String::new(),
             db_type: crate::DB_TYPE_UNKNOWN,
@@ -154,14 +151,12 @@ impl Metadata {
         let _version = resp.read_ub2()?;
         let _charset_id = resp.read_ub2()?;
         let csfrm = resp.read_u8()?;
-        metadata.db_type =
-            DbType::from_ora_type_and_csfrm(ora_type_num, csfrm);
+        metadata.db_type = DbType::from_ora_type_and_csfrm(ora_type_num, csfrm);
         metadata.max_size = resp.read_ub4()?;
         if ora_type_num == constants::ORA_TYPE_NUM_RAW {
             metadata.max_size = buffer_size;
         }
-        if client.supports_ttc_field_version(constants::TTC_FIELD_VERSION_12_2)
-        {
+        if client.supports_ttc_field_version(constants::TTC_FIELD_VERSION_12_2) {
             let _oaccolid = resp.read_ub4()?;
         }
         metadata.nullable = resp.read_u8()? != 0;
@@ -178,17 +173,15 @@ impl Metadata {
         }
         let _column_position = resp.read_ub2()?;
         let _uds_flags = resp.read_ub4()?;
-        if client.supports_ttc_field_version(constants::TTC_FIELD_VERSION_23_1)
-        {
+        if client.supports_ttc_field_version(constants::TTC_FIELD_VERSION_23_1) {
             let schema = resp.read_utf8_with_double_length()?.to_string();
             let name = resp.read_utf8_with_double_length()?.to_string();
             if !schema.is_empty() && !name.is_empty() {
                 metadata.domain = Some((schema, name));
             }
         }
-        if client.supports_ttc_field_version(
-            constants::TTC_FIELD_VERSION_23_1_EXT_3,
-        ) && resp.read_ub4()? > 0
+        if client.supports_ttc_field_version(constants::TTC_FIELD_VERSION_23_1_EXT_3)
+            && resp.read_ub4()? > 0
         {
             resp.read_u8()?;
             let num_annotations = resp.read_ub4()?;
@@ -201,8 +194,7 @@ impl Metadata {
             }
             let _flags = resp.read_ub4()?;
         }
-        if client.supports_ttc_field_version(constants::TTC_FIELD_VERSION_23_4)
-        {
+        if client.supports_ttc_field_version(constants::TTC_FIELD_VERSION_23_4) {
             metadata.vector_dimensions = resp.read_ub4()?;
             metadata.vector_storage_format = match resp.read_u8()? {
                 0 => None,
@@ -244,11 +236,7 @@ impl Metadata {
     }
 
     /// Returns a new scalar with the given type and maximum size.
-    pub(crate) fn new_scalar(
-        name: &str,
-        db_type: &'static DbType,
-        max_size: usize,
-    ) -> Self {
+    pub(crate) fn new_scalar(name: &str, db_type: &'static DbType, max_size: usize) -> Self {
         Self::new(name.into(), db_type, max_size, 0, 0, false, false)
     }
 
@@ -269,14 +257,10 @@ impl Metadata {
     /// Replaces a pending identity with its discovered object type.
     pub(crate) fn resolve_object_type(
         &mut self,
-        lookup: impl FnOnce(
-            &DbObjectTypeIdentity,
-        ) -> Result<Arc<DbObjectType>, Error>,
+        lookup: impl FnOnce(&DbObjectTypeIdentity) -> Result<Arc<DbObjectType>, Error>,
     ) -> Result<(), Error> {
-        if let Some(MetadataObjectType::Pending(identity)) = &self.object_type
-        {
-            self.object_type =
-                Some(MetadataObjectType::Resolved(lookup(identity)?));
+        if let Some(MetadataObjectType::Pending(identity)) = &self.object_type {
+            self.object_type = Some(MetadataObjectType::Resolved(lookup(identity)?));
         }
         Ok(())
     }
@@ -296,8 +280,11 @@ impl Metadata {
         scale: i8,
     ) {
         self.db_type = db_type;
-        self.max_size =
-            if max_size == 0 { db_type.default_size } else { max_size };
+        self.max_size = if max_size == 0 {
+            db_type.default_size
+        } else {
+            max_size
+        };
         self.precision = precision;
         self.scale = scale;
     }
@@ -309,10 +296,7 @@ impl Metadata {
 
     /// Records a pending object type, treating SYS.XMLTYPE as a scalar
     /// datatype.
-    pub(crate) fn set_object_type_identity(
-        &mut self,
-        identity: DbObjectTypeIdentity,
-    ) {
+    pub(crate) fn set_object_type_identity(&mut self, identity: DbObjectTypeIdentity) {
         if identity.is_xmltype() {
             self.db_type = crate::DB_TYPE_XMLTYPE;
             self.object_type = None;
@@ -386,8 +370,7 @@ impl Metadata {
         }
         buf.write_u8(self.db_type.csfrm);
         buf.write_ub4(lob_prefetch_length);
-        if client.supports_ttc_field_version(constants::TTC_FIELD_VERSION_12_2)
-        {
+        if client.supports_ttc_field_version(constants::TTC_FIELD_VERSION_12_2) {
             buf.write_ub4(0); // oaccolid
         }
     }
@@ -401,8 +384,7 @@ impl Metadata {
 
     /// Returns the buffer size.
     pub fn buffer_size(&self) -> u32 {
-        let buffer_size_factor: u32 =
-            self.db_type.buffer_size_factor.try_into().unwrap();
+        let buffer_size_factor: u32 = self.db_type.buffer_size_factor.try_into().unwrap();
         if self.db_type.default_size == 0 {
             buffer_size_factor
         } else {
@@ -420,22 +402,17 @@ impl Metadata {
                 format!("{}({})", self.db_type.ora_name, self.max_size)
             }
             constants::ORA_TYPE_NUM_INTERVAL_DS => {
-                format!(
-                    "INTERVAL DAY({}) TO SECOND({})",
-                    self.precision, self.scale
-                )
+                format!("INTERVAL DAY({}) TO SECOND({})", self.precision, self.scale)
             }
             constants::ORA_TYPE_NUM_INTERVAL_YM => {
                 format!("INTERVAL YEAR({}) TO MONTH", self.precision)
             }
-            constants::ORA_TYPE_NUM_NUMBER => {
-                match (self.precision, self.scale) {
-                    (0, _) => self.db_type.ora_name.to_string(),
-                    (p, -127) => format!("FLOAT({p})"),
-                    (p, 0) => format!("NUMBER({p})"),
-                    (p, s) => format!("NUMBER({p},{s})"),
-                }
-            }
+            constants::ORA_TYPE_NUM_NUMBER => match (self.precision, self.scale) {
+                (0, _) => self.db_type.ora_name.to_string(),
+                (p, -127) => format!("FLOAT({p})"),
+                (p, 0) => format!("NUMBER({p})"),
+                (p, s) => format!("NUMBER({p},{s})"),
+            },
             constants::ORA_TYPE_NUM_TIMESTAMP => {
                 format!("TIMESTAMP({})", self.scale)
             }
@@ -501,12 +478,8 @@ impl Metadata {
     /// database object type. An error is raised if discovery is incomplete.
     pub fn object_type(&self) -> Result<Option<Arc<DbObjectType>>, Error> {
         match &self.object_type {
-            Some(MetadataObjectType::Resolved(typ)) => {
-                Ok(Some(Arc::clone(typ)))
-            }
-            Some(MetadataObjectType::Pending(_)) => {
-                Err(Error::db_object_type_unavailable())
-            }
+            Some(MetadataObjectType::Resolved(typ)) => Ok(Some(Arc::clone(typ))),
+            Some(MetadataObjectType::Pending(_)) => Err(Error::db_object_type_unavailable()),
             None => Ok(None),
         }
     }

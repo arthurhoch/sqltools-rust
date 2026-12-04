@@ -36,8 +36,7 @@ use crate::constants;
 
 static DEFAULTS: LazyLock<Defaults> = LazyLock::new(|| {
     // calculate default driver name
-    let driver_name =
-        format!("{} : {}", constants::DRIVER_NAME, env!("CARGO_PKG_VERSION"));
+    let driver_name = format!("{} : {}", constants::DRIVER_NAME, env!("CARGO_PKG_VERSION"));
 
     // calculate default configuration directory; this will be either the value
     // of the environment variable TNS_ADMIN, or, if the ORACLE_HOME

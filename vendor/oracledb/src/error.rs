@@ -129,9 +129,7 @@ pub struct Error(Box<ErrorInner>);
 impl fmt::Debug for Error {
     fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(fmt, "{}", self)?;
-        if self.0.backtrace.status()
-            == std::backtrace::BacktraceStatus::Captured
-        {
+        if self.0.backtrace.status() == std::backtrace::BacktraceStatus::Captured {
             write!(fmt, "\n\nStack Backtrace:\n{}", self.0.backtrace)?;
         }
         Ok(())
@@ -140,9 +138,7 @@ impl fmt::Debug for Error {
 
 impl From<std::io::Error> for Error {
     fn from(e: std::io::Error) -> Error {
-        if e.kind() == std::io::ErrorKind::WouldBlock
-            || e.kind() == std::io::ErrorKind::TimedOut
-        {
+        if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut {
             Error::new(ErrorKind::CallTimeoutExceeded, None)
         } else {
             Error::new(ErrorKind::StreamOperation, Some(Box::new(e)))
@@ -196,48 +192,37 @@ impl From<arrow_schema::ArrowError> for Error {
 impl fmt::Display for Error {
     fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.0.kind {
-            ErrorKind::ArrowOperation => {
-                fmt.write_str("Arrow operation failed")?
-            }
+            ErrorKind::ArrowOperation => fmt.write_str("Arrow operation failed")?,
             ErrorKind::CallTimeoutExceeded => {
                 fmt.write_str("the configured call timeout was exceeded")?
             }
-            ErrorKind::CannotConvertToArrowDecimal(num, precision, scale) => {
-                write!(
-                    fmt,
-                    "{num} cannot be converted to an Apache Arrow \
+            ErrorKind::CannotConvertToArrowDecimal(num, precision, scale) => write!(
+                fmt,
+                "{num} cannot be converted to an Apache Arrow \
                  decimal({precision}, {scale})"
-                )?
-            }
+            )?,
             ErrorKind::ColumnTruncated(col_value_size, actual_size) => write!(
                 fmt,
                 "column truncated to {col_value_size} bytes. \
                  Untruncated was {actual_size} bytes."
             )?,
-            ErrorKind::DbError(db_error) => {
-                fmt.write_str(db_error.message())?
-            }
+            ErrorKind::DbError(db_error) => fmt.write_str(db_error.message())?,
             ErrorKind::DbObjectTypeUnavailable => {
                 fmt.write_str("database object type is no longer available")?
             }
             ErrorKind::DeadConnection => {
                 fmt.write_str("the database or network closed the connection")?
             }
-            ErrorKind::DifferentTypes(initial_db_type, subsequent_db_type) => {
-                write!(
-                    fmt,
-                    "database type {} found when all earlier bind data was of \
+            ErrorKind::DifferentTypes(initial_db_type, subsequent_db_type) => write!(
+                fmt,
+                "database type {} found when all earlier bind data was of \
                      database type {}",
-                    subsequent_db_type, initial_db_type
-                )?
-            }
-            ErrorKind::EndUserSecurityContextRequiresTcps => fmt.write_str(
-                "end_user_security_context requires use of the tcps protocol",
+                subsequent_db_type, initial_db_type
             )?,
-            ErrorKind::IfileCycleDetected(
-                including_file_name,
-                included_file_name,
-            ) => write!(
+            ErrorKind::EndUserSecurityContextRequiresTcps => {
+                fmt.write_str("end_user_security_context requires use of the tcps protocol")?
+            }
+            ErrorKind::IfileCycleDetected(including_file_name, included_file_name) => write!(
                 fmt,
                 "file \"{}\" includes file \"{}\" which forms a cycle",
                 including_file_name, included_file_name
@@ -255,13 +240,10 @@ impl fmt::Display for Error {
             ErrorKind::InvalidColumnIndex(index) => {
                 write!(fmt, "invalid column index {} (zero-based)", index)?
             }
-            ErrorKind::InvalidColumnName(name) => {
-                write!(fmt, "invalid column name \"{}\"", name)?
+            ErrorKind::InvalidColumnName(name) => write!(fmt, "invalid column name \"{}\"", name)?,
+            ErrorKind::InvalidConnectString(connect_string, reason) => {
+                write!(fmt, "invalid connect string: {connect_string}: {reason}")?
             }
-            ErrorKind::InvalidConnectString(connect_string, reason) => write!(
-                fmt,
-                "invalid connect string: {connect_string}: {reason}"
-            )?,
             ErrorKind::InvalidDbObjectTypeName(name) => {
                 write!(fmt, "{name} is not a valid object type name")?
             }
@@ -269,41 +251,21 @@ impl fmt::Display for Error {
                 fmt,
                 "full descriptor node {key} is not a valid {expected_type}"
             )?,
-            ErrorKind::InvalidEncodedString => {
-                fmt.write_str("invalid encoded string")?
-            }
-            ErrorKind::InvalidEncodedVector => {
-                write!(fmt, "invalid encoded vector")?
-            }
-            ErrorKind::InvalidEndUserSecurityContext(message) => {
-                fmt.write_str(message)?
-            }
-            ErrorKind::InvalidEndUserSecurityContextLength(actual_length) => {
-                write!(
-                    fmt,
-                    "end user security context is too long: {actual_length} \
-                     bytes"
-                )?
-            }
-            ErrorKind::InvalidNetworkName(value) => write!(
+            ErrorKind::InvalidEncodedString => fmt.write_str("invalid encoded string")?,
+            ErrorKind::InvalidEncodedVector => write!(fmt, "invalid encoded vector")?,
+            ErrorKind::InvalidEndUserSecurityContext(message) => fmt.write_str(message)?,
+            ErrorKind::InvalidEndUserSecurityContextLength(actual_length) => write!(
                 fmt,
-                "\"{value}\" includes characters that are not allowed"
+                "end user security context is too long: {actual_length} \
+                     bytes"
             )?,
-            ErrorKind::InvalidOracleNumber(v) => {
-                write!(fmt, "invalid number {}", v)?
+            ErrorKind::InvalidNetworkName(value) => {
+                write!(fmt, "\"{value}\" includes characters that are not allowed")?
             }
-            ErrorKind::InvalidOsonEncodedBytes => {
-                fmt.write_str("invalid OSON encoded bytes")?
-            }
-            ErrorKind::InvalidRedirect(s) => {
-                write!(fmt, "invalid redirect: {}", s)?
-            }
-            ErrorKind::InvalidServiceName(
-                connection_id,
-                service_name,
-                host,
-                port,
-            ) => write!(
+            ErrorKind::InvalidOracleNumber(v) => write!(fmt, "invalid number {}", v)?,
+            ErrorKind::InvalidOsonEncodedBytes => fmt.write_str("invalid OSON encoded bytes")?,
+            ErrorKind::InvalidRedirect(s) => write!(fmt, "invalid redirect: {}", s)?,
+            ErrorKind::InvalidServiceName(connection_id, service_name, host, port) => write!(
                 fmt,
                 "service \"{service_name}\" is not registered with the \
                  listener at host \"{host}\" port {port}. \
@@ -315,12 +277,7 @@ impl fmt::Display for Error {
                  host \"{host}\" port {port}. (Similar to ORA-12505) \
                  (CONNECTION_ID={connection_id})"
             )?,
-            ErrorKind::ListenerRefusedConnection(
-                connection_id,
-                host,
-                port,
-                error_num,
-            ) => write!(
+            ErrorKind::ListenerRefusedConnection(connection_id, host, port, error_num) => write!(
                 fmt,
                 "listener at host \"{host}\" port {port} refused \
                      connection. (Similar to ORA-{error_num}) \
@@ -329,68 +286,48 @@ impl fmt::Display for Error {
             ErrorKind::LockPoisoned => fmt.write_str("lock poisoned")?,
             ErrorKind::OutOfData => fmt.write_str("out of data")?,
             ErrorKind::OutOfRange(m) => write!(fmt, "{}", m)?,
-            ErrorKind::ParseError(s, p) => {
-                write!(fmt, "parse error at position {p} in text {s}")?
-            }
+            ErrorKind::ParseError(s, p) => write!(fmt, "parse error at position {p} in text {s}")?,
             ErrorKind::MissingBindValue(name) => write!(
                 fmt,
                 "a bind variable replacement value for \
                 placeholder \":{name}\" was not provided"
             )?,
-            ErrorKind::NameHasEmbeddedQuotes => {
-                fmt.write_str("name has embedded quotes")?
-            }
-            ErrorKind::NoConfigDir => {
-                fmt.write_str("no configuration directory specified")?
-            }
-            ErrorKind::NoConnectString => {
-                fmt.write_str("no connect string specified")?
-            }
-            ErrorKind::NoCredentials => {
-                fmt.write_str("no credentials specified")?
-            }
+            ErrorKind::NameHasEmbeddedQuotes => fmt.write_str("name has embedded quotes")?,
+            ErrorKind::NoConfigDir => fmt.write_str("no configuration directory specified")?,
+            ErrorKind::NoConnectString => fmt.write_str("no connect string specified")?,
+            ErrorKind::NoCredentials => fmt.write_str("no credentials specified")?,
             ErrorKind::NoDataFound => fmt.write_str("no data found")?,
-            ErrorKind::NotConnected => {
-                fmt.write_str("not connected to database")?
-            }
-            ErrorKind::NotImplemented(feature) => {
-                write!(fmt, "not implemented: {}", feature)?
-            }
+            ErrorKind::NotConnected => fmt.write_str("not connected to database")?,
+            ErrorKind::NotImplemented(feature) => write!(fmt, "not implemented: {}", feature)?,
             ErrorKind::OperationNotSupportedOnBfile => {
                 fmt.write_str("operation is not supported on BFILE LOBs")?
             }
             ErrorKind::OperationOnlySupportedOnBfile => {
                 fmt.write_str("operation is only supported on BFILE LOBs")?
             }
-            ErrorKind::PemFileOperation => {
-                fmt.write_str("PEM file read operation failed")?
+            ErrorKind::PemFileOperation => fmt.write_str("PEM file read operation failed")?,
+            ErrorKind::PoolHasBusyConnections => {
+                fmt.write_str("pool cannot be closed because connections are busy")?
             }
-            ErrorKind::PoolHasBusyConnections => fmt.write_str(
-                "pool cannot be closed because connections are busy",
-            )?,
-            ErrorKind::PoolIncrementZero => fmt.write_str(
-                "dynamically sized pools must have a non-zero increment",
-            )?,
+            ErrorKind::PoolIncrementZero => {
+                fmt.write_str("dynamically sized pools must have a non-zero increment")?
+            }
             ErrorKind::PoolMaxInvalid => fmt.write_str(
                 "pool max connections must be greater or equal to pool min \
                  connections and must be non-zero",
             )?,
             ErrorKind::PoolNotOpen => fmt.write_str("pool is not open")?,
-            ErrorKind::ServerVersionNotSupported => fmt.write_str(
-                "connections to this database server are not supported",
-            )?,
-            ErrorKind::StreamOperation => {
-                fmt.write_str("stream operation failed")?
+            ErrorKind::ServerVersionNotSupported => {
+                fmt.write_str("connections to this database server are not supported")?
             }
-            ErrorKind::TlsOperation => {
-                fmt.write_str("TLS operation failed")?
-            }
+            ErrorKind::StreamOperation => fmt.write_str("stream operation failed")?,
+            ErrorKind::TlsOperation => fmt.write_str("TLS operation failed")?,
             ErrorKind::TnsAliasNotFound(file_name, alias) => {
                 write!(fmt, "unable to find \"{}\" in {}", alias, file_name)?
             }
-            ErrorKind::UnableToRecover => fmt.write_str(
-                "unable to recover from error: connection has been closed",
-            )?,
+            ErrorKind::UnableToRecover => {
+                fmt.write_str("unable to recover from error: connection has been closed")?
+            }
             ErrorKind::UnexpectedError => fmt.write_str("unexpected error")?,
             ErrorKind::UnexpectedNegativeInteger => fmt.write_str(
                 "internal error: read a negative integer when expecting a \
@@ -402,20 +339,16 @@ impl fmt::Display for Error {
                  unexpected error format was returned \
                  (CONNECTION_ID={connection_id})",
             )?,
-            ErrorKind::UnexpectedResult => {
-                fmt.write_str("unexpected result")?
-            }
+            ErrorKind::UnexpectedResult => fmt.write_str("unexpected result")?,
             ErrorKind::UnknownServerSidePiggyback(opcode) => write!(
                 fmt,
                 "internal error: unknown server-side piggyback opcode {opcode}"
             )?,
-            ErrorKind::UnknownTtcMessageType(ttc_message_type, location) => {
-                write!(
-                    fmt,
-                    "internal error: unknown TTC message type {} at {}",
-                    ttc_message_type, location
-                )?
-            }
+            ErrorKind::UnknownTtcMessageType(ttc_message_type, location) => write!(
+                fmt,
+                "internal error: unknown TTC message type {} at {}",
+                ttc_message_type, location
+            )?,
             ErrorKind::UnsupportedArrowType(arrow_type) => {
                 write!(fmt, "binding Arow type {}", arrow_type)?
             }
@@ -431,10 +364,9 @@ impl fmt::Display for Error {
                 "database does not support the Oracle Deep Data Security \
                  feature",
             )?,
-            ErrorKind::UnsupportedObjectMetadataType(name) => write!(
-                fmt,
-                "datatype {name} is not supported in object metadata"
-            )?,
+            ErrorKind::UnsupportedObjectMetadataType(name) => {
+                write!(fmt, "datatype {name} is not supported in object metadata")?
+            }
             ErrorKind::UnsupportedOsonNodeType(node_type) => {
                 write!(fmt, "unsupported OSON node type {node_type}")?
             }
@@ -450,37 +382,28 @@ impl fmt::Display for Error {
             ErrorKind::UnsupportedVectorVersion(version) => {
                 write!(fmt, "unsupported version: {}", version)?
             }
-            ErrorKind::ValueWasNull => {
-                fmt.write_str("database value was null")?
-            }
-            ErrorKind::WalletPasswordMissingOrInvalid(name, message) => {
-                write!(
-                    fmt,
-                    "password for wallet file {name} is missing or invalid: \
+            ErrorKind::ValueWasNull => fmt.write_str("database value was null")?,
+            ErrorKind::WalletPasswordMissingOrInvalid(name, message) => write!(
+                fmt,
+                "password for wallet file {name} is missing or invalid: \
                     {message}"
-                )?
-            }
+            )?,
             ErrorKind::WalletPrivateKeyInvalid(m) => {
                 write!(fmt, "private key in wallet is invalid: {m}")?
             }
             ErrorKind::WalletUnreadable(file_name) => {
                 write!(fmt, "wallet with name {file_name} unreadable")?
             }
-            ErrorKind::WrongArrowSchemaLength(
-                num_schema_fields,
-                num_fetched_columns,
-            ) => write!(
+            ErrorKind::WrongArrowSchemaLength(num_schema_fields, num_fetched_columns) => write!(
                 fmt,
                 "requested Arrow schema has {num_schema_fields} fields \
                      but query returned {num_fetched_columns} columns",
             )?,
-            ErrorKind::WrongNumPositionalBinds(expected_num, actual_num) => {
-                write!(
-                    fmt,
-                    "{expected_num} positional bind values are required but \
+            ErrorKind::WrongNumPositionalBinds(expected_num, actual_num) => write!(
+                fmt,
+                "{expected_num} positional bind values are required but \
                      {actual_num} were provided",
-                )?
-            }
+            )?,
         };
         Ok(())
     }
@@ -488,15 +411,15 @@ impl fmt::Display for Error {
 
 impl error::Error for Error {
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
-        self.0.cause.as_deref().map(|cause| cause as &dyn error::Error)
+        self.0
+            .cause
+            .as_deref()
+            .map(|cause| cause as &dyn error::Error)
     }
 }
 
 impl Error {
-    fn new(
-        kind: ErrorKind,
-        cause: Option<Box<dyn error::Error + Sync + Send>>,
-    ) -> Error {
+    fn new(kind: ErrorKind, cause: Option<Box<dyn error::Error + Sync + Send>>) -> Error {
         Error(Box::new(ErrorInner {
             kind,
             cause,
@@ -505,21 +428,14 @@ impl Error {
     }
 
     #[cfg(feature = "arrow")]
-    pub(crate) fn cannot_convert_to_arrow_decimal(
-        num: String,
-        precision: u8,
-        scale: i8,
-    ) -> Self {
+    pub(crate) fn cannot_convert_to_arrow_decimal(num: String, precision: u8, scale: i8) -> Self {
         Self::new(
             ErrorKind::CannotConvertToArrowDecimal(num, precision, scale),
             None,
         )
     }
 
-    pub(crate) fn column_truncated(
-        col_value_size: usize,
-        actual_size: usize,
-    ) -> Error {
+    pub(crate) fn column_truncated(col_value_size: usize, actual_size: usize) -> Error {
         Error::new(
             ErrorKind::ColumnTruncated(col_value_size, actual_size),
             None,
@@ -560,18 +476,12 @@ impl Error {
         included_file_name: String,
     ) -> Error {
         Error::new(
-            ErrorKind::IfileCycleDetected(
-                including_file_name,
-                included_file_name,
-            ),
+            ErrorKind::IfileCycleDetected(including_file_name, included_file_name),
             None,
         )
     }
 
-    pub(crate) fn integer_too_large(
-        max_size: usize,
-        actual_size: usize,
-    ) -> Error {
+    pub(crate) fn integer_too_large(max_size: usize, actual_size: usize) -> Error {
         Error::new(ErrorKind::IntegerTooLarge(max_size, actual_size), None)
     }
 
@@ -587,15 +497,9 @@ impl Error {
         Error::new(ErrorKind::InvalidColumnName(name.to_string()), None)
     }
 
-    pub(crate) fn invalid_connect_string(
-        connect_string: &str,
-        reason: &str,
-    ) -> Error {
+    pub(crate) fn invalid_connect_string(connect_string: &str, reason: &str) -> Error {
         Error::new(
-            ErrorKind::InvalidConnectString(
-                connect_string.to_string(),
-                reason.to_string(),
-            ),
+            ErrorKind::InvalidConnectString(connect_string.to_string(), reason.to_string()),
             None,
         )
     }
@@ -606,10 +510,7 @@ impl Error {
         Error::new(ErrorKind::InvalidDbObjectTypeName(name.to_string()), None)
     }
 
-    pub(crate) fn invalid_descriptor_node(
-        key: String,
-        expected_type: String,
-    ) -> Error {
+    pub(crate) fn invalid_descriptor_node(key: String, expected_type: String) -> Error {
         Error::new(ErrorKind::InvalidDescriptorNode(key, expected_type), None)
     }
 
@@ -627,13 +528,8 @@ impl Error {
 
     /// Creates an error for a Deep Data Security context payload that exceeds
     /// protocol limits.
-    pub(crate) fn invalid_end_user_security_context_length(
-        length: usize,
-    ) -> Error {
-        Error::new(
-            ErrorKind::InvalidEndUserSecurityContextLength(length),
-            None,
-        )
+    pub(crate) fn invalid_end_user_security_context_length(length: usize) -> Error {
+        Error::new(ErrorKind::InvalidEndUserSecurityContextLength(length), None)
     }
 
     pub(crate) fn invalid_network_name(value: String) -> Error {
@@ -659,12 +555,7 @@ impl Error {
         port: u16,
     ) -> Error {
         Error::new(
-            ErrorKind::InvalidServiceName(
-                connection_id,
-                service_name,
-                host,
-                port,
-            ),
+            ErrorKind::InvalidServiceName(connection_id, service_name, host, port),
             None,
         )
     }
@@ -696,12 +587,7 @@ impl Error {
         error_num: usize,
     ) -> Error {
         Error::new(
-            ErrorKind::ListenerRefusedConnection(
-                connection_id,
-                host,
-                port,
-                error_num,
-            ),
+            ErrorKind::ListenerRefusedConnection(connection_id, host, port, error_num),
             None,
         )
     }
@@ -782,10 +668,7 @@ impl Error {
         Error::new(ErrorKind::TlsOperation, Some(Box::new(e)))
     }
 
-    pub(crate) fn tns_alias_not_found(
-        file_name: String,
-        alias: String,
-    ) -> Error {
+    pub(crate) fn tns_alias_not_found(file_name: String, alias: String) -> Error {
         Error::new(ErrorKind::TnsAliasNotFound(file_name, alias), None)
     }
 
@@ -793,9 +676,7 @@ impl Error {
         Error::new(ErrorKind::UnableToRecover, None)
     }
 
-    pub(crate) fn unexpected_error(
-        e: Box<dyn error::Error + Sync + Send>,
-    ) -> Error {
+    pub(crate) fn unexpected_error(e: Box<dyn error::Error + Sync + Send>) -> Error {
         Error::new(ErrorKind::UnexpectedError, Some(e))
     }
 
@@ -830,15 +711,9 @@ impl Error {
         Error::new(ErrorKind::UnsupportedArrowType(arrow_type), None)
     }
 
-    pub(crate) fn unsupported_conversion(
-        from_type: &str,
-        to_type: &str,
-    ) -> Error {
+    pub(crate) fn unsupported_conversion(from_type: &str, to_type: &str) -> Error {
         Error::new(
-            ErrorKind::UnsupportedConversion(
-                from_type.to_string(),
-                to_type.to_string(),
-            ),
+            ErrorKind::UnsupportedConversion(from_type.to_string(), to_type.to_string()),
             None,
         )
     }
@@ -885,10 +760,7 @@ impl Error {
         Error::new(ErrorKind::ValueWasNull, None)
     }
 
-    pub(crate) fn wallet_password_missing_or_invalid(
-        name: String,
-        message: String,
-    ) -> Error {
+    pub(crate) fn wallet_password_missing_or_invalid(name: String, message: String) -> Error {
         Error::new(
             ErrorKind::WalletPasswordMissingOrInvalid(name, message),
             None,
@@ -909,18 +781,12 @@ impl Error {
         num_fetched_columns: usize,
     ) -> Self {
         Self::new(
-            ErrorKind::WrongArrowSchemaLength(
-                num_schema_fields,
-                num_fetched_columns,
-            ),
+            ErrorKind::WrongArrowSchemaLength(num_schema_fields, num_fetched_columns),
             None,
         )
     }
 
-    pub(crate) fn wrong_num_positional_binds(
-        expected_num: usize,
-        actual_num: usize,
-    ) -> Error {
+    pub(crate) fn wrong_num_positional_binds(expected_num: usize, actual_num: usize) -> Error {
         Error::new(
             ErrorKind::WrongNumPositionalBinds(expected_num, actual_num),
             None,

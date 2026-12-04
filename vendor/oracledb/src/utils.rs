@@ -35,11 +35,7 @@ use crate::parser::Parser;
 
 const MAX_DEBUG_LENGTH: usize = 40;
 
-pub(crate) fn bytes_debug_fmt(
-    f: &mut fmt::Formatter<'_>,
-    name: &str,
-    value: &[u8],
-) -> fmt::Result {
+pub(crate) fn bytes_debug_fmt(f: &mut fmt::Formatter<'_>, name: &str, value: &[u8]) -> fmt::Result {
     if value.len() > MAX_DEBUG_LENGTH {
         let hex = base16ct::upper::encode_string(&value[..MAX_DEBUG_LENGTH]);
         f.debug_tuple(name)
@@ -51,11 +47,7 @@ pub(crate) fn bytes_debug_fmt(
     }
 }
 
-pub(crate) fn string_debug_fmt(
-    f: &mut fmt::Formatter<'_>,
-    name: &str,
-    value: &str,
-) -> fmt::Result {
+pub(crate) fn string_debug_fmt(f: &mut fmt::Formatter<'_>, name: &str, value: &str) -> fmt::Result {
     match value.char_indices().nth(MAX_DEBUG_LENGTH) {
         Some((idx, _)) => f
             .debug_tuple(name)
@@ -93,8 +85,7 @@ pub(crate) fn utf16be_bytes_to_string(bytes: &[u8]) -> Result<String, Error> {
     let mut code_units = Vec::<u16>::with_capacity(num_code_units);
     for i in 0..num_code_units {
         let offset = i * 2;
-        let code_unit =
-            u16::from_be_bytes(bytes[offset..offset + 2].try_into().unwrap());
+        let code_unit = u16::from_be_bytes(bytes[offset..offset + 2].try_into().unwrap());
         code_units.push(code_unit);
     }
     Ok(String::from_utf16(&code_units)?)
@@ -106,8 +97,7 @@ pub(crate) fn utf16le_bytes_to_string(bytes: &[u8]) -> Result<String, Error> {
     let mut code_units = Vec::<u16>::with_capacity(num_code_units);
     for i in 0..num_code_units {
         let offset = i * 2;
-        let code_unit =
-            u16::from_le_bytes(bytes[offset..offset + 2].try_into().unwrap());
+        let code_unit = u16::from_le_bytes(bytes[offset..offset + 2].try_into().unwrap());
         code_units.push(code_unit);
     }
     Ok(String::from_utf16(&code_units)?)
@@ -136,8 +126,11 @@ pub fn enquote_name(value: &str, capitalize: bool) -> Result<String, Error> {
     if value.contains('"') {
         Err(Error::name_has_embedded_quotes())
     } else {
-        let adjusted_value =
-            if capitalize { value.to_uppercase() } else { value.to_string() };
+        let adjusted_value = if capitalize {
+            value.to_uppercase()
+        } else {
+            value.to_string()
+        };
         Ok(format!("\"{}\"", adjusted_value))
     }
 }

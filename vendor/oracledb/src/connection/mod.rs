@@ -88,7 +88,10 @@ impl Connection {
     /// Establishes a standalone connection to the database and returns it.
     pub(crate) fn connect(config: Config) -> Result<Connection, Error> {
         let conn_impl = ConnImpl::connect(config, String::new())?;
-        Ok(Connection { conn_impl: Some(conn_impl), pool_contents_ref: None })
+        Ok(Connection {
+            conn_impl: Some(conn_impl),
+            pool_contents_ref: None,
+        })
     }
 
     /// Creates a connection from a pooled connection.
@@ -111,11 +114,7 @@ impl Connection {
     }
 
     /// Changes the password of the logged on user.
-    pub fn change_password(
-        &self,
-        old_password: &str,
-        new_password: &str,
-    ) -> Result<(), Error> {
+    pub fn change_password(&self, old_password: &str, new_password: &str) -> Result<(), Error> {
         self.get_impl()?.change_password(old_password, new_password)
     }
 
@@ -146,11 +145,7 @@ impl Connection {
     }
 
     /// Executes a SQL statement against the database.
-    pub fn execute(
-        &self,
-        sql: &str,
-        params: &[&dyn ToDbValue],
-    ) -> Result<ExecResult, Error> {
+    pub fn execute(&self, sql: &str, params: &[&dyn ToDbValue]) -> Result<ExecResult, Error> {
         self.get_impl()?.execute(sql, params)
     }
 
@@ -212,11 +207,7 @@ impl Connection {
     }
 
     /// Executes a query against the database.
-    pub fn query(
-        &self,
-        sql: &str,
-        params: &[&dyn ToDbValue],
-    ) -> Result<Cursor, Error> {
+    pub fn query(&self, sql: &str, params: &[&dyn ToDbValue]) -> Result<Cursor, Error> {
         self.get_impl()?.query(sql, params)
     }
 
@@ -255,11 +246,7 @@ impl Connection {
     }
 
     /// Executes a query against the database.
-    pub fn query_row(
-        &self,
-        sql: &str,
-        params: &[&dyn ToDbValue],
-    ) -> Result<Row, Error> {
+    pub fn query_row(&self, sql: &str, params: &[&dyn ToDbValue]) -> Result<Row, Error> {
         self.get_impl()?.query_row(sql, params)
     }
 
@@ -303,10 +290,7 @@ impl Connection {
     /// Sets the "call timeout" value which is the length of time that is
     /// permitted for socket reads and writes. If None, there is no limit and
     /// the client will wait indefinitely.
-    pub fn set_call_timeout(
-        &self,
-        duration: Option<std::time::Duration>,
-    ) -> Result<(), Error> {
+    pub fn set_call_timeout(&self, duration: Option<std::time::Duration>) -> Result<(), Error> {
         self.get_impl()?.set_call_timeout(duration)
     }
 
@@ -314,11 +298,9 @@ impl Connection {
     /// same as calling dbms_application_info.set_client_identifier() but
     /// without executing a statement. The value is piggybacked to the database
     /// with the next network round trip.
-    pub fn set_client_identifier(
-        &self,
-        client_identifier: &str,
-    ) -> Result<(), Error> {
-        self.get_impl()?.set_pending_client_identifier(client_identifier)
+    pub fn set_client_identifier(&self, client_identifier: &str) -> Result<(), Error> {
+        self.get_impl()?
+            .set_pending_client_identifier(client_identifier)
     }
 
     /// Sets the client info associated with the connection. This is the same
@@ -356,10 +338,7 @@ impl Connection {
 
     /// Creates a Statement structure which can be used to specify various
     /// statement options.
-    pub fn statement<'sql>(
-        &self,
-        sql: &'sql str,
-    ) -> Result<StatementBuilder<'sql>, Error> {
+    pub fn statement<'sql>(&self, sql: &'sql str) -> Result<StatementBuilder<'sql>, Error> {
         Ok(self.get_impl()?.statement(sql))
     }
 

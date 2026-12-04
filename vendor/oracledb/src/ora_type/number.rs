@@ -58,11 +58,7 @@ impl OracleNumber {
     /// Converts an OracleNumber to the i128 value expected for Arrow
     /// Decimal128 that fits within the specified precision and scale.
     #[cfg(feature = "arrow")]
-    pub(crate) fn as_decimal128(
-        &self,
-        precision: u8,
-        scale: i8,
-    ) -> Result<i128, Error> {
+    pub(crate) fn as_decimal128(&self, precision: u8, scale: i8) -> Result<i128, Error> {
         // zero can be represented at any scale
         if self.num_digits == 0 && self.decimal_point_index == 0 {
             return Ok(0);
@@ -101,30 +97,24 @@ impl OracleNumber {
                 .checked_pow(num_zeros_to_add.try_into().unwrap())
                 .and_then(|factor| result.checked_mul(factor))
                 .ok_or_else(|| {
-                    Error::cannot_convert_to_arrow_decimal(
-                        self.to_string(),
-                        precision,
-                        scale,
-                    )
+                    Error::cannot_convert_to_arrow_decimal(self.to_string(), precision, scale)
                 })?;
         }
 
         // validate precision and scale
-        arrow_array::types::Decimal128Type::validate_decimal_precision(
-            result, precision, scale,
-        )?;
+        arrow_array::types::Decimal128Type::validate_decimal_precision(result, precision, scale)?;
 
-        if self.is_positive { Ok(result) } else { Ok(-result) }
+        if self.is_positive {
+            Ok(result)
+        } else {
+            Ok(-result)
+        }
     }
 
     /// Converts an OracleNumber to the integer coefficient expected for Arrow
     /// Decimal256 with the specified precision and scale.
     #[cfg(feature = "arrow")]
-    pub(crate) fn as_decimal256(
-        &self,
-        precision: u8,
-        scale: i8,
-    ) -> Result<Decimal256Value, Error> {
+    pub(crate) fn as_decimal256(&self, precision: u8, scale: i8) -> Result<Decimal256Value, Error> {
         if self.num_digits == 0 && self.decimal_point_index == 0 {
             return Ok(Decimal256Value::default());
         }
@@ -149,15 +139,15 @@ impl OracleNumber {
                 .checked_pow(num_zeros_to_add.try_into().unwrap())
                 .and_then(|factor| result.checked_mul(factor))
                 .ok_or_else(|| {
-                    Error::cannot_convert_to_arrow_decimal(
-                        self.to_string(),
-                        precision,
-                        scale,
-                    )
+                    Error::cannot_convert_to_arrow_decimal(self.to_string(), precision, scale)
                 })?;
         }
         Decimal256Type::validate_decimal_precision(result, precision, scale)?;
-        if self.is_positive { Ok(result) } else { Ok(-result) }
+        if self.is_positive {
+            Ok(result)
+        } else {
+            Ok(-result)
+        }
     }
 
     /// Converts an Arrow Decimal256 value to an Oracle NUMBER using exact
@@ -176,8 +166,8 @@ impl OracleNumber {
         // index is odd, it adds a leading zero to align the pairs. Count that
         // padding digit when checking whether the 40-digit buffer is large
         // enough.
-        let num_digits = usize::from(number.num_digits)
-            + usize::from(number.decimal_point_index % 2 != 0);
+        let num_digits =
+            usize::from(number.num_digits) + usize::from(number.decimal_point_index % 2 != 0);
 
         // If the number is nonzero, reject it when its decimal-point index
         // is outside -129..=126, or its padded digit count exceeds 40.
@@ -281,8 +271,11 @@ impl FromBuf for OracleNumber {
         for i in 0..num_mantissa_digits {
             // positive numbers have 1 added to them whereas negative numbers
             // are subtracted from the value 101
-            let mantissa_byte =
-                if is_positive { buf[i + 1] - 1 } else { 101 - buf[i + 1] };
+            let mantissa_byte = if is_positive {
+                buf[i + 1] - 1
+            } else {
+                101 - buf[i + 1]
+            };
 
             // process the first digit; leading zeroes are ignored
             let mut digit = mantissa_byte / 10;
@@ -338,8 +331,7 @@ impl FromStr for OracleNumber {
             if ch == '.' && !decimal_point_detected {
                 decimal_point_detected = true;
                 if num_digits > 0 {
-                    decimal_point_index =
-                        (num_digits + num_zeros).try_into().unwrap();
+                    decimal_point_index = (num_digits + num_zeros).try_into().unwrap();
                 } else {
                     num_zeros = 0;
                 }
@@ -349,14 +341,11 @@ impl FromStr for OracleNumber {
                 } else {
                     if num_digits > 0 {
                         if num_digits + num_zeros + 1 > digits.len() {
-                            return Err(Error::invalid_oracle_number(
-                                s.into(),
-                            ));
+                            return Err(Error::invalid_oracle_number(s.into()));
                         }
                         num_digits += num_zeros;
                     } else if decimal_point_detected {
-                        decimal_point_index =
-                            (0 - (num_zeros as isize)).try_into().unwrap();
+                        decimal_point_index = (0 - (num_zeros as isize)).try_into().unwrap();
                     }
                     num_zeros = 0;
                     digits[num_digits] = digit.try_into().unwrap();
@@ -372,8 +361,7 @@ impl FromStr for OracleNumber {
             if num_digits == 0 {
                 decimal_point_index = 0;
             } else if !decimal_point_detected {
-                decimal_point_index =
-                    (num_digits + num_zeros).try_into().unwrap();
+                decimal_point_index = (num_digits + num_zeros).try_into().unwrap();
             }
             Ok(Self {
                 is_positive,
@@ -386,12 +374,7 @@ impl FromStr for OracleNumber {
 }
 
 impl ToBuf for OracleNumber {
-    fn to_buf(
-        &self,
-        buf: &mut WriteBuffer,
-        _db_type: &'static DbType,
-        write_length: bool,
-    ) {
+    fn to_buf(&self, buf: &mut WriteBuffer, _db_type: &'static DbType, write_length: bool) {
         // when the number of digits is zero, the value is itself zero since
         // all leading and trailing zeros are removed; this is a special case
         if self.num_digits == 0 {
@@ -417,8 +400,7 @@ impl ToBuf for OracleNumber {
 
         // write length, if applicable
         let num_pairs = num_digits / 2;
-        let append_sentinel =
-            !self.is_positive && num_pairs < constants::ORA_NUM_MAX_DIGITS / 2;
+        let append_sentinel = !self.is_positive && num_pairs < constants::ORA_NUM_MAX_DIGITS / 2;
         if write_length {
             let mut num_len = num_pairs + 1;
             if append_sentinel {
@@ -428,8 +410,7 @@ impl ToBuf for OracleNumber {
         }
 
         // write exponent
-        let mut exponent: u8 =
-            ((decimal_point_index / 2) + 192).try_into().unwrap();
+        let mut exponent: u8 = ((decimal_point_index / 2) + 192).try_into().unwrap();
         if !self.is_positive {
             exponent = !exponent;
         }

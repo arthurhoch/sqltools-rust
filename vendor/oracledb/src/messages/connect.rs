@@ -86,10 +86,7 @@ impl ConnectMessage<'_> {
         }
     }
 
-    fn process_accept_packet(
-        &mut self,
-        resp: &mut Response,
-    ) -> Result<(), Error> {
+    fn process_accept_packet(&mut self, resp: &mut Response) -> Result<(), Error> {
         self.protocol_version = resp.read_u16be()?;
         if self.protocol_version < constants::PROTOCOL_VERSION_12 {
             return Err(Error::server_version_not_supported());
@@ -110,10 +107,7 @@ impl ConnectMessage<'_> {
     }
 
     /// Processes a refuse packet sent by the listener.
-    fn process_refuse_packet(
-        &mut self,
-        resp: &mut Response,
-    ) -> Result<(), Error> {
+    fn process_refuse_packet(&mut self, resp: &mut Response) -> Result<(), Error> {
         resp.advance(2)?;
         let mut error_num: usize = 0;
         let message_len = resp.read_u16be()? as usize;
@@ -122,8 +116,7 @@ impl ConnectMessage<'_> {
             if let Some(start_pos) = message.find("(ERR=")
                 && let Some(end_pos) = message[start_pos..].find(")")
             {
-                let error_num_str =
-                    &message[start_pos + 5..start_pos + end_pos];
+                let error_num_str = &message[start_pos + 5..start_pos + end_pos];
                 error_num = error_num_str.parse::<usize>().unwrap();
             }
         }
@@ -156,11 +149,7 @@ impl ConnectMessage<'_> {
 }
 
 impl Message for ConnectMessage<'_> {
-    fn deserialize(
-        &mut self,
-        _client: &Client,
-        resp: &mut Response,
-    ) -> Result<(), Error> {
+    fn deserialize(&mut self, _client: &Client, resp: &mut Response) -> Result<(), Error> {
         self.accepted = false;
         self.tls_renegotiation_needed = false;
         match resp.get_packet_type() {
@@ -171,18 +160,15 @@ impl Message for ConnectMessage<'_> {
                 self.process_refuse_packet(resp)?;
             }
             constants::PACKET_TYPE_RESEND => {
-                self.tls_renegotiation_needed = resp.get_packet_flags()
-                    & constants::PACKET_FLAGS_TLS_RENEG
-                    != 0;
+                self.tls_renegotiation_needed =
+                    resp.get_packet_flags() & constants::PACKET_FLAGS_TLS_RENEG != 0;
             }
             constants::PACKET_TYPE_REDIRECT => {
                 self.redirect_data_len = resp.read_u16be()?;
             }
             constants::PACKET_TYPE_DATA => {
-                self.redirect_data = Some(
-                    resp.read_utf8(self.redirect_data_len as usize)?
-                        .to_string(),
-                );
+                self.redirect_data =
+                    Some(resp.read_utf8(self.redirect_data_len as usize)?.to_string());
             }
             _ => {
                 todo!()
@@ -242,11 +228,7 @@ impl Message for ConnectMessage<'_> {
     }
 
     /// Serializes the message.
-    fn serialize_extended_data(
-        &self,
-        _client: &Client,
-        buf: &mut WriteBuffer,
-    ) {
+    fn serialize_extended_data(&self, _client: &Client, buf: &mut WriteBuffer) {
         buf.write_bytes(self.connect_data.as_bytes());
     }
 }

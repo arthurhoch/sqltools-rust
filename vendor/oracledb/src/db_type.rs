@@ -47,10 +47,7 @@ pub struct DbType {
 impl DbType {
     /// Returns the instance of the database type corresponding to the Oracle
     /// type number and character set form.
-    pub(crate) fn from_ora_type_and_csfrm(
-        ora_type_num: u16,
-        csfrm: u8,
-    ) -> &'static DbType {
+    pub(crate) fn from_ora_type_and_csfrm(ora_type_num: u16, csfrm: u8) -> &'static DbType {
         match ora_type_num {
             constants::ORA_TYPE_NUM_BFILE => &DB_TYPE_BFILE,
             constants::ORA_TYPE_NUM_BINARY_DOUBLE => &DB_TYPE_BINARY_DOUBLE,

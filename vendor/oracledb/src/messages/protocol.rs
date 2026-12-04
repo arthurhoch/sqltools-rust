@@ -97,21 +97,13 @@ impl Message for ProtocolMessage {
         Ok(())
     }
 
-    fn is_final_ttc_message_type(
-        &self,
-        _client: &Client,
-        _message_type: u8,
-    ) -> bool {
+    fn is_final_ttc_message_type(&self, _client: &Client, _message_type: u8) -> bool {
         true
     }
 
     /// Called after the message has been deserialized. The capabilities of the
     /// client are adjusted based on the capabilities of the server.
-    fn post_deserialize(
-        &mut self,
-        client: &mut Client,
-        _resp: &mut Response,
-    ) -> Result<(), Error> {
+    fn post_deserialize(&mut self, client: &mut Client, _resp: &mut Response) -> Result<(), Error> {
         client.set_charset_ids(self.charset_id, self.ncharset_id);
         if !self.server_compile_caps.is_empty() {
             client.adjust_for_server_compile_caps(&self.server_compile_caps);

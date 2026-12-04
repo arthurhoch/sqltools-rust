@@ -91,14 +91,8 @@ fn load_file_in_cache(
         if keys.len() == 1 && keys.first().unwrap() == "ifile" {
             let config_dir_path = Path::new(config_dir);
             let included_path = config_dir_path.join(&value);
-            let included_file_name =
-                included_path.to_str().unwrap().to_owned();
-            ensure_file_in_cache(
-                cache,
-                config_dir,
-                &included_file_name,
-                files_in_progress,
-            )?;
+            let included_file_name = included_path.to_str().unwrap().to_owned();
+            ensure_file_in_cache(cache, config_dir, &included_file_name, files_in_progress)?;
             let included_file = cache.get(&included_file_name).unwrap();
             for (key, value) in &included_file.entries {
                 file.entries.insert(key.to_string(), value.to_string());
@@ -128,8 +122,7 @@ fn parse_keys(parser: &mut Parser) -> Vec<String> {
                 .to_string();
             let mut next_ch = ch;
             if ch.is_whitespace() || ch == '#' {
-                let passed_line_boundary =
-                    skip_whitespace_and_comments(parser);
+                let passed_line_boundary = skip_whitespace_and_comments(parser);
                 next_ch = parser.peek_char().unwrap_or(ch);
                 if next_ch == ',' || next_ch == '=' {
                     parser.next_char();
@@ -210,20 +203,12 @@ fn skip_whitespace_and_comments(parser: &mut Parser) -> bool {
 /// Looks up the TNS alias in the tnsnames.ora file found in the given
 /// configuration directory and returns it (or an error if the file cannot be
 /// read or the alias is not found in the file).
-pub(crate) fn lookup_tns_alias(
-    config_dir: &str,
-    alias: &str,
-) -> Result<DescriptionList, Error> {
+pub(crate) fn lookup_tns_alias(config_dir: &str, alias: &str) -> Result<DescriptionList, Error> {
     let file_name_buf = Path::new(config_dir).join("tnsnames.ora");
     let file_name = file_name_buf.to_str().unwrap().to_owned();
     let mut cache = TNSNAMES_FILE_CACHE.lock()?;
     let mut files_in_progress = Vec::<String>::new();
-    ensure_file_in_cache(
-        &mut cache,
-        config_dir,
-        &file_name,
-        &mut files_in_progress,
-    )?;
+    ensure_file_in_cache(&mut cache, config_dir, &file_name, &mut files_in_progress)?;
     let file = cache.get(&file_name).unwrap();
     file.lookup_alias(alias)
 }
@@ -258,9 +243,7 @@ impl TnsnamesFile {
     fn lookup_alias(&self, alias: &str) -> Result<DescriptionList, Error> {
         let lookup_value = alias.to_lowercase();
         match self.entries.get(&lookup_value) {
-            Some(connect_string) => {
-                Ok(parse_connect_string(connect_string, false)?.unwrap())
-            }
+            Some(connect_string) => Ok(parse_connect_string(connect_string, false)?.unwrap()),
             None => Err(Error::tns_alias_not_found(
                 self.file_name.clone(),
                 alias.to_string(),

@@ -581,10 +581,14 @@ impl Client {
     /// Closes the connection to the database.
     pub(crate) fn close(&mut self) -> Result<(), Error> {
         const MAX_CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
-        let timeout = self.get_call_timeout()?.unwrap_or(MAX_CLOSE_WAIT).min(MAX_CLOSE_WAIT);
+        let timeout = self
+            .get_call_timeout()?
+            .unwrap_or(MAX_CLOSE_WAIT)
+            .min(MAX_CLOSE_WAIT);
         self.transport.set_deadline(Some(Instant::now() + timeout));
         self.dbobject_type_cache.clear();
-        let result = self.end_request()
+        let result = self
+            .end_request()
             .and_then(|()| self.process_message(&mut LogoffMessage::new()))
             .and_then(|_| self.send_message(&mut EofMessage::new()));
         let closed = self.transport.close();

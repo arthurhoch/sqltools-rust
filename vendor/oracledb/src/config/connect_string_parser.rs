@@ -42,17 +42,13 @@ use crate::parser::Parser;
 
 // define the array of special characters that are allowed in a network name
 const NETWORK_NAME_SPECIAL_CHARS: [char; 21] = [
-    '"', '\'', '<', '>', '/', '\\', ',', '.', ':', ';', '-', '_', '$', '+',
-    '*', '#', '&', '!', '%', '?', '@',
+    '"', '\'', '<', '>', '/', '\\', ',', '.', ':', ';', '-', '_', '$', '+', '*', '#', '&', '!',
+    '%', '?', '@',
 ];
 
 /// Returns whether a character belongs to a valid host name.
 fn is_host_name_char(ch: char) -> bool {
-    ch.is_alphabetic()
-        || ch.is_ascii_digit()
-        || ch == '-'
-        || ch == '_'
-        || ch == '.'
+    ch.is_alphabetic() || ch.is_ascii_digit() || ch == '-' || ch == '_' || ch == '.'
 }
 
 /// Returns whether a character belongs to a valid network keyword.
@@ -71,9 +67,7 @@ fn parse_descriptor_key(parser: &mut Parser) -> Result<String, Error> {
 }
 
 /// Parses a descriptor key/value pair from the connect string.
-fn parse_descriptor_key_value_pair(
-    parser: &mut Parser,
-) -> Result<Node, Error> {
+fn parse_descriptor_key_value_pair(parser: &mut Parser) -> Result<Node, Error> {
     parser.skip_whitespace();
     let key = parse_descriptor_key(parser)?;
     parser.skip_whitespace();
@@ -128,10 +122,7 @@ fn parse_easy_connect_host(parser: &mut Parser) -> Option<String> {
 /// Parses the list of hosts from an easy connect string. This should be a
 /// series of host names (optionally followed by a port number), separated
 /// by commas or semicolons.
-fn parse_easy_connect_hosts(
-    parser: &mut Parser,
-    protocol: Option<String>,
-) -> Option<Description> {
+fn parse_easy_connect_hosts(parser: &mut Parser, protocol: Option<String>) -> Option<Description> {
     let mut port_index = 0;
     let mut description = Description::new();
     let mut address_list = AddressList::new();
@@ -140,7 +131,9 @@ fn parse_easy_connect_hosts(
         if host.is_none() {
             break;
         }
-        address_list.addresses.push(Address::new(host, protocol.clone()));
+        address_list
+            .addresses
+            .push(Address::new(host, protocol.clone()));
         if let Some(ch) = parser.peek_char()
             && ch == ':'
         {
@@ -257,10 +250,8 @@ fn parse_easy_connect_string(parser: &mut Parser) -> Option<DescriptionList> {
         Some(mut description) => {
             let service_name = parse_easy_connect_service_name(parser)?;
             description.set_service_name(Some(service_name));
-            description
-                .set_server_type(parse_easy_connect_server_type(parser));
-            description
-                .set_instance_name(parse_easy_connect_instance_name(parser));
+            description.set_server_type(parse_easy_connect_server_type(parser));
+            description.set_instance_name(parse_easy_connect_instance_name(parser));
             let mut description_list = DescriptionList::new();
             description_list.descriptions.push(description);
             Some(description_list)
@@ -272,9 +263,7 @@ fn parse_easy_connect_string(parser: &mut Parser) -> Option<DescriptionList> {
 /// Parses a full descriptor from the connect string. At this point it is
 /// known that the connect string starts with an opening parenthesis so any
 /// errors in parsing are immediately returned.
-fn parse_full_descriptor(
-    parser: &mut Parser,
-) -> Result<DescriptionList, Error> {
+fn parse_full_descriptor(parser: &mut Parser) -> Result<DescriptionList, Error> {
     parser.next_char();
     let top_node = parse_descriptor_key_value_pair(parser)?;
     if top_node.key == "description_list" {
@@ -340,9 +329,7 @@ pub(crate) fn parse_connect_string_or_lookup_alias(
 
 /// Parses redirect data which is assumed to contain a partial descriptor
 /// containing the address to which the client is to be redirected.
-pub(crate) fn parse_redirect_data(
-    redirect_data: &str,
-) -> Result<Address, Error> {
+pub(crate) fn parse_redirect_data(redirect_data: &str) -> Result<Address, Error> {
     let mut parser = Parser::new(redirect_data);
     if !parser.next_char_matches('(') {
         return Err(Error::invalid_redirect(redirect_data));
@@ -428,16 +415,15 @@ impl Node {
     /// container or does not contain a valid Duration.
     pub(crate) fn as_duration(&self) -> Result<Duration, Error> {
         let text_value = self.as_simple_value("duration")?.to_lowercase();
-        let (seconds_text, multiplier) =
-            if let Some(s) = text_value.strip_suffix("sec") {
-                (s, 1.0)
-            } else if let Some(s) = text_value.strip_suffix("ms") {
-                (s, 0.001)
-            } else if let Some(s) = text_value.strip_suffix("min") {
-                (s, 60.0)
-            } else {
-                (text_value.as_str(), 1.0)
-            };
+        let (seconds_text, multiplier) = if let Some(s) = text_value.strip_suffix("sec") {
+            (s, 1.0)
+        } else if let Some(s) = text_value.strip_suffix("ms") {
+            (s, 0.001)
+        } else if let Some(s) = text_value.strip_suffix("min") {
+            (s, 60.0)
+        } else {
+            (text_value.as_str(), 1.0)
+        };
         match seconds_text.trim_end().parse::<f64>() {
             Ok(value) => Ok(Duration::from_secs_f64(value * multiplier)),
             Err(_) => Err(self.invalid_value("duration")),

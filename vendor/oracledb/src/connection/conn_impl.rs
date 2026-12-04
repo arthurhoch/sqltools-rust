@@ -70,7 +70,9 @@ impl ConnImpl {
         old_password: &str,
         new_password: &str,
     ) -> Result<(), Error> {
-        self.client_ref.lock()?.change_password(old_password, new_password)
+        self.client_ref
+            .lock()?
+            .change_password(old_password, new_password)
     }
 
     /// Clears Deep Data Security state from the underlying client/session.
@@ -86,30 +88,25 @@ impl ConnImpl {
     }
 
     /// Establishes a connection to the database and returns it.
-    pub(crate) fn connect(
-        config: Config,
-        pool_id: String,
-    ) -> Result<ConnImpl, Error> {
+    pub(crate) fn connect(config: Config, pool_id: String) -> Result<ConnImpl, Error> {
         config.validate()?;
         let mut client = Client::new(config, pool_id);
         let db_info = client.connect()?;
         let client_ref = std::sync::Arc::new(std::sync::Mutex::new(client));
-        Ok(ConnImpl { client_ref, db_info, returned_to_pool: Instant::now() })
+        Ok(ConnImpl {
+            client_ref,
+            db_info,
+            returned_to_pool: Instant::now(),
+        })
     }
 
     /// Creates an empty temporary BLOB, CLOB, or NCLOB.
-    pub(crate) fn create_lob(
-        &self,
-        db_type: &'static DbType,
-    ) -> Result<Lob, Error> {
+    pub(crate) fn create_lob(&self, db_type: &'static DbType) -> Result<Lob, Error> {
         Lob::create_temp(self.client_ref.clone(), db_type)
     }
 
     /// Returns the current status of the connection.
-    pub(crate) fn get_status(
-        &self,
-        ping_interval_opt: Option<Duration>,
-    ) -> ConnImplStatus {
+    pub(crate) fn get_status(&self, ping_interval_opt: Option<Duration>) -> ConnImplStatus {
         if let Ok(client) = self.client_ref.lock()
             && client.requires_close()
         {
@@ -124,10 +121,7 @@ impl ConnImpl {
     }
 
     /// Returns the named database object type.
-    pub(crate) fn get_type(
-        &self,
-        name: &str,
-    ) -> Result<Arc<DbObjectType>, Error> {
+    pub(crate) fn get_type(&self, name: &str) -> Result<Arc<DbObjectType>, Error> {
         self.client_ref.lock()?.get_type(&self.client_ref, name)
     }
 
@@ -136,7 +130,9 @@ impl ConnImpl {
         &self,
         context: EndUserSecurityContext,
     ) -> Result<(), Error> {
-        self.client_ref.lock()?.set_end_user_security_context(context)
+        self.client_ref
+            .lock()?
+            .set_end_user_security_context(context)
     }
 
     /// Sets the returned to pool instant which is used in pool management.
@@ -154,11 +150,7 @@ impl ConnImpl {
     }
 
     /// Executes a SQL statement against the database.
-    pub fn execute(
-        &self,
-        sql: &str,
-        params: &[&dyn ToDbValue],
-    ) -> Result<ExecResult, Error> {
+    pub fn execute(&self, sql: &str, params: &[&dyn ToDbValue]) -> Result<ExecResult, Error> {
         self.statement(sql).build()?.execute(params)
     }
 
@@ -250,11 +242,7 @@ impl ConnImpl {
     }
 
     /// Executes a query against the database.
-    pub fn query(
-        &self,
-        sql: &str,
-        params: &[&dyn ToDbValue],
-    ) -> Result<Cursor, Error> {
+    pub fn query(&self, sql: &str, params: &[&dyn ToDbValue]) -> Result<Cursor, Error> {
         self.statement(sql).build()?.query(params)
     }
 
@@ -289,11 +277,7 @@ impl ConnImpl {
     }
 
     /// Executes a query against the database.
-    pub fn query_row(
-        &self,
-        sql: &str,
-        params: &[&dyn ToDbValue],
-    ) -> Result<Row, Error> {
+    pub fn query_row(&self, sql: &str, params: &[&dyn ToDbValue]) -> Result<Row, Error> {
         self.statement(sql)
             .prefetch_rows(1)
             .fetch_array_size(1)
@@ -320,10 +304,7 @@ impl ConnImpl {
     }
 
     /// Sets the call timeout configured on the connection.
-    pub fn set_call_timeout(
-        &self,
-        duration: Option<Duration>,
-    ) -> Result<(), Error> {
+    pub fn set_call_timeout(&self, duration: Option<Duration>) -> Result<(), Error> {
         self.client_ref.lock()?.set_call_timeout(duration)
     }
 
@@ -340,10 +321,7 @@ impl ConnImpl {
     /// same as calling dbms_application_info.set_client_identifier() but
     /// without executing a statement. The value is piggybacked to the database
     /// with the next network round trip.
-    pub fn set_pending_client_identifier(
-        &self,
-        client_identifier: &str,
-    ) -> Result<(), Error> {
+    pub fn set_pending_client_identifier(&self, client_identifier: &str) -> Result<(), Error> {
         self.client_ref
             .lock()?
             .set_pending_client_identifier(client_identifier);
@@ -354,10 +332,7 @@ impl ConnImpl {
     /// as calling dbms_application_info.set_client_info() but without
     /// executing a statement. The value is piggybacked to the database with
     /// the next network round trip.
-    pub fn set_pending_client_info(
-        &self,
-        client_info: &str,
-    ) -> Result<(), Error> {
+    pub fn set_pending_client_info(&self, client_info: &str) -> Result<(), Error> {
         self.client_ref.lock()?.set_pending_client_info(client_info);
         Ok(())
     }

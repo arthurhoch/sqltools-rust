@@ -54,11 +54,7 @@ use crate::write_buffer::WriteBuffer;
 pub(crate) trait Message {
     /// Deserializes a message. The default consists of deserializing a series
     /// of TTC messages.
-    fn deserialize(
-        &mut self,
-        client: &Client,
-        resp: &mut Response,
-    ) -> Result<(), Error>
+    fn deserialize(&mut self, client: &Client, resp: &mut Response) -> Result<(), Error>
     where
         Self: Message,
     {
@@ -159,32 +155,16 @@ pub(crate) trait Message {
         Self: Message,
     {
         match message_type {
-            constants::TTC_MSG_TYPE_BIT_VECTOR => {
-                resp.deserialize_bit_vector()
-            }
-            constants::TTC_MSG_TYPE_DESCRIBE_INFO => {
-                self.deserialize_describe_info(client, resp)
-            }
+            constants::TTC_MSG_TYPE_BIT_VECTOR => resp.deserialize_bit_vector(),
+            constants::TTC_MSG_TYPE_DESCRIBE_INFO => self.deserialize_describe_info(client, resp),
             constants::TTC_MSG_TYPE_END_OF_RESPONSE => Ok(()),
             constants::TTC_MSG_TYPE_ERROR => resp.read_error_info(client),
-            constants::TTC_MSG_TYPE_IO_VECTOR => {
-                self.deserialize_io_vector(client, resp)
-            }
-            constants::TTC_MSG_TYPE_LOB_DATA => {
-                self.deserialize_lob_data(client, resp)
-            }
-            constants::TTC_MSG_TYPE_PARAMETER => {
-                self.deserialize_return_parameters(client, resp)
-            }
-            constants::TTC_MSG_TYPE_RENEGOTIATE => {
-                self.deserialize_renegotiate(client, resp)
-            }
-            constants::TTC_MSG_TYPE_ROW_DATA => {
-                self.deserialize_row_data(client, resp)
-            }
-            constants::TTC_MSG_TYPE_ROW_HEADER => {
-                self.deserialize_row_header(client, resp)
-            }
+            constants::TTC_MSG_TYPE_IO_VECTOR => self.deserialize_io_vector(client, resp),
+            constants::TTC_MSG_TYPE_LOB_DATA => self.deserialize_lob_data(client, resp),
+            constants::TTC_MSG_TYPE_PARAMETER => self.deserialize_return_parameters(client, resp),
+            constants::TTC_MSG_TYPE_RENEGOTIATE => self.deserialize_renegotiate(client, resp),
+            constants::TTC_MSG_TYPE_ROW_DATA => self.deserialize_row_data(client, resp),
+            constants::TTC_MSG_TYPE_ROW_HEADER => self.deserialize_row_header(client, resp),
             constants::TTC_MSG_TYPE_SERVER_SIDE_PIGGYBACK => {
                 resp.deserialize_server_side_piggyback()
             }
@@ -221,11 +201,7 @@ pub(crate) trait Message {
 
     /// Returns whether the TTC message type that is being processed is the
     /// final message type and no further data is expected.
-    fn is_final_ttc_message_type(
-        &self,
-        client: &Client,
-        message_type: u8,
-    ) -> bool {
+    fn is_final_ttc_message_type(&self, client: &Client, message_type: u8) -> bool {
         if message_type == constants::TTC_MSG_TYPE_FLUSH_OUT_BINDS
             || message_type == constants::TTC_MSG_TYPE_RENEGOTIATE
         {
@@ -240,11 +216,7 @@ pub(crate) trait Message {
 
     /// Called after the data sent by the database has been deserialized. The
     /// default processing is to check the response for an error.
-    fn post_deserialize(
-        &mut self,
-        _client: &mut Client,
-        resp: &mut Response,
-    ) -> Result<(), Error> {
+    fn post_deserialize(&mut self, _client: &mut Client, resp: &mut Response) -> Result<(), Error> {
         resp.check_for_error()
     }
 
@@ -252,8 +224,7 @@ pub(crate) trait Message {
     fn pre_process(&mut self, _client: &mut Client) {}
 
     /// Called just before the data sent by the database is deserialized.
-    fn pre_deserialize(&mut self, _client: &mut Client, _resp: &mut Response) {
-    }
+    fn pre_deserialize(&mut self, _client: &mut Client, _resp: &mut Response) {}
 
     /// Returns whether or not a message needs to be sent a second time.
     fn resend_needed(&self) -> bool {
@@ -271,12 +242,7 @@ pub(crate) trait Message {
 
     /// Serializes the message's extended data to the write buffer. Only
     /// messages which require extended data need to implement this.
-    fn serialize_extended_data(
-        &self,
-        _client: &Client,
-        _buf: &mut WriteBuffer,
-    ) {
-    }
+    fn serialize_extended_data(&self, _client: &Client, _buf: &mut WriteBuffer) {}
 }
 
 pub(crate) use auth::AuthMessage;

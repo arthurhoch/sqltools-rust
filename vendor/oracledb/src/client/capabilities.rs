@@ -156,21 +156,15 @@ impl Capabilities {
             self.ttc_field_version = caps[CCAP_IX_FIELD_VERSION];
             self.compile_caps[CCAP_IX_FIELD_VERSION] = self.ttc_field_version;
         }
-        if caps.len() > CCAP_IX_TTC4
-            && caps[CCAP_IX_TTC4] & CCAP_VAL_EXPLICIT_BOUNDARY != 0
-        {
+        if caps.len() > CCAP_IX_TTC4 && caps[CCAP_IX_TTC4] & CCAP_VAL_EXPLICIT_BOUNDARY != 0 {
             self.supports_request_boundaries = true;
         }
         if caps.len() > CCAP_IX_FEATURE_BACKPORT2
-            && caps[CCAP_IX_FEATURE_BACKPORT2]
-                & CCAP_VAL_END_USER_SEC_CTX_PIGGYBACK
-                != 0
+            && caps[CCAP_IX_FEATURE_BACKPORT2] & CCAP_VAL_END_USER_SEC_CTX_PIGGYBACK != 0
         {
             self.supports_end_user_security_context = true;
         }
-        if caps.len() > CCAP_IX_TTC6
-            && caps[CCAP_IX_TTC6] & CCAP_VAL_TTC6_HA_READINESS != 0
-        {
+        if caps.len() > CCAP_IX_TTC6 && caps[CCAP_IX_TTC6] & CCAP_VAL_TTC6_HA_READINESS != 0 {
             self.supports_ha_readiness = true;
         }
     }
@@ -198,14 +192,12 @@ impl Capabilities {
             | CCAP_VAL_O7LOGON
             | CCAP_VAL_O8LOGON_LONG_IDENTIFIER
             | CCAP_VAL_O9LOGON_LONG_PASSWORD;
-        self.compile_caps[CCAP_IX_FEATURE_BACKPORT] =
-            CCAP_VAL_CTB_IMPLICIT_POOL;
+        self.compile_caps[CCAP_IX_FEATURE_BACKPORT] = CCAP_VAL_CTB_IMPLICIT_POOL;
         self.compile_caps[CCAP_IX_FIELD_VERSION] = self.ttc_field_version;
         self.compile_caps[CCAP_IX_SERVER_DEFINE_CONV] = 1;
         self.compile_caps[CCAP_IX_DEQUEUE_WITH_SELECTOR] = 1;
-        self.compile_caps[CCAP_IX_TTC1] = CCAP_VAL_FAST_BVEC
-            | CCAP_VAL_END_OF_CALL_STATUS
-            | CCAP_VAL_IND_RCD;
+        self.compile_caps[CCAP_IX_TTC1] =
+            CCAP_VAL_FAST_BVEC | CCAP_VAL_END_OF_CALL_STATUS | CCAP_VAL_IND_RCD;
         self.compile_caps[CCAP_IX_OCI1] =
             CCAP_VAL_FAST_SESSION_PROPAGATE | CCAP_VAL_APP_CTX_PIGGYBACK;
         self.compile_caps[CCAP_IX_TDS_VERSION] = CCAP_VAL_TDS_VERSION_MAX;
@@ -219,8 +211,7 @@ impl Capabilities {
             | CCAP_VAL_LOB_12C
             | CCAP_VAL_LOB_PREFETCH_DATA;
         self.compile_caps[CCAP_IX_UB2_DTY] = 1;
-        self.compile_caps[CCAP_IX_LOB2] =
-            CCAP_VAL_LOB2_QUASI | CCAP_VAL_LOB2_2GB_PREFETCH;
+        self.compile_caps[CCAP_IX_LOB2] = CCAP_VAL_LOB2_QUASI | CCAP_VAL_LOB2_2GB_PREFETCH;
         self.compile_caps[CCAP_IX_TTC3] = CCAP_VAL_IMPLICIT_RESULTS
             | CCAP_VAL_BIG_CHUNK_CLR
             | CCAP_VAL_KEEP_OUT_ORDER
@@ -228,27 +219,23 @@ impl Capabilities {
         self.compile_caps[CCAP_IX_TTC2] = CCAP_VAL_ZLNP;
         self.compile_caps[CCAP_IX_OCI2] = CCAP_VAL_DRCP;
         self.compile_caps[CCAP_IX_CLIENT_FN] = CCAP_VAL_CLIENT_FN_MAX;
-        self.compile_caps[CCAP_IX_SESS_SIGNATURE_VERSION] =
-            constants::TTC_FIELD_VERSION_12_2;
-        self.compile_caps[CCAP_IX_TTC4] = CCAP_VAL_INBAND_NOTIFICATION
-            | CCAP_VAL_EXPLICIT_BOUNDARY
-            | CCAP_VAL_FAST_RENEGOTIATION;
+        self.compile_caps[CCAP_IX_SESS_SIGNATURE_VERSION] = constants::TTC_FIELD_VERSION_12_2;
+        self.compile_caps[CCAP_IX_TTC4] =
+            CCAP_VAL_INBAND_NOTIFICATION | CCAP_VAL_EXPLICIT_BOUNDARY | CCAP_VAL_FAST_RENEGOTIATION;
         self.compile_caps[CCAP_IX_TTC5] = CCAP_VAL_VECTOR_SUPPORT
             | CCAP_VAL_TOKEN_SUPPORTED
             | CCAP_VAL_PIPELINING_SUPPORT
             | CCAP_VAL_PIPELINING_BREAK;
         self.compile_caps[CCAP_IX_VECTOR_FEATURES] =
             CCAP_VAL_VECTOR_FEATURE_BINARY | CCAP_VAL_VECTOR_FEATURE_SPARSE;
-        self.compile_caps[CCAP_IX_FEATURE_BACKPORT2] =
-            CCAP_VAL_END_USER_SEC_CTX_PIGGYBACK;
+        self.compile_caps[CCAP_IX_FEATURE_BACKPORT2] = CCAP_VAL_END_USER_SEC_CTX_PIGGYBACK;
         self.compile_caps[CCAP_IX_TTC6] = CCAP_VAL_TTC6_HA_READINESS;
     }
 
     fn init_runtime_caps(&mut self) {
         self.runtime_caps[RCAP_IX_COMPAT] = RCAP_VAL_COMPAT_81;
         self.runtime_caps[RCAP_IX_TZ] = RCAP_VAL_TZ_EX;
-        self.runtime_caps[RCAP_IX_TTC] =
-            RCAP_VAL_TTC_ZERO_COPY | RCAP_VAL_TTC_32K;
+        self.runtime_caps[RCAP_IX_TTC] = RCAP_VAL_TTC_ZERO_COPY | RCAP_VAL_TTC_32K;
     }
 
     /// Returns the maximum string size for the database.

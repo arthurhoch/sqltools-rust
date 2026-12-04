@@ -45,8 +45,7 @@ impl Packet {
         if self.packet_type != constants::PACKET_TYPE_DATA
             || self.data_flags & constants::TTC_DATA_FLAGS_END_OF_RESPONSE != 0
             || self.data_flags & constants::TTC_DATA_FLAGS_EOF != 0
-            || (self.buf.len() > 1
-                && self.buf[0] == constants::TTC_MSG_TYPE_RENEGOTIATE)
+            || (self.buf.len() > 1 && self.buf[0] == constants::TTC_MSG_TYPE_RENEGOTIATE)
         {
             true
         } else if let Some(last_byte) = self.buf.last() {
@@ -69,7 +68,11 @@ impl Packet {
     /// Returns the size of the header. Data packets are 10 bytes (because they
     /// include the data flags, unlike other packets).
     pub(crate) fn header_size(&self) -> usize {
-        if self.packet_type == constants::PACKET_TYPE_DATA { 10 } else { 8 }
+        if self.packet_type == constants::PACKET_TYPE_DATA {
+            10
+        } else {
+            8
+        }
     }
 
     /// Creates a new packet from the supplied buffer.
@@ -82,6 +85,11 @@ impl Packet {
             data_flags = u16::from_be_bytes(data[8..10].try_into().unwrap());
             buf = &data[10..];
         }
-        Packet { packet_type, packet_flags, data_flags, buf: buf.into() }
+        Packet {
+            packet_type,
+            packet_flags,
+            data_flags,
+            buf: buf.into(),
+        }
     }
 }

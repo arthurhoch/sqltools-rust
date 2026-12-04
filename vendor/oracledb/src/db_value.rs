@@ -90,9 +90,7 @@ impl PendingDbValue {
         match self {
             Self::DbObject(_) => {}
             Self::Cursor(statement) => client.return_statement(&statement),
-            Self::Lob(mut data) => {
-                client.add_lob_to_close(data.take_locator())
-            }
+            Self::Lob(mut data) => client.add_lob_to_close(data.take_locator()),
         }
     }
 
@@ -106,21 +104,16 @@ impl PendingDbValue {
         match self {
             Self::DbObject(pending_obj) => {
                 if let Some(object_type) = metadata.object_type()? {
-                    pending_obj.try_into_db_value(
-                        &object_type,
-                        client,
-                        client_ref,
-                    )
+                    pending_obj.try_into_db_value(&object_type, client, client_ref)
                 } else {
                     Err(Error::unsupported_db_type(metadata.db_type()))
                 }
             }
-            Self::Cursor(statement) => Ok(DbValue::Cursor(Box::new(
-                Cursor::new(Statement::new(client_ref.clone(), statement)),
-            ))),
-            Self::Lob(data) => {
-                Ok(DbValue::Lob(Lob::new(client_ref.clone(), data)))
-            }
+            Self::Cursor(statement) => Ok(DbValue::Cursor(Box::new(Cursor::new(Statement::new(
+                client_ref.clone(),
+                statement,
+            ))))),
+            Self::Lob(data) => Ok(DbValue::Lob(Lob::new(client_ref.clone(), data))),
         }
     }
 }
@@ -159,21 +152,15 @@ impl DbValue {
             constants::ORA_TYPE_NUM_BINARY_FLOAT => {
                 Ok(resp.read_value::<f32>()?.map(DbValue::BinaryFloat))
             }
-            constants::ORA_TYPE_NUM_BOOLEAN => {
-                Ok(resp.read_value::<bool>()?.map(DbValue::Boolean))
-            }
+            constants::ORA_TYPE_NUM_BOOLEAN => Ok(resp.read_value::<bool>()?.map(DbValue::Boolean)),
             constants::ORA_TYPE_NUM_DATE
             | constants::ORA_TYPE_NUM_TIMESTAMP
             | constants::ORA_TYPE_NUM_TIMESTAMP_TZ => Ok(resp
                 .read_value::<OracleTimestamp>()?
                 .map(DbValue::Timestamp)),
             constants::ORA_TYPE_NUM_TIMESTAMP_LTZ => {
-                if let Some(mut value) =
-                    resp.read_value::<OracleTimestamp>()?
-                {
-                    value.adjust_timestamp_ltz_to_utc(
-                        client.db_timezone_offset()?,
-                    )?;
+                if let Some(mut value) = resp.read_value::<OracleTimestamp>()? {
+                    value.adjust_timestamp_ltz_to_utc(client.db_timezone_offset()?)?;
                     Ok(Some(DbValue::Timestamp(value)))
                 } else {
                     Ok(None)
@@ -185,8 +172,7 @@ impl DbValue {
             constants::ORA_TYPE_NUM_INTERVAL_YM => Ok(resp
                 .read_value::<OracleIntervalYM>()?
                 .map(DbValue::IntervalYM)),
-            constants::ORA_TYPE_NUM_BINARY_INTEGER
-            | constants::ORA_TYPE_NUM_NUMBER => {
+            constants::ORA_TYPE_NUM_BINARY_INTEGER | constants::ORA_TYPE_NUM_NUMBER => {
                 Ok(resp.read_value::<OracleNumber>()?.map(DbValue::Number))
             }
             constants::ORA_TYPE_NUM_CHAR
@@ -211,19 +197,15 @@ impl DbValue {
                     Ok(Some(DbValue::Bytes(bytes.to_vec())))
                 }
             }
-            constants::ORA_TYPE_NUM_ROWID => {
-                match resp.read_short_length()? {
-                    0 => Ok(None),
-                    _ => Ok(Some(DbValue::Rowid(Rowid::deserialize(resp)?))),
-                }
-            }
+            constants::ORA_TYPE_NUM_ROWID => match resp.read_short_length()? {
+                0 => Ok(None),
+                _ => Ok(Some(DbValue::Rowid(Rowid::deserialize(resp)?))),
+            },
             constants::ORA_TYPE_NUM_UROWID => {
                 if in_fetch {
                     Ok(resp.deserialize_urowid()?.map(DbValue::String))
                 } else {
-                    Ok(Some(DbValue::String(
-                        resp.read_utf8_with_length()?.into(),
-                    )))
+                    Ok(Some(DbValue::String(resp.read_utf8_with_length()?.into())))
                 }
             }
             constants::ORA_TYPE_NUM_JSON => {
@@ -243,25 +225,19 @@ impl DbValue {
                     in_fetch,
                     statement.options(),
                 )?;
-                resp.add_pending_db_value(Some(PendingDbValue::Cursor(
-                    statement,
-                )));
+                resp.add_pending_db_value(Some(PendingDbValue::Cursor(statement)));
                 Ok(None)
             }
             constants::ORA_TYPE_NUM_OBJECT => {
                 let object = PendingDbObject::from_response(resp)?;
-                resp.add_pending_db_value(
-                    object.map(PendingDbValue::DbObject),
-                );
+                resp.add_pending_db_value(object.map(PendingDbValue::DbObject));
                 Ok(None)
             }
             _ => Err(Error::unsupported_db_type(db_type)),
         }?;
         if !in_fetch {
             let max_num_bytes = resp.read_sb4()? as isize;
-            if max_num_bytes < 0
-                && db_type.ora_type_num == constants::ORA_TYPE_NUM_BOOLEAN
-            {
+            if max_num_bytes < 0 && db_type.ora_type_num == constants::ORA_TYPE_NUM_BOOLEAN {
                 value = None;
             } else if max_num_bytes != 0
                 && let Some(ref internal_value) = value
@@ -301,20 +277,9 @@ impl DbValue {
             return Ok(last_row.clone_column(column_num));
         }
         if metadata.is_array() {
-            DbValue::array_from_response(
-                resp,
-                client,
-                statement,
-                metadata.db_type(),
-            )
+            DbValue::array_from_response(resp, client, statement, metadata.db_type())
         } else {
-            DbValue::scalar_from_response(
-                resp,
-                client,
-                statement,
-                metadata.db_type(),
-                in_fetch,
-            )
+            DbValue::scalar_from_response(resp, client, statement, metadata.db_type(), in_fetch)
         }
     }
 
@@ -346,34 +311,20 @@ impl fmt::Debug for DbValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Array(v) => f.debug_tuple("Array").field(v).finish(),
-            Self::BinaryDouble(v) => {
-                f.debug_tuple("BinaryDouble").field(v).finish()
-            }
-            Self::BinaryFloat(v) => {
-                f.debug_tuple("BinaryFloat").field(v).finish()
-            }
+            Self::BinaryDouble(v) => f.debug_tuple("BinaryDouble").field(v).finish(),
+            Self::BinaryFloat(v) => f.debug_tuple("BinaryFloat").field(v).finish(),
             Self::Boolean(v) => f.debug_tuple("Boolean").field(v).finish(),
             Self::Bytes(v) => crate::utils::bytes_debug_fmt(f, "Bytes", v),
             Self::Cursor(v) => write!(f, "{:#?}", v),
-            Self::DbCollection(v) => {
-                f.debug_tuple("DbCollection").field(v).finish()
-            }
+            Self::DbCollection(v) => f.debug_tuple("DbCollection").field(v).finish(),
             Self::DbObject(v) => f.debug_tuple("DbObject").field(v).finish(),
-            Self::IntervalDS(v) => {
-                f.debug_tuple("IntervalDS").field(&v.to_string()).finish()
-            }
-            Self::IntervalYM(v) => {
-                f.debug_tuple("IntervalYM").field(&v.to_string()).finish()
-            }
+            Self::IntervalDS(v) => f.debug_tuple("IntervalDS").field(&v.to_string()).finish(),
+            Self::IntervalYM(v) => f.debug_tuple("IntervalYM").field(&v.to_string()).finish(),
             Self::Json(v) => f.debug_tuple("Json").field(v).finish(),
             Self::Number(v) => f.debug_tuple("Number").field(v).finish(),
-            Self::Rowid(v) => {
-                f.debug_tuple("Rowid").field(&v.to_string()).finish()
-            }
+            Self::Rowid(v) => f.debug_tuple("Rowid").field(&v.to_string()).finish(),
             Self::String(v) => crate::utils::string_debug_fmt(f, "String", v),
-            Self::Timestamp(v) => {
-                f.debug_tuple("Timestamp").field(&v.to_string()).finish()
-            }
+            Self::Timestamp(v) => f.debug_tuple("Timestamp").field(&v.to_string()).finish(),
             Self::Vector(_) => write!(f, "vector"),
             Self::Lob(_) => write!(f, "lob"),
         }
@@ -391,9 +342,7 @@ pub trait FromDbValue<'a> {
 
     /// Converts the data from an internal database array format to a vector
     /// of the desired type, if possible.
-    fn from_db_value_array(
-        column_data: ColumnData<'a>,
-    ) -> Result<Vec<Self>, Error>
+    fn from_db_value_array(column_data: ColumnData<'a>) -> Result<Vec<Self>, Error>
     where
         Self: Sized,
     {
@@ -401,32 +350,21 @@ pub trait FromDbValue<'a> {
             ColumnData::Borrowed(Some(DbValue::Array(db_array))) => {
                 db_array.transform_ref::<Self>()
             }
-            ColumnData::Owned(Some(DbValue::Array(db_array))) => {
-                db_array.transform_owned::<Self>()
-            }
+            ColumnData::Owned(Some(DbValue::Array(db_array))) => db_array.transform_owned::<Self>(),
             _ => Err(Self::unsupported_conversion(column_data)),
         }
     }
 
     /// Helper function that returns an unsupported conversion error.
     fn unsupported_conversion(column_data: ColumnData<'a>) -> Error {
-        let to_type_name =
-            std::any::type_name::<Self>().split("::").last().unwrap();
+        let to_type_name = std::any::type_name::<Self>().split("::").last().unwrap();
         match column_data {
-            ColumnData::Borrowed(None) | ColumnData::Owned(None) => {
-                Error::value_was_null()
-            }
+            ColumnData::Borrowed(None) | ColumnData::Owned(None) => Error::value_was_null(),
             ColumnData::Borrowed(Some(db_value)) => {
-                Error::unsupported_conversion(
-                    db_value.type_name(),
-                    to_type_name,
-                )
+                Error::unsupported_conversion(db_value.type_name(), to_type_name)
             }
             ColumnData::Owned(Some(db_value)) => {
-                Error::unsupported_conversion(
-                    db_value.type_name(),
-                    to_type_name,
-                )
+                Error::unsupported_conversion(db_value.type_name(), to_type_name)
             }
         }
     }
@@ -544,9 +482,7 @@ impl<'a> FromDbValue<'a> for String {
             ColumnData::Owned(Some(DbValue::String(v))) => Ok(v),
             ColumnData::Borrowed(Some(DbValue::Rowid(v))) => Ok(v.to_string()),
             ColumnData::Owned(Some(DbValue::Rowid(v))) => Ok(v.to_string()),
-            ColumnData::Borrowed(Some(DbValue::Number(v))) => {
-                Ok(v.to_string())
-            }
+            ColumnData::Borrowed(Some(DbValue::Number(v))) => Ok(v.to_string()),
             ColumnData::Owned(Some(DbValue::Number(v))) => Ok(v.to_string()),
             _ => Err(Self::unsupported_conversion(column_data)),
         }
@@ -793,7 +729,11 @@ where
     }
 
     fn max_size(&self) -> usize {
-        if let Some(value) = self { <T>::max_size(value) } else { 0 }
+        if let Some(value) = self {
+            <T>::max_size(value)
+        } else {
+            0
+        }
     }
 }
 

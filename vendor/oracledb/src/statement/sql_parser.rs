@@ -49,10 +49,7 @@ impl SqlParser<'_> {
     ///   underscore, the dollar sign and the pound sign.
     /// - Non-quoted bind names cannot be Oracle Database Reserved Names (this
     ///   is left to the server to detct and return an appropriate error).
-    fn parse_bind_name(
-        &mut self,
-        statement: &mut CachedStatement,
-    ) -> Result<(), Error> {
+    fn parse_bind_name(&mut self, statement: &mut CachedStatement) -> Result<(), Error> {
         let mut quoted_name = false;
         let mut in_bind = false;
         let mut digits_only = false;
@@ -186,10 +183,7 @@ impl SqlParser<'_> {
 
     /// Parses the statement and stores the resuls of the parse into the given
     /// cached statement.
-    pub(crate) fn parse(
-        &mut self,
-        statement: &mut CachedStatement,
-    ) -> Result<(), Error> {
+    pub(crate) fn parse(&mut self, statement: &mut CachedStatement) -> Result<(), Error> {
         let mut initial_keyword_found = false;
         let mut last_was_string = false;
         let mut last_was_alpha = false;
@@ -212,9 +206,7 @@ impl SqlParser<'_> {
                     if keyword.to_uppercase() == "RETURNING" {
                         self.returning_keyword_found = true;
                     }
-                } else if self.returning_keyword_found
-                    && keyword.to_uppercase() == "INTO"
-                {
+                } else if self.returning_keyword_found && keyword.to_uppercase() == "INTO" {
                     statement.is_dml_returning = true;
                 }
             }

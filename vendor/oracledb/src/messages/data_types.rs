@@ -604,14 +604,26 @@ const DATA_TYPES: [DataType; 322] = [
         constants::ORA_TYPE_NUM_NUMBER,
         TYPE_REP_ORACLE,
     ),
-    DataType(DATA_TYPE_FLOAT, constants::ORA_TYPE_NUM_NUMBER, TYPE_REP_ORACLE),
+    DataType(
+        DATA_TYPE_FLOAT,
+        constants::ORA_TYPE_NUM_NUMBER,
+        TYPE_REP_ORACLE,
+    ),
     DataType(
         DATA_TYPE_STR,
         constants::ORA_TYPE_NUM_VARCHAR,
         TYPE_REP_UNIVERSAL,
     ),
-    DataType(DATA_TYPE_VNU, constants::ORA_TYPE_NUM_NUMBER, TYPE_REP_ORACLE),
-    DataType(DATA_TYPE_PDN, constants::ORA_TYPE_NUM_NUMBER, TYPE_REP_ORACLE),
+    DataType(
+        DATA_TYPE_VNU,
+        constants::ORA_TYPE_NUM_NUMBER,
+        TYPE_REP_ORACLE,
+    ),
+    DataType(
+        DATA_TYPE_PDN,
+        constants::ORA_TYPE_NUM_NUMBER,
+        TYPE_REP_ORACLE,
+    ),
     DataType(
         DATA_TYPE_VCS,
         constants::ORA_TYPE_NUM_VARCHAR,
@@ -623,20 +635,36 @@ const DATA_TYPES: [DataType; 322] = [
         TYPE_REP_UNIVERSAL,
     ),
     DataType(DATA_TYPE_OAC9, DATA_TYPE_OAC9, TYPE_REP_UNIVERSAL),
-    DataType(DATA_TYPE_UIN, constants::ORA_TYPE_NUM_NUMBER, TYPE_REP_ORACLE),
-    DataType(DATA_TYPE_SLS, constants::ORA_TYPE_NUM_NUMBER, TYPE_REP_ORACLE),
+    DataType(
+        DATA_TYPE_UIN,
+        constants::ORA_TYPE_NUM_NUMBER,
+        TYPE_REP_ORACLE,
+    ),
+    DataType(
+        DATA_TYPE_SLS,
+        constants::ORA_TYPE_NUM_NUMBER,
+        TYPE_REP_ORACLE,
+    ),
     DataType(
         DATA_TYPE_LVC,
         constants::ORA_TYPE_NUM_VARCHAR,
         TYPE_REP_UNIVERSAL,
     ),
-    DataType(DATA_TYPE_LVB, constants::ORA_TYPE_NUM_RAW, TYPE_REP_UNIVERSAL),
+    DataType(
+        DATA_TYPE_LVB,
+        constants::ORA_TYPE_NUM_RAW,
+        TYPE_REP_UNIVERSAL,
+    ),
     DataType(
         constants::ORA_TYPE_NUM_CHAR,
         constants::ORA_TYPE_NUM_CHAR,
         TYPE_REP_UNIVERSAL,
     ),
-    DataType(DATA_TYPE_AVC, constants::ORA_TYPE_NUM_CHAR, TYPE_REP_UNIVERSAL),
+    DataType(
+        DATA_TYPE_AVC,
+        constants::ORA_TYPE_NUM_CHAR,
+        TYPE_REP_UNIVERSAL,
+    ),
     DataType(
         constants::ORA_TYPE_NUM_BINARY_FLOAT,
         constants::ORA_TYPE_NUM_BINARY_FLOAT,
@@ -652,7 +680,11 @@ const DATA_TYPES: [DataType; 322] = [
         constants::ORA_TYPE_NUM_CURSOR,
         TYPE_REP_UNIVERSAL,
     ),
-    DataType(DATA_TYPE_RDD, constants::ORA_TYPE_NUM_ROWID, TYPE_REP_UNIVERSAL),
+    DataType(
+        DATA_TYPE_RDD,
+        constants::ORA_TYPE_NUM_ROWID,
+        TYPE_REP_UNIVERSAL,
+    ),
     DataType(DATA_TYPE_OSL, DATA_TYPE_OSL, TYPE_REP_UNIVERSAL),
     DataType(
         DATA_TYPE_EXT_NAMED,
@@ -694,16 +726,32 @@ const DATA_TYPES: [DataType; 322] = [
     ),
     DataType(DATA_TYPE_DJSON, DATA_TYPE_DJSON, TYPE_REP_UNIVERSAL),
     DataType(DATA_TYPE_CLV, DATA_TYPE_CLV, TYPE_REP_UNIVERSAL),
-    DataType(DATA_TYPE_DTR, constants::ORA_TYPE_NUM_NUMBER, TYPE_REP_ORACLE),
-    DataType(DATA_TYPE_DUN, constants::ORA_TYPE_NUM_NUMBER, TYPE_REP_ORACLE),
-    DataType(DATA_TYPE_DOP, constants::ORA_TYPE_NUM_NUMBER, TYPE_REP_ORACLE),
+    DataType(
+        DATA_TYPE_DTR,
+        constants::ORA_TYPE_NUM_NUMBER,
+        TYPE_REP_ORACLE,
+    ),
+    DataType(
+        DATA_TYPE_DUN,
+        constants::ORA_TYPE_NUM_NUMBER,
+        TYPE_REP_ORACLE,
+    ),
+    DataType(
+        DATA_TYPE_DOP,
+        constants::ORA_TYPE_NUM_NUMBER,
+        TYPE_REP_ORACLE,
+    ),
     DataType(
         DATA_TYPE_VST,
         constants::ORA_TYPE_NUM_VARCHAR,
         TYPE_REP_UNIVERSAL,
     ),
     DataType(DATA_TYPE_ODT, constants::ORA_TYPE_NUM_DATE, TYPE_REP_ORACLE),
-    DataType(DATA_TYPE_DOL, constants::ORA_TYPE_NUM_NUMBER, TYPE_REP_ORACLE),
+    DataType(
+        DATA_TYPE_DOL,
+        constants::ORA_TYPE_NUM_NUMBER,
+        TYPE_REP_ORACLE,
+    ),
     DataType(DATA_TYPE_TIME, DATA_TYPE_TIME, TYPE_REP_UNIVERSAL),
     DataType(DATA_TYPE_TIME_TZ, DATA_TYPE_TIME_TZ, TYPE_REP_UNIVERSAL),
     DataType(
@@ -726,7 +774,11 @@ const DATA_TYPES: [DataType; 322] = [
         constants::ORA_TYPE_NUM_INTERVAL_DS,
         TYPE_REP_UNIVERSAL,
     ),
-    DataType(DATA_TYPE_EDATE, constants::ORA_TYPE_NUM_DATE, TYPE_REP_ORACLE),
+    DataType(
+        DATA_TYPE_EDATE,
+        constants::ORA_TYPE_NUM_DATE,
+        TYPE_REP_ORACLE,
+    ),
     DataType(DATA_TYPE_ETIME, DATA_TYPE_ETIME, TYPE_REP_UNIVERSAL),
     DataType(DATA_TYPE_ETTZ, DATA_TYPE_ETTZ, TYPE_REP_UNIVERSAL),
     DataType(DATA_TYPE_ESTAMP, DATA_TYPE_ESTAMP, TYPE_REP_UNIVERSAL),
@@ -834,7 +886,9 @@ pub(crate) struct DataTypesMessage {
 
 impl DataTypesMessage {
     pub fn new() -> Self {
-        Self { db_timezone_offset: OracleIntervalDS::default() }
+        Self {
+            db_timezone_offset: OracleIntervalDS::default(),
+        }
     }
 }
 
@@ -848,9 +902,8 @@ impl Message for DataTypesMessage {
         if ttc_message_type != constants::TTC_MSG_TYPE_DATA_TYPES {
             return Err(resp.unknown_ttc_message_type(ttc_message_type));
         }
-        self.db_timezone_offset = OracleIntervalDS::from_buf(
-            resp.read_bytes(constants::ORA_TYPE_SIZE_INTERVAL_DS)?,
-        );
+        self.db_timezone_offset =
+            OracleIntervalDS::from_buf(resp.read_bytes(constants::ORA_TYPE_SIZE_INTERVAL_DS)?);
         loop {
             let data_type = resp.read_u16be()?;
             if data_type == 0 {
@@ -864,20 +917,12 @@ impl Message for DataTypesMessage {
         Ok(())
     }
 
-    fn is_final_ttc_message_type(
-        &self,
-        _client: &Client,
-        _message_type: u8,
-    ) -> bool {
+    fn is_final_ttc_message_type(&self, _client: &Client, _message_type: u8) -> bool {
         true
     }
 
     /// Called after the data sent by the database has been deserialized.
-    fn post_deserialize(
-        &mut self,
-        client: &mut Client,
-        _resp: &mut Response,
-    ) -> Result<(), Error> {
+    fn post_deserialize(&mut self, client: &mut Client, _resp: &mut Response) -> Result<(), Error> {
         client.set_db_timezone_offset(self.db_timezone_offset);
         Ok(())
     }

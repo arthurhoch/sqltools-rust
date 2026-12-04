@@ -81,9 +81,7 @@ impl LobOp<'_> {
     /// Returns the character set ID required for the operation.
     fn charset_id(&self, client: &Client) -> u16 {
         match self {
-            LobOp::CreateTemp { csfrm, .. }
-                if *csfrm == constants::CS_FORM_NCHAR =>
-            {
+            LobOp::CreateTemp { csfrm, .. } if *csfrm == constants::CS_FORM_NCHAR => {
                 client.get_ncharset_id()
             }
             LobOp::CreateTemp { .. } => constants::CHARSET_ID_UTF8,
@@ -126,10 +124,7 @@ impl LobOp<'_> {
     /// Returns the NULL LOB pointer value.
     fn null_lob_pointer(&self) -> u8 {
         match self {
-            LobOp::CreateTemp { .. }
-            | LobOp::IsOpen
-            | LobOp::FileExists
-            | LobOp::FileIsOpen => 1,
+            LobOp::CreateTemp { .. } | LobOp::IsOpen | LobOp::FileExists | LobOp::FileIsOpen => 1,
             _ => 0,
         }
     }
@@ -232,11 +227,7 @@ impl<'a> LobOpMessage<'a> {
 
 impl Message for LobOpMessage<'_> {
     /// Deserializes any LOB data payload returned for the operation.
-    fn deserialize_lob_data(
-        &mut self,
-        _client: &Client,
-        resp: &mut Response,
-    ) -> Result<(), Error> {
+    fn deserialize_lob_data(&mut self, _client: &Client, resp: &mut Response) -> Result<(), Error> {
         let bytes = resp.read_bytes_with_length()?;
         self.data.extend_from_slice(&bytes);
         Ok(())

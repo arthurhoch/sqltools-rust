@@ -68,15 +68,16 @@ impl Pool {
         let manager_config = actual_config.clone();
         let (tx, rx) = mpsc::channel();
         let contents = PoolContents::new(actual_config, tx);
-        let contents_ref =
-            std::sync::Arc::new(std::sync::Mutex::new(contents));
+        let contents_ref = std::sync::Arc::new(std::sync::Mutex::new(contents));
         let manager_contents_ref = contents_ref.clone();
         let bg_task = thread::spawn(move || {
-            let mut manager =
-                PoolManager::new(manager_contents_ref, rx, manager_config);
+            let mut manager = PoolManager::new(manager_contents_ref, rx, manager_config);
             manager.run();
         });
-        Ok(Self { contents_ref, bg_task: Some(bg_task) })
+        Ok(Self {
+            contents_ref,
+            bg_task: Some(bg_task),
+        })
     }
 
     /// Returns a connection from the pool.
@@ -87,9 +88,7 @@ impl Pool {
             PoolAcquireResponse::Connection(result) => result,
             PoolAcquireResponse::Wait(channel) => channel.recv().unwrap(),
         };
-        conn_impl_result.map(|conn_impl| {
-            Connection::create_pooled(conn_impl, &self.contents_ref)
-        })
+        conn_impl_result.map(|conn_impl| Connection::create_pooled(conn_impl, &self.contents_ref))
     }
 
     /// Returns the number of busy connections in the pool, or an error if the

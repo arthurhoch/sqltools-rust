@@ -47,25 +47,20 @@ impl FetchMessage<'_> {
         statement: &'statement mut CachedStatement,
         last_row: Option<DbRow>,
     ) -> FetchMessage<'statement> {
-        FetchMessage { statement, last_row }
+        FetchMessage {
+            statement,
+            last_row,
+        }
     }
 }
 
 impl Message for FetchMessage<'_> {
     /// Deserializes a TTC row data message.
-    fn deserialize_row_data(
-        &mut self,
-        client: &Client,
-        resp: &mut Response,
-    ) -> Result<(), Error> {
+    fn deserialize_row_data(&mut self, client: &Client, resp: &mut Response) -> Result<(), Error> {
         resp.deserialize_row_data(client, self.statement, true)
     }
 
-    fn post_deserialize(
-        &mut self,
-        client: &mut Client,
-        resp: &mut Response,
-    ) -> Result<(), Error> {
+    fn post_deserialize(&mut self, client: &mut Client, resp: &mut Response) -> Result<(), Error> {
         resp.check_for_statement_error(client, self.statement)
     }
 

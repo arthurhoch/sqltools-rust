@@ -69,9 +69,7 @@ impl PoolConfig {
 
     /// Validates the configuration.
     pub(crate) fn validate(&self) -> Result<(), Error> {
-        if self.max_connections() < self.min_connections()
-            || self.max_connections() == 0
-        {
+        if self.max_connections() < self.min_connections() || self.max_connections() == 0 {
             Err(Error::pool_max_invalid())
         } else if self.connection_increment() == 0
             && self.max_connections() != self.min_connections()
@@ -186,12 +184,8 @@ impl PoolConfig {
     /// Sets the connect string to use for connecting to the database. The
     /// connect string will be parsed and checked for validity and an error
     /// returned if the connect string is invalid.
-    pub fn set_connect_string(
-        mut self,
-        connect_string: &str,
-    ) -> Result<Self, Error> {
-        self.connection_config =
-            self.connection_config.set_connect_string(connect_string)?;
+    pub fn set_connect_string(mut self, connect_string: &str) -> Result<Self, Error> {
+        self.connection_config = self.connection_config.set_connect_string(connect_string)?;
         Ok(self)
     }
 
@@ -207,10 +201,7 @@ impl PoolConfig {
     }
 
     /// Sets the machine to use when connecting to the database.
-    pub fn set_machine(
-        mut self,
-        value: impl Into<String>,
-    ) -> Result<Self, Error> {
+    pub fn set_machine(mut self, value: impl Into<String>) -> Result<Self, Error> {
         self.connection_config = self.connection_config.set_machine(value)?;
         Ok(self)
     }
@@ -230,10 +221,7 @@ impl PoolConfig {
     }
 
     /// Sets the OS user to use when connecting to the database.
-    pub fn set_osuser(
-        mut self,
-        value: impl Into<String>,
-    ) -> Result<Self, Error> {
+    pub fn set_osuser(mut self, value: impl Into<String>) -> Result<Self, Error> {
         self.connection_config = self.connection_config.set_osuser(value)?;
         Ok(self)
     }
@@ -260,10 +248,7 @@ impl PoolConfig {
     }
 
     /// Sets the program name to use when connecting to the database.
-    pub fn set_program(
-        mut self,
-        value: impl Into<String>,
-    ) -> Result<Self, Error> {
+    pub fn set_program(mut self, value: impl Into<String>) -> Result<Self, Error> {
         self.connection_config = self.connection_config.set_program(value)?;
         Ok(self)
     }
@@ -271,8 +256,7 @@ impl PoolConfig {
     /// Sets the size to use for the statement cache associated with the
     /// connection to the database.
     pub fn set_stmtcachesize(mut self, value: usize) -> Self {
-        self.connection_config =
-            self.connection_config.set_stmtcachesize(value);
+        self.connection_config = self.connection_config.set_stmtcachesize(value);
         self
     }
 
@@ -290,15 +274,13 @@ impl PoolConfig {
 
     /// Sets the location to use for loading a wallet (ewallet.pem).
     pub fn set_wallet_location(mut self, value: impl Into<String>) -> Self {
-        self.connection_config =
-            self.connection_config.set_wallet_location(value);
+        self.connection_config = self.connection_config.set_wallet_location(value);
         self
     }
 
     /// Sets the password to use when loading a wallet (ewallet.pem).
     pub fn set_wallet_password(mut self, value: &str) -> Self {
-        self.connection_config =
-            self.connection_config.set_wallet_password(value);
+        self.connection_config = self.connection_config.set_wallet_password(value);
         self
     }
 

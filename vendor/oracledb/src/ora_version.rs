@@ -32,13 +32,7 @@ use std::fmt;
 
 /// Represents a version number used by Oracle Database (5 parts).
 #[derive(Clone, Debug)]
-pub struct OracleVersion(
-    pub usize,
-    pub usize,
-    pub usize,
-    pub usize,
-    pub usize,
-);
+pub struct OracleVersion(pub usize, pub usize, pub usize, pub usize, pub usize);
 
 impl fmt::Display for OracleVersion {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {

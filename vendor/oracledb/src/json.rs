@@ -151,10 +151,7 @@ struct OsonFieldName {
 
 /// Returns information about a container given its node type. Whether the node
 /// is shared or not and the number of children in the container are returned.
-fn get_container_info(
-    buf: &mut ReadBuffer,
-    node_type: u8,
-) -> Result<(bool, usize), Error> {
+fn get_container_info(buf: &mut ReadBuffer, node_type: u8) -> Result<(bool, usize), Error> {
     let children_bits: u8 = node_type & 0x18;
     if children_bits == 0 {
         Ok((false, buf.read_u8()? as usize))
@@ -198,11 +195,7 @@ impl JsonValue {
 impl OsonDecoderFieldNamesSeg {
     /// Decodes the names in the segment and adds them to the list of field
     /// names.
-    fn decode_names(
-        &self,
-        buf: &mut ReadBuffer,
-        names: &mut Vec<String>,
-    ) -> Result<(), Error> {
+    fn decode_names(&self, buf: &mut ReadBuffer, names: &mut Vec<String>) -> Result<(), Error> {
         // skip the hash id array
         let _ = buf.read_bytes(self.num_fields * self.lengths_size)?;
 
@@ -237,7 +230,12 @@ impl OsonDecoderFieldNamesSeg {
 
     /// Creates a new field names segment deocder and returns it.
     fn new(lengths_size: usize) -> Self {
-        Self { num_fields: 0, offsets_size: 0, seg_size: 0, lengths_size }
+        Self {
+            num_fields: 0,
+            offsets_size: 0,
+            seg_size: 0,
+            lengths_size,
+        }
     }
 }
 
@@ -256,9 +254,7 @@ impl OsonDecoder {
 
         // validate the OSON version is supported
         let version = buf.read_u8()?;
-        if version != OSON_VERSION_MAX_FNAME_255
-            && version != OSON_VERSION_MAX_FNAME_65535
-        {
+        if version != OSON_VERSION_MAX_FNAME_255 && version != OSON_VERSION_MAX_FNAME_65535 {
             return Err(Error::unsupported_oson_version(version));
         }
 
@@ -315,8 +311,7 @@ impl OsonDecoder {
         }
 
         // determine the size of the tree segment
-        let _tree_seg_size = if primary_flags & OSON_FLAG_TREE_SEG_UINT32 != 0
-        {
+        let _tree_seg_size = if primary_flags & OSON_FLAG_TREE_SEG_UINT32 != 0 {
             buf.read_u32be()?
         } else {
             buf.read_u16be()? as u32
@@ -366,16 +361,14 @@ impl OsonDecoder {
         buf: &mut ReadBuffer,
         node_type: u8,
     ) -> Result<JsonValue, Error> {
-        let (is_shared, mut num_children) =
-            get_container_info(buf, node_type)?;
+        let (is_shared, mut num_children) = get_container_info(buf, node_type)?;
         let mut obj: HashMap<String, JsonValue> = HashMap::new();
         let mut offsets_pos = if is_shared {
             let offset = get_offset(buf, node_type)?;
             let offsets_pos = buf.get_pos();
             buf.set_pos(self.tree_seg_pos + offset);
             let shared_node_type = buf.read_u8()?;
-            let (_, shared_num_children) =
-                get_container_info(buf, shared_node_type)?;
+            let (_, shared_num_children) = get_container_info(buf, shared_node_type)?;
             num_children = shared_num_children;
             offsets_pos
         } else {
@@ -402,10 +395,7 @@ impl OsonDecoder {
     }
 
     /// Decodes a single node and returns it.
-    fn decode_node(
-        &mut self,
-        buf: &mut ReadBuffer,
-    ) -> Result<JsonValue, Error> {
+    fn decode_node(&mut self, buf: &mut ReadBuffer) -> Result<JsonValue, Error> {
         let node_type = buf.read_u8()?;
         if node_type & 0x80 != 0 {
             if node_type & 0x40 == 0 {
@@ -423,38 +413,32 @@ impl OsonDecoder {
                 Ok(JsonValue::Timestamp(value))
             }
             OSON_TYPE_TIMESTAMP => {
-                let bytes =
-                    buf.read_bytes(constants::ORA_TYPE_SIZE_TIMESTAMP)?;
+                let bytes = buf.read_bytes(constants::ORA_TYPE_SIZE_TIMESTAMP)?;
                 let value = OracleTimestamp::from_buf(bytes);
                 Ok(JsonValue::Timestamp(value))
             }
             OSON_TYPE_TIMESTAMP_TZ => {
-                let bytes =
-                    buf.read_bytes(constants::ORA_TYPE_SIZE_TIMESTAMP_TZ)?;
+                let bytes = buf.read_bytes(constants::ORA_TYPE_SIZE_TIMESTAMP_TZ)?;
                 let value = OracleTimestamp::from_buf(bytes);
                 Ok(JsonValue::Timestamp(value))
             }
             OSON_TYPE_BINARY_DOUBLE => {
-                let bytes =
-                    buf.read_bytes(constants::ORA_TYPE_SIZE_BINARY_DOUBLE)?;
+                let bytes = buf.read_bytes(constants::ORA_TYPE_SIZE_BINARY_DOUBLE)?;
                 let value = f64::from_buf(bytes);
                 Ok(JsonValue::BinaryDouble(value))
             }
             OSON_TYPE_BINARY_FLOAT => {
-                let bytes =
-                    buf.read_bytes(constants::ORA_TYPE_SIZE_BINARY_FLOAT)?;
+                let bytes = buf.read_bytes(constants::ORA_TYPE_SIZE_BINARY_FLOAT)?;
                 let value = f32::from_buf(bytes);
                 Ok(JsonValue::BinaryFloat(value))
             }
             OSON_TYPE_INTERVAL_DS => {
-                let bytes =
-                    buf.read_bytes(constants::ORA_TYPE_SIZE_INTERVAL_DS)?;
+                let bytes = buf.read_bytes(constants::ORA_TYPE_SIZE_INTERVAL_DS)?;
                 let value = OracleIntervalDS::from_buf(bytes);
                 Ok(JsonValue::IntervalDS(value))
             }
             OSON_TYPE_INTERVAL_YM => {
-                let bytes =
-                    buf.read_bytes(constants::ORA_TYPE_SIZE_INTERVAL_YM)?;
+                let bytes = buf.read_bytes(constants::ORA_TYPE_SIZE_INTERVAL_YM)?;
                 let value = OracleIntervalYM::from_buf(bytes);
                 Ok(JsonValue::IntervalYM(value))
             }
@@ -561,9 +545,9 @@ impl OsonEncoder {
         // (greater than 255 bytes)
         self.examine_node(value);
         self.short_field_names_seg.process_field_names(0);
-        let num_short_field_names =
-            self.short_field_names_seg.field_names.len();
-        self.long_field_names_seg.process_field_names(num_short_field_names);
+        let num_short_field_names = self.short_field_names_seg.field_names.len();
+        self.long_field_names_seg
+            .process_field_names(num_short_field_names);
 
         // determine remaining flags and field id size
         flags |= OSON_FLAG_HASH_ID_UINT8 | OSON_FLAG_TINY_NODES_STAT;
@@ -590,8 +574,7 @@ impl OsonEncoder {
 
         // encode the values in the tree segment
         let segs = [&self.short_field_names_seg, &self.long_field_names_seg];
-        let mut tree_seg =
-            OsonEncoderTreeSeg::new(&segs, self.field_id_length);
+        let mut tree_seg = OsonEncoderTreeSeg::new(&segs, self.field_id_length);
         tree_seg.encode_node(value);
         let tree_seg_length = tree_seg.buf.len();
         if tree_seg_length > 65535 {
@@ -668,8 +651,7 @@ impl OsonEncoder {
     /// long field name segments.
     fn write_extended_header(&self, buf: &mut WriteBuffer) {
         // write the number of short field names
-        let num_short_field_names =
-            self.short_field_names_seg.field_names.len();
+        let num_short_field_names = self.short_field_names_seg.field_names.len();
         match self.field_id_length {
             1 => buf.write_u8(num_short_field_names.try_into().unwrap()),
             2 => buf.write_u16be(num_short_field_names.try_into().unwrap()),
@@ -706,7 +688,8 @@ impl OsonEncoderFieldNamesSeg {
         if field_name.name.len() <= 255 {
             self.buf.write_u8(field_name.name.len().try_into().unwrap());
         } else {
-            self.buf.write_u16be(field_name.name.len().try_into().unwrap());
+            self.buf
+                .write_u16be(field_name.name.len().try_into().unwrap());
         }
         self.buf.write_bytes(field_name.name.as_bytes());
         self.field_names.push(field_name);
@@ -714,7 +697,10 @@ impl OsonEncoderFieldNamesSeg {
 
     /// Creates a new OSON encoder field names segment.
     fn new() -> Self {
-        Self { buf: WriteBuffer::new(), field_names: Vec::new() }
+        Self {
+            buf: WriteBuffer::new(),
+            field_names: Vec::new(),
+        }
     }
 
     /// Processes the field names in preparation for encoding within OSON. The
@@ -722,9 +708,7 @@ impl OsonEncoderFieldNamesSeg {
     fn process_field_names(&mut self, field_id_offset: usize) {
         self.field_names
             .sort_by_key(|n| (n.hash_id, n.name.len(), n.name.clone()));
-        for (field_id, field_name) in
-            (field_id_offset + 1..).zip(self.field_names.iter_mut())
-        {
+        for (field_id, field_name) in (field_id_offset + 1..).zip(self.field_names.iter_mut()) {
             field_name.field_id = field_id;
         }
     }
@@ -766,7 +750,8 @@ impl OsonEncoderTreeSeg {
             self.encode_node(value);
         }
         for offset in offsets {
-            self.buf.write_u32be_at(offset.try_into().unwrap(), offsets_pos);
+            self.buf
+                .write_u32be_at(offset.try_into().unwrap(), offsets_pos);
             offsets_pos += 4;
         }
     }
@@ -783,9 +768,7 @@ impl OsonEncoderTreeSeg {
         self.buf.write_u8(final_node_type);
         match num_children {
             0..=255 => self.buf.write_u8(num_children.try_into().unwrap()),
-            256..=65535 => {
-                self.buf.write_u16be(num_children.try_into().unwrap())
-            }
+            256..=65535 => self.buf.write_u16be(num_children.try_into().unwrap()),
             _ => self.buf.write_u32be(num_children.try_into().unwrap()),
         }
     }
@@ -856,11 +839,7 @@ impl OsonEncoderTreeSeg {
             JsonValue::Timestamp(v) => {
                 if v.is_utc() {
                     self.buf.write_u8(OSON_TYPE_TIMESTAMP_TZ);
-                    v.to_buf(
-                        &mut self.buf,
-                        crate::DB_TYPE_TIMESTAMP_TZ,
-                        false,
-                    );
+                    v.to_buf(&mut self.buf, crate::DB_TYPE_TIMESTAMP_TZ, false);
                 } else if v.nanoseconds() == 0 {
                     self.buf.write_u8(OSON_TYPE_TIMESTAMP7);
                     v.to_buf(&mut self.buf, crate::DB_TYPE_DATE, false);
@@ -898,24 +877,25 @@ impl OsonEncoderTreeSeg {
             self.encode_node(value);
         }
         for offset in offsets {
-            self.buf.write_u32be_at(offset.try_into().unwrap(), offsets_pos);
+            self.buf
+                .write_u32be_at(offset.try_into().unwrap(), offsets_pos);
             offsets_pos += 4;
         }
     }
 
     /// Creates a new OSON encoder tree segment
-    fn new(
-        field_name_segs: &[&OsonEncoderFieldNamesSeg],
-        field_id_length: usize,
-    ) -> Self {
+    fn new(field_name_segs: &[&OsonEncoderFieldNamesSeg], field_id_length: usize) -> Self {
         let mut field_id_map: HashMap<String, usize> = HashMap::new();
         for seg in field_name_segs {
             for field_name in &seg.field_names {
-                field_id_map
-                    .insert(field_name.name.clone(), field_name.field_id);
+                field_id_map.insert(field_name.name.clone(), field_name.field_id);
             }
         }
-        Self { buf: WriteBuffer::new(), field_id_length, field_id_map }
+        Self {
+            buf: WriteBuffer::new(),
+            field_id_length,
+            field_id_map,
+        }
     }
 }
 
@@ -933,7 +913,12 @@ impl OsonFieldName {
         } else {
             hash_id &= 0xffff;
         }
-        Self { name: name.to_string(), hash_id, offset: 0, field_id: 0 }
+        Self {
+            name: name.to_string(),
+            hash_id,
+            offset: 0,
+            field_id: 0,
+        }
     }
 }
 
@@ -946,12 +931,7 @@ impl FromBufFallible for JsonValue {
 }
 
 impl ToBuf for JsonValue {
-    fn to_buf(
-        &self,
-        buf: &mut WriteBuffer,
-        _db_type: &'static DbType,
-        _write_length: bool,
-    ) {
+    fn to_buf(&self, buf: &mut WriteBuffer, _db_type: &'static DbType, _write_length: bool) {
         buf.write_qlocator(&OsonEncoder::new().encode(self))
     }
 }
@@ -959,34 +939,22 @@ impl ToBuf for JsonValue {
 impl fmt::Debug for JsonValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::BinaryDouble(v) => {
-                f.debug_tuple("BinaryDouble").field(v).finish()
-            }
-            Self::BinaryFloat(v) => {
-                f.debug_tuple("BinaryFloat").field(v).finish()
-            }
+            Self::BinaryDouble(v) => f.debug_tuple("BinaryDouble").field(v).finish(),
+            Self::BinaryFloat(v) => f.debug_tuple("BinaryFloat").field(v).finish(),
             Self::Boolean(v) => f.debug_tuple("Boolean").field(v).finish(),
-            Self::IntervalDS(v) => {
-                f.debug_tuple("IntervalDS").field(&v.to_string()).finish()
-            }
-            Self::IntervalYM(v) => {
-                f.debug_tuple("IntervalYM").field(&v.to_string()).finish()
-            }
+            Self::IntervalDS(v) => f.debug_tuple("IntervalDS").field(&v.to_string()).finish(),
+            Self::IntervalYM(v) => f.debug_tuple("IntervalYM").field(&v.to_string()).finish(),
             Self::JsonArray(v) => f.debug_tuple("JsonArray").field(v).finish(),
             Self::JsonId(v) => f
                 .debug_tuple("JsonId")
                 .field(&base16ct::upper::encode_string(v))
                 .finish(),
-            Self::JsonObject(v) => {
-                f.debug_tuple("JsonObject").field(v).finish()
-            }
+            Self::JsonObject(v) => f.debug_tuple("JsonObject").field(v).finish(),
             Self::Null => write!(f, "Null"),
             Self::Number(v) => f.debug_tuple("Number").field(v).finish(),
             Self::Raw(v) => crate::utils::bytes_debug_fmt(f, "Raw", v),
             Self::String(v) => crate::utils::string_debug_fmt(f, "String", v),
-            Self::Timestamp(v) => {
-                f.debug_tuple("Timestamp").field(&v.to_string()).finish()
-            }
+            Self::Timestamp(v) => f.debug_tuple("Timestamp").field(&v.to_string()).finish(),
             Self::Vector(v) => f.debug_tuple("Vector").field(v).finish(),
         }
     }

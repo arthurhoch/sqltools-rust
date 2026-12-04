@@ -77,8 +77,7 @@ fn main() -> Result<(), oracledb::Error> {
         test_config.proxy_user, test_config.user
     );
     admin_conn.execute(&alter_statement, &[])?;
-    let grant_statement =
-        format!("grant create session to {}", test_config.proxy_user);
+    let grant_statement = format!("grant create session to {}", test_config.proxy_user);
     admin_conn.execute(&grant_statement, &[])?;
 
     // grant read and write on the supplied directory

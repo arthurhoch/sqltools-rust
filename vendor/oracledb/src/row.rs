@@ -90,8 +90,7 @@ impl DbRow {
         value: PendingDbValue,
         metadata: &Metadata,
     ) -> Result<(), Error> {
-        self.column_values[index] =
-            Some(value.try_into_db_value(client, client_ref, metadata)?);
+        self.column_values[index] = Some(value.try_into_db_value(client, client_ref, metadata)?);
         Ok(())
     }
 
@@ -138,11 +137,10 @@ impl DbRow {
     /// complete.
     pub(crate) fn transpose_arrays(self) -> Vec<Self> {
         // extract the column values from the DbValue::Array enum
-        let mut columns_iter =
-            self.column_values.into_iter().map(|val| match val {
-                Some(DbValue::Array(array)) => array.column_values,
-                _ => unreachable!("returned data is always found in arrays"),
-            });
+        let mut columns_iter = self.column_values.into_iter().map(|val| match val {
+            Some(DbValue::Array(array)) => array.column_values,
+            _ => unreachable!("returned data is always found in arrays"),
+        });
 
         // create row accumulators based on the first column
         let first_column = match columns_iter.next() {
@@ -185,11 +183,11 @@ pub struct Row {
 
 impl Row {
     /// Creates a new row from the set of column values.
-    pub(crate) fn new(
-        column_info: &Arc<Vec<Metadata>>,
-        column_values: DbRow,
-    ) -> Self {
-        Self { column_info: Arc::clone(column_info), column_values }
+    pub(crate) fn new(column_info: &Arc<Vec<Metadata>>, column_values: DbRow) -> Self {
+        Self {
+            column_info: Arc::clone(column_info),
+            column_values,
+        }
     }
 
     /// Creates a new empty row with no column values or data.
@@ -209,10 +207,7 @@ impl Row {
     /// type. If a reference type is supplied, a reference is provided to the
     /// internal data, if possible. If an owned type is supplied, a copy of
     /// the internal data is made.
-    pub fn get<'a, T>(
-        &'a self,
-        col_index: impl ColumnIndex,
-    ) -> Result<T, Error>
+    pub fn get<'a, T>(&'a self, col_index: impl ColumnIndex) -> Result<T, Error>
     where
         T: FromDbValue<'a>,
     {
@@ -222,10 +217,7 @@ impl Row {
     }
 
     /// Returns the array at the given column index as a vector.
-    pub fn get_array<'a, T>(
-        &'a self,
-        col_index: impl ColumnIndex,
-    ) -> Result<Vec<T>, Error>
+    pub fn get_array<'a, T>(&'a self, col_index: impl ColumnIndex) -> Result<Vec<T>, Error>
     where
         T: FromDbValue<'a>,
     {
@@ -238,10 +230,7 @@ impl Row {
     /// type. Ownership of the data that was stored in the row at the given
     /// column index is transferred to the caller. If this is attempted with a
     /// reference type, an error will take place.
-    pub fn take<'a, T>(
-        &'a mut self,
-        col_index: impl ColumnIndex,
-    ) -> Result<T, Error>
+    pub fn take<'a, T>(&'a mut self, col_index: impl ColumnIndex) -> Result<T, Error>
     where
         T: FromDbValue<'a>,
     {
@@ -251,10 +240,7 @@ impl Row {
     }
 
     /// Returns the array at the given column index as a vector.
-    pub fn take_array<'a, T>(
-        &'a mut self,
-        col_index: impl ColumnIndex,
-    ) -> Result<Vec<T>, Error>
+    pub fn take_array<'a, T>(&'a mut self, col_index: impl ColumnIndex) -> Result<Vec<T>, Error>
     where
         T: FromDbValue<'a>,
     {
@@ -272,7 +258,12 @@ struct DebugColumn<'a> {
 
 impl<'a> fmt::Debug for DebugColumn<'a> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "type: {}, val: {:?}", self.metadata.data_type(), self.value)
+        write!(
+            f,
+            "type: {}, val: {:?}",
+            self.metadata.data_type(),
+            self.value
+        )
     }
 }
 

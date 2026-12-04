@@ -43,10 +43,7 @@ pub(crate) struct ErrorInfo {
 
 impl ErrorInfo {
     /// Deserializes the error information from the database response.
-    pub fn deserialize(
-        resp: &mut Response,
-        client: &Client,
-    ) -> Result<ErrorInfo, Error> {
+    pub fn deserialize(resp: &mut Response, client: &Client) -> Result<ErrorInfo, Error> {
         resp.deserialize_status()?;
         let _current_row_num = resp.read_ub4()?;
         let _error_num_short = resp.read_ub2()?;
@@ -83,8 +80,7 @@ impl ErrorInfo {
         }
         let error_num = resp.read_ub4()?;
         let rowcount = resp.read_ub8()?;
-        if client.supports_ttc_field_version(constants::TTC_FIELD_VERSION_20_1)
-        {
+        if client.supports_ttc_field_version(constants::TTC_FIELD_VERSION_20_1) {
             let _sql_type = resp.read_ub4()?;
             let _server_checksum = resp.read_ub4()?;
         }
@@ -99,7 +95,12 @@ impl ErrorInfo {
             })
         };
 
-        Ok(ErrorInfo { cursor_id, flags, rowcount, db_error })
+        Ok(ErrorInfo {
+            cursor_id,
+            flags,
+            rowcount,
+            db_error,
+        })
     }
 
     /// Returns the cursor id.

@@ -311,7 +311,10 @@ impl Transport {
             println!("{}\n", header);
         }
         let remaining = self.apply_deadline();
-        let mut transport = self.low_level_transport.take().ok_or_else(Error::not_connected)?;
+        let mut transport = self
+            .low_level_transport
+            .take()
+            .ok_or_else(Error::not_connected)?;
         remaining?;
         transport.shutdown()
     }

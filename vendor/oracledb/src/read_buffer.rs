@@ -41,14 +41,14 @@ pub(crate) struct ReadBuffer {
 
 impl ReadBuffer {
     /// Internal method returning a tuple providing an integer buffer and sign.
-    fn get_integer_buf_and_sign(
-        &mut self,
-        max_size: usize,
-    ) -> Result<(&[u8], bool), Error> {
+    fn get_integer_buf_and_sign(&mut self, max_size: usize) -> Result<(&[u8], bool), Error> {
         let length_byte = self.read_u8()?;
         let is_negative = length_byte & 0x80 != 0;
-        let length =
-            if is_negative { length_byte & 0x7f } else { length_byte };
+        let length = if is_negative {
+            length_byte & 0x7f
+        } else {
+            length_byte
+        };
         let buf = self.read_bytes(length as usize)?;
         if buf.len() > max_size {
             Err(Error::integer_too_large(max_size, buf.len()))
@@ -59,10 +59,7 @@ impl ReadBuffer {
 
     /// Internal method returning a buffer containing an unsigned integer. If a
     /// signed integer is in the buffer an error is returned instead.
-    fn get_unsigned_integer_buf(
-        &mut self,
-        max_size: usize,
-    ) -> Result<&[u8], Error> {
+    fn get_unsigned_integer_buf(&mut self, max_size: usize) -> Result<&[u8], Error> {
         let (buf, is_negative) = self.get_integer_buf_and_sign(max_size)?;
         if is_negative {
             Err(Error::unexpected_negative_integer())
@@ -79,7 +76,10 @@ impl ReadBuffer {
     /// Creates and returns a new ReadBuffer struct given a slice. The slice is
     /// copied so that the original source need not be retained.
     pub(crate) fn from_bytes(bytes: &[u8]) -> ReadBuffer {
-        ReadBuffer { buf: bytes.to_vec(), pos: 0 }
+        ReadBuffer {
+            buf: bytes.to_vec(),
+            pos: 0,
+        }
     }
 
     /// Creates and returns a new ReadBuffer struct given a series of packets.
@@ -98,10 +98,7 @@ impl ReadBuffer {
 
     /// Reads the specified number of bytes from the buffer. An error is
     /// returned if that number of bytes isn't available in the buffer.
-    pub(crate) fn read_bytes(
-        &mut self,
-        num_bytes: usize,
-    ) -> Result<&[u8], Error> {
+    pub(crate) fn read_bytes(&mut self, num_bytes: usize) -> Result<&[u8], Error> {
         if self.pos + num_bytes > self.buf.len() {
             Err(Error::out_of_data())
         } else {
@@ -112,9 +109,7 @@ impl ReadBuffer {
     }
 
     /// Reads an unsigned integer length followed by length-encoded bytes.
-    pub(crate) fn read_bytes_with_double_length(
-        &mut self,
-    ) -> Result<Cow<'_, [u8]>, Error> {
+    pub(crate) fn read_bytes_with_double_length(&mut self) -> Result<Cow<'_, [u8]>, Error> {
         let num_bytes = self.read_ub4()?;
         if num_bytes > 0 {
             self.read_bytes_with_length()
@@ -125,9 +120,7 @@ impl ReadBuffer {
 
     /// Reads length-encoded bytes from the buffer. An error is returned if
     /// those bytes are not available in the buffer.
-    pub(crate) fn read_bytes_with_length(
-        &mut self,
-    ) -> Result<Cow<'_, [u8]>, Error> {
+    pub(crate) fn read_bytes_with_length(&mut self) -> Result<Cow<'_, [u8]>, Error> {
         let len = self.read_short_length()?;
         if len != constants::TTC_LONG_LENGTH_INDICATOR {
             Ok(Cow::from(self.read_bytes(len as usize)?))
@@ -239,10 +232,7 @@ impl ReadBuffer {
 
     /// Reads the specified number of bytes from the buffer which are assumed
     /// to be valid UTF-8 encoded bytes, and returns a string reference.
-    pub(crate) fn read_utf8(
-        &mut self,
-        num_bytes: usize,
-    ) -> Result<&str, Error> {
+    pub(crate) fn read_utf8(&mut self, num_bytes: usize) -> Result<&str, Error> {
         Ok(std::str::from_utf8(self.read_bytes(num_bytes)?)?)
     }
 
@@ -250,13 +240,9 @@ impl ReadBuffer {
     /// length-encoded bytes which are assumed to be valid UTF-8 encoded bytes.
     /// An error is returned if either the integer or the bytes cannot be read
     /// from the buffer.
-    pub(crate) fn read_utf8_with_double_length(
-        &mut self,
-    ) -> Result<Cow<'_, str>, Error> {
+    pub(crate) fn read_utf8_with_double_length(&mut self) -> Result<Cow<'_, str>, Error> {
         match self.read_bytes_with_double_length()? {
-            Cow::Borrowed(bytes) => {
-                Ok(Cow::Borrowed(std::str::from_utf8(bytes)?))
-            }
+            Cow::Borrowed(bytes) => Ok(Cow::Borrowed(std::str::from_utf8(bytes)?)),
             Cow::Owned(vec) => Ok(Cow::Owned(String::from_utf8(vec)?)),
         }
     }
@@ -264,13 +250,9 @@ impl ReadBuffer {
     /// Reads length encoded bytes which are assumed to be valid UTF-8 encoded
     /// bytes. An error is returned if such a string cannot be read from the
     /// buffer.
-    pub(crate) fn read_utf8_with_length(
-        &mut self,
-    ) -> Result<Cow<'_, str>, Error> {
+    pub(crate) fn read_utf8_with_length(&mut self) -> Result<Cow<'_, str>, Error> {
         match self.read_bytes_with_length()? {
-            Cow::Borrowed(bytes) => {
-                Ok(Cow::Borrowed(std::str::from_utf8(bytes)?))
-            }
+            Cow::Borrowed(bytes) => Ok(Cow::Borrowed(std::str::from_utf8(bytes)?)),
             Cow::Owned(vec) => Ok(Cow::Owned(String::from_utf8(vec)?)),
         }
     }
@@ -303,8 +285,7 @@ impl ReadBuffer {
         } else {
             let _size = self.read_ub8()?;
             let _chunk_size = self.read_ub4()?;
-            let mut buf =
-                ReadBuffer::from_bytes(&self.read_bytes_with_length()?);
+            let mut buf = ReadBuffer::from_bytes(&self.read_bytes_with_length()?);
             let _locator = self.read_bytes_with_length()?;
             if buf.is_empty() {
                 Ok(None)

@@ -78,9 +78,7 @@ impl BindParameters<'_> {
     /// specified length.
     pub(crate) fn slice(&self, offset: usize, length: usize) -> Self {
         match self {
-            Self::Slice(params) => {
-                Self::Slice(&params[offset..offset + length])
-            }
+            Self::Slice(params) => Self::Slice(&params[offset..offset + length]),
             #[cfg(feature = "arrow")]
             Self::Arrow(batch) => Self::Arrow(batch.slice(offset, length)),
         }
@@ -98,13 +96,9 @@ impl BindParameters<'_> {
                 let mut first_row = true;
                 for row in *params {
                     if row.len() != binds.len() {
-                        return Err(Error::wrong_num_positional_binds(
-                            binds.len(),
-                            row.len(),
-                        ));
+                        return Err(Error::wrong_num_positional_binds(binds.len(), row.len()));
                     }
-                    for (value, bind_info) in row.iter().zip(binds.iter_mut())
-                    {
+                    for (value, bind_info) in row.iter().zip(binds.iter_mut()) {
                         bind_info.check_and_set_metadata(
                             first_row,
                             value.db_type(),
@@ -123,18 +117,11 @@ impl BindParameters<'_> {
                         batch.num_columns(),
                     ));
                 }
-                for (column, bind_info) in
-                    batch.columns().iter().zip(binds.iter_mut())
-                {
+                for (column, bind_info) in batch.columns().iter().zip(binds.iter_mut()) {
                     arrow::validate_column(column)?;
                     let db_type = arrow::column_db_type(column)?;
                     let max_size = arrow::column_max_size(column);
-                    bind_info.check_and_set_metadata(
-                        true,
-                        db_type,
-                        max_size,
-                        binds_changed,
-                    )?;
+                    bind_info.check_and_set_metadata(true, db_type, max_size, binds_changed)?;
                 }
             }
         }
@@ -151,11 +138,9 @@ impl BindParameters<'_> {
     ) {
         let metadata = bind_info.metadata.as_ref().unwrap();
         match self {
-            Self::Slice(params) => params[row_index][column_index].to_buf(
-                buf,
-                metadata.db_type(),
-                true,
-            ),
+            Self::Slice(params) => {
+                params[row_index][column_index].to_buf(buf, metadata.db_type(), true)
+            }
             #[cfg(feature = "arrow")]
             Self::Arrow(batch) => {
                 let column = batch.column(column_index);

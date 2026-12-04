@@ -31,11 +31,9 @@
 use arrow_array::Array;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{
-    Date32Type, Date64Type, Decimal128Type, Decimal256Type, Float16Type,
-    Float32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type,
-    TimestampMicrosecondType, TimestampMillisecondType,
-    TimestampNanosecondType, TimestampSecondType, UInt8Type, UInt16Type,
-    UInt32Type, UInt64Type,
+    Date32Type, Date64Type, Decimal128Type, Decimal256Type, Float16Type, Float32Type, Float64Type,
+    Int8Type, Int16Type, Int32Type, Int64Type, TimestampMicrosecondType, TimestampMillisecondType,
+    TimestampNanosecondType, TimestampSecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
 };
 use arrow_schema::DataType;
 use arrow_schema::TimeUnit;
@@ -66,40 +64,41 @@ pub(crate) fn column_db_type(
         | DataType::UInt64
         | DataType::Decimal128(_, _)
         | DataType::Decimal256(_, _) => Ok(crate::DB_TYPE_NUMBER),
-        DataType::Float16 | DataType::Float32 => {
-            Ok(crate::DB_TYPE_BINARY_FLOAT)
-        }
+        DataType::Float16 | DataType::Float32 => Ok(crate::DB_TYPE_BINARY_FLOAT),
         DataType::Float64 => Ok(crate::DB_TYPE_BINARY_DOUBLE),
         DataType::Date32 | DataType::Date64 => Ok(crate::DB_TYPE_TIMESTAMP),
         DataType::Timestamp(_, timezone) => {
-            if timezone.as_ref().is_some_and(|timezone| !timezone.is_empty()) {
+            if timezone
+                .as_ref()
+                .is_some_and(|timezone| !timezone.is_empty())
+            {
                 Ok(crate::DB_TYPE_TIMESTAMP_TZ)
             } else {
                 Ok(crate::DB_TYPE_TIMESTAMP)
             }
         }
-        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
-            Ok(crate::DB_TYPE_VARCHAR)
-        }
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => Ok(crate::DB_TYPE_VARCHAR),
         DataType::Binary
         | DataType::LargeBinary
         | DataType::FixedSizeBinary(_)
         | DataType::BinaryView => Ok(crate::DB_TYPE_RAW),
         DataType::Null => Ok(crate::DB_TYPE_NUMBER),
-        _ => {
-            Err(Error::unsupported_arrow_type(column.data_type().to_string()))
-        }
+        _ => Err(Error::unsupported_arrow_type(
+            column.data_type().to_string(),
+        )),
     }
 }
 
 /// Utility function that returns the maximum size of the data found within the
 /// Arrow column.
-pub(crate) fn column_max_size(
-    column: &std::sync::Arc<dyn arrow_array::Array>,
-) -> usize {
+pub(crate) fn column_max_size(column: &std::sync::Arc<dyn arrow_array::Array>) -> usize {
     macro_rules! max_size {
         ($e:expr) => {
-            $e.iter().flatten().map(|item| item.len()).max().unwrap_or(0)
+            $e.iter()
+                .flatten()
+                .map(|item| item.len())
+                .max()
+                .unwrap_or(0)
         };
     }
     match column.data_type() {
@@ -109,9 +108,7 @@ pub(crate) fn column_max_size(
         DataType::Binary => max_size!(column.as_binary::<i32>()),
         DataType::LargeBinary => max_size!(column.as_binary::<i64>()),
         DataType::BinaryView => max_size!(column.as_binary_view()),
-        DataType::FixedSizeBinary(_) => {
-            column.as_fixed_size_binary().value_length() as usize
-        }
+        DataType::FixedSizeBinary(_) => column.as_fixed_size_binary().value_length() as usize,
         _ => 0,
     }
 }
@@ -133,36 +130,28 @@ pub(crate) fn validate_column(
             let values = column.as_primitive::<TimestampSecondType>();
             (0..values.len()).any(|row_index| {
                 !values.is_null(row_index)
-                    && is_timestamp_out_of_oracle_range(
-                        values.value_as_datetime(row_index),
-                    )
+                    && is_timestamp_out_of_oracle_range(values.value_as_datetime(row_index))
             })
         }
         DataType::Timestamp(TimeUnit::Millisecond, _) => {
             let values = column.as_primitive::<TimestampMillisecondType>();
             (0..values.len()).any(|row_index| {
                 !values.is_null(row_index)
-                    && is_timestamp_out_of_oracle_range(
-                        values.value_as_datetime(row_index),
-                    )
+                    && is_timestamp_out_of_oracle_range(values.value_as_datetime(row_index))
             })
         }
         DataType::Timestamp(TimeUnit::Microsecond, _) => {
             let values = column.as_primitive::<TimestampMicrosecondType>();
             (0..values.len()).any(|row_index| {
                 !values.is_null(row_index)
-                    && is_timestamp_out_of_oracle_range(
-                        values.value_as_datetime(row_index),
-                    )
+                    && is_timestamp_out_of_oracle_range(values.value_as_datetime(row_index))
             })
         }
         DataType::Timestamp(TimeUnit::Nanosecond, _) => {
             let values = column.as_primitive::<TimestampNanosecondType>();
             (0..values.len()).any(|row_index| {
                 !values.is_null(row_index)
-                    && is_timestamp_out_of_oracle_range(
-                        values.value_as_datetime(row_index),
-                    )
+                    && is_timestamp_out_of_oracle_range(values.value_as_datetime(row_index))
             })
         }
         _ => false,
@@ -181,9 +170,7 @@ pub(crate) fn validate_column(
 /// must be converted to Oracle year -1 when binding; that conversion
 /// is currently missing.
 /// https://docs.rs/chrono/latest/chrono/struct.NaiveDate.html#calendar-date
-fn is_timestamp_out_of_oracle_range(
-    value: Option<chrono::NaiveDateTime>,
-) -> bool {
+fn is_timestamp_out_of_oracle_range(value: Option<chrono::NaiveDateTime>) -> bool {
     value.is_none_or(|value| !(-4711..=9999).contains(&value.year()))
 }
 
@@ -197,32 +184,33 @@ pub(crate) fn write_to_buf(
 ) {
     let is_null = column.is_null(row_index);
     let value: &dyn ToDbValue = match column.data_type() {
-        DataType::Boolean => {
-            &(!is_null).then(|| column.as_boolean().value(row_index))
+        DataType::Boolean => &(!is_null).then(|| column.as_boolean().value(row_index)),
+        DataType::Int8 => &(!is_null).then(|| column.as_primitive::<Int8Type>().value(row_index)),
+        DataType::Int16 => &(!is_null).then(|| column.as_primitive::<Int16Type>().value(row_index)),
+        DataType::Int32 => &(!is_null).then(|| column.as_primitive::<Int32Type>().value(row_index)),
+        DataType::Int64 => &(!is_null).then(|| column.as_primitive::<Int64Type>().value(row_index)),
+        DataType::UInt8 => &(!is_null).then(|| column.as_primitive::<UInt8Type>().value(row_index)),
+        DataType::UInt16 => {
+            &(!is_null).then(|| column.as_primitive::<UInt16Type>().value(row_index))
         }
-        DataType::Int8 => &(!is_null)
-            .then(|| column.as_primitive::<Int8Type>().value(row_index)),
-        DataType::Int16 => &(!is_null)
-            .then(|| column.as_primitive::<Int16Type>().value(row_index)),
-        DataType::Int32 => &(!is_null)
-            .then(|| column.as_primitive::<Int32Type>().value(row_index)),
-        DataType::Int64 => &(!is_null)
-            .then(|| column.as_primitive::<Int64Type>().value(row_index)),
-        DataType::UInt8 => &(!is_null)
-            .then(|| column.as_primitive::<UInt8Type>().value(row_index)),
-        DataType::UInt16 => &(!is_null)
-            .then(|| column.as_primitive::<UInt16Type>().value(row_index)),
-        DataType::UInt32 => &(!is_null)
-            .then(|| column.as_primitive::<UInt32Type>().value(row_index)),
-        DataType::UInt64 => &(!is_null)
-            .then(|| column.as_primitive::<UInt64Type>().value(row_index)),
+        DataType::UInt32 => {
+            &(!is_null).then(|| column.as_primitive::<UInt32Type>().value(row_index))
+        }
+        DataType::UInt64 => {
+            &(!is_null).then(|| column.as_primitive::<UInt64Type>().value(row_index))
+        }
         DataType::Float16 => &(!is_null).then(|| {
-            column.as_primitive::<Float16Type>().value(row_index).to_f32()
+            column
+                .as_primitive::<Float16Type>()
+                .value(row_index)
+                .to_f32()
         }),
-        DataType::Float32 => &(!is_null)
-            .then(|| column.as_primitive::<Float32Type>().value(row_index)),
-        DataType::Float64 => &(!is_null)
-            .then(|| column.as_primitive::<Float64Type>().value(row_index)),
+        DataType::Float32 => {
+            &(!is_null).then(|| column.as_primitive::<Float32Type>().value(row_index))
+        }
+        DataType::Float64 => {
+            &(!is_null).then(|| column.as_primitive::<Float64Type>().value(row_index))
+        }
         DataType::Decimal128(_, _) => &(!is_null).then(|| {
             let str_val = column
                 .as_primitive::<Decimal128Type>()
@@ -272,27 +260,15 @@ pub(crate) fn write_to_buf(
             .unwrap();
             OracleTimestamp::from(ts)
         }),
-        DataType::Utf8 => {
-            &(!is_null).then(|| column.as_string::<i32>().value(row_index))
-        }
-        DataType::Utf8View => {
-            &(!is_null).then(|| column.as_string_view().value(row_index))
-        }
-        DataType::LargeUtf8 => {
-            &(!is_null).then(|| column.as_string::<i64>().value(row_index))
-        }
-        DataType::Binary => {
-            &(!is_null).then(|| column.as_binary::<i32>().value(row_index))
-        }
+        DataType::Utf8 => &(!is_null).then(|| column.as_string::<i32>().value(row_index)),
+        DataType::Utf8View => &(!is_null).then(|| column.as_string_view().value(row_index)),
+        DataType::LargeUtf8 => &(!is_null).then(|| column.as_string::<i64>().value(row_index)),
+        DataType::Binary => &(!is_null).then(|| column.as_binary::<i32>().value(row_index)),
         DataType::FixedSizeBinary(_) => {
             &(!is_null).then(|| column.as_fixed_size_binary().value(row_index))
         }
-        DataType::BinaryView => {
-            &(!is_null).then(|| column.as_binary_view().value(row_index))
-        }
-        DataType::LargeBinary => {
-            &(!is_null).then(|| column.as_binary::<i64>().value(row_index))
-        }
+        DataType::BinaryView => &(!is_null).then(|| column.as_binary_view().value(row_index)),
+        DataType::LargeBinary => &(!is_null).then(|| column.as_binary::<i64>().value(row_index)),
         DataType::Null => &None::<OracleNumber>,
         _ => unreachable!("should be handled in column_db_type()"),
     };

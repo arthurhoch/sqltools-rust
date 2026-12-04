@@ -56,8 +56,7 @@ impl StatementCache {
             slot_num
         } else {
             let slot_num = self.free_used_slots.pop_front().unwrap();
-            let orig_info =
-                self.cached_statements[slot_num - 1].take().unwrap();
+            let orig_info = self.cached_statements[slot_num - 1].take().unwrap();
             self.slots_by_name.remove(orig_info.sql());
             self.close_cursor(&orig_info);
             slot_num
@@ -73,14 +72,10 @@ impl StatementCache {
         cache_statement: bool,
         options: &StatementOptions,
     ) -> CachedStatement {
-        let cached_info =
-            self.cached_statements[slot_num - 1].as_ref().unwrap();
+        let cached_info = self.cached_statements[slot_num - 1].as_ref().unwrap();
         let mut info = cached_info.clone_with_options(options);
-        let fetch_lobs_changed =
-            cached_info.options().fetch_lobs() != options.fetch_lobs();
-        if let Some(index) =
-            self.free_used_slots.iter().position(|x| *x == slot_num)
-        {
+        let fetch_lobs_changed = cached_info.options().fetch_lobs() != options.fetch_lobs();
+        if let Some(index) = self.free_used_slots.iter().position(|x| *x == slot_num) {
             self.free_used_slots.remove(index);
             if !cache_statement {
                 self.slots_by_name.remove(cached_info.sql());
@@ -146,11 +141,9 @@ impl StatementCache {
         options: &StatementOptions,
     ) -> Result<CachedStatement, Error> {
         match self.slots_by_name.get(sql) {
-            Some(slot_num) => Ok(self.get_statement_from_entry(
-                *slot_num,
-                cache_statement,
-                options,
-            )),
+            Some(slot_num) => {
+                Ok(self.get_statement_from_entry(*slot_num, cache_statement, options))
+            }
             None => self.get_statement_no_entry(sql, cache_statement, options),
         }
     }

@@ -625,7 +625,7 @@ impl<'a> GridView<'a> {
                 .map(|col| self.sql_value(row, col))
                 .collect::<io::Result<Vec<_>>>()?;
             match (format, self.transposed) {
-                (GridFormat::SqlExpression, true) | (GridFormat::SqlInList, true) => {
+                (GridFormat::SqlExpression | GridFormat::SqlInList, true) => {
                     let name = quote_identifier(&self.row_label(row));
                     if format == GridFormat::SqlInList {
                         out.push_str("AND ");

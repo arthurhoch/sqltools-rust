@@ -92,25 +92,19 @@ impl OracleTimestamp {
                     self.year, self.month, self.day
                 ))
             })?
-            .and_hms_opt(
-                self.hour.into(),
-                self.minute.into(),
-                self.second.into(),
-            )
+            .and_hms_opt(self.hour.into(), self.minute.into(), self.second.into())
             .ok_or_else(|| {
                 Error::out_of_range(format!(
                     "invalid time: {}:{}:{}",
                     self.hour, self.minute, self.second,
                 ))
             })?;
-            let new_date = date
-                .checked_sub_signed(db_timezone_offset)
-                .ok_or_else(|| {
-                    Error::out_of_range(format!(
-                        "overflow adding offset {} to date {}",
-                        date, db_timezone_offset
-                    ))
-                })?;
+            let new_date = date.checked_sub_signed(db_timezone_offset).ok_or_else(|| {
+                Error::out_of_range(format!(
+                    "overflow adding offset {} to date {}",
+                    date, db_timezone_offset
+                ))
+            })?;
             self.year = new_date.year().try_into().unwrap();
             self.month = new_date.month().try_into().unwrap();
             self.day = new_date.day().try_into().unwrap();
@@ -123,20 +117,15 @@ impl OracleTimestamp {
 
     #[cfg(feature = "arrow")]
     /// Returns the timestamp in the specified Arrow time unit.
-    pub(crate) fn to_timestamp(
-        self,
-        time_unit: TimeUnit,
-    ) -> Result<i64, Error> {
+    pub(crate) fn to_timestamp(self, time_unit: TimeUnit) -> Result<i64, Error> {
         let timestamp = chrono::NaiveDateTime::try_from(self)?.and_utc();
         match time_unit {
             TimeUnit::Second => Ok(timestamp.timestamp()),
             TimeUnit::Millisecond => Ok(timestamp.timestamp_millis()),
             TimeUnit::Microsecond => Ok(timestamp.timestamp_micros()),
-            TimeUnit::Nanosecond => {
-                timestamp.timestamp_nanos_opt().ok_or_else(|| {
-                    Error::out_of_range("timestamp is outside Arrow range")
-                })
-            }
+            TimeUnit::Nanosecond => timestamp
+                .timestamp_nanos_opt()
+                .ok_or_else(|| Error::out_of_range("timestamp is outside Arrow range")),
         }
     }
 
@@ -245,12 +234,7 @@ impl fmt::Display for OracleTimestamp {
         write!(
             f,
             "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
-            self.year,
-            self.month,
-            self.day,
-            self.hour,
-            self.minute,
-            self.second,
+            self.year, self.month, self.day, self.hour, self.minute, self.second,
         )?;
         if self.nanoseconds != 0 {
             write!(f, ".{:09}", self.nanoseconds)?;
@@ -264,7 +248,9 @@ impl fmt::Display for OracleTimestamp {
 
 impl fmt::Debug for OracleTimestamp {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.debug_tuple("OracleTimestamp").field(&self.to_string()).finish()
+        f.debug_tuple("OracleTimestamp")
+            .field(&self.to_string())
+            .finish()
     }
 }
 
@@ -289,20 +275,13 @@ impl FromBuf for OracleTimestamp {
 }
 
 impl ToBuf for OracleTimestamp {
-    fn to_buf(
-        &self,
-        buf: &mut WriteBuffer,
-        db_type: &'static DbType,
-        write_length: bool,
-    ) {
+    fn to_buf(&self, buf: &mut WriteBuffer, db_type: &'static DbType, write_length: bool) {
         let mut actual_db_type = db_type;
         if db_type == crate::DB_TYPE_TIMESTAMP && self.nanoseconds() == 0 {
             actual_db_type = crate::DB_TYPE_DATE;
         }
         if write_length {
-            buf.write_u8(
-                actual_db_type.buffer_size_factor.try_into().unwrap(),
-            );
+            buf.write_u8(actual_db_type.buffer_size_factor.try_into().unwrap());
         }
         buf.write_u8((self.year() / 100 + 100).try_into().unwrap());
         buf.write_u8((self.year() % 100 + 100).try_into().unwrap());
@@ -339,36 +318,32 @@ impl From<chrono::NaiveDateTime> for OracleTimestamp {
 impl TryFrom<OracleTimestamp> for chrono::NaiveDateTime {
     type Error = Error;
     fn try_from(ts: OracleTimestamp) -> Result<Self, Self::Error> {
-        chrono::NaiveDate::from_ymd_opt(
-            ts.year().into(),
-            ts.month().into(),
-            ts.day().into(),
-        )
-        .ok_or_else(|| {
-            Error::out_of_range(format!(
-                "invalid year-month-day: {}-{}-{}",
-                ts.year(),
-                ts.month(),
-                ts.day()
-            ))
-        })?
-        .and_hms_nano_opt(
-            ts.hour().into(),
-            ts.minute().into(),
-            ts.second().into(),
-            ts.nanoseconds(),
-        )
-        .ok_or_else(|| {
-            Error::out_of_range(format!(
-                "invalid timestamp: {}-{}-{} {}:{}:{}.{:09}",
-                ts.year(),
-                ts.month(),
-                ts.day(),
-                ts.hour(),
-                ts.minute(),
-                ts.second(),
-                ts.nanoseconds()
-            ))
-        })
+        chrono::NaiveDate::from_ymd_opt(ts.year().into(), ts.month().into(), ts.day().into())
+            .ok_or_else(|| {
+                Error::out_of_range(format!(
+                    "invalid year-month-day: {}-{}-{}",
+                    ts.year(),
+                    ts.month(),
+                    ts.day()
+                ))
+            })?
+            .and_hms_nano_opt(
+                ts.hour().into(),
+                ts.minute().into(),
+                ts.second().into(),
+                ts.nanoseconds(),
+            )
+            .ok_or_else(|| {
+                Error::out_of_range(format!(
+                    "invalid timestamp: {}-{}-{} {}:{}:{}.{:09}",
+                    ts.year(),
+                    ts.month(),
+                    ts.day(),
+                    ts.hour(),
+                    ts.minute(),
+                    ts.second(),
+                    ts.nanoseconds()
+                ))
+            })
     }
 }

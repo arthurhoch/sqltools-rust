@@ -77,8 +77,10 @@ impl Response {
         client_ref: &ClientRef,
         statement: &mut CachedStatement,
     ) -> Result<(), Error> {
-        let cursors =
-            self.pending_values.iter_mut().filter_map(|value| match value {
+        let cursors = self
+            .pending_values
+            .iter_mut()
+            .filter_map(|value| match value {
                 Some(PendingDbValue::Cursor(statement)) => Some(statement),
                 _ => None,
             });
@@ -121,10 +123,7 @@ impl Response {
     }
 
     /// Records one pending value position while deserializing rows.
-    pub(crate) fn add_pending_db_value(
-        &mut self,
-        value: Option<PendingDbValue>,
-    ) {
+    pub(crate) fn add_pending_db_value(&mut self, value: Option<PendingDbValue>) {
         self.pending_values.push(value);
     }
 
@@ -140,7 +139,8 @@ impl Response {
 
     /// Checks to see if any error has taken place and, if so, returns it.
     pub(crate) fn check_for_error(&mut self) -> Result<(), Error> {
-        self.take_db_error().map_or(Ok(()), |e| Err(Error::db_error(e)))
+        self.take_db_error()
+            .map_or(Ok(()), |e| Err(Error::db_error(e)))
     }
 
     /// Checks to see if any error has taken place after executing a statement
@@ -153,9 +153,7 @@ impl Response {
         statement: &mut CachedStatement,
     ) -> Result<(), Error> {
         if let Some(db_error) = self.take_db_error() {
-            if statement.is_query()
-                && db_error.code() == constants::DB_ERR_NUM_NO_DATA_FOUND
-            {
+            if statement.is_query() && db_error.code() == constants::DB_ERR_NUM_NO_DATA_FOUND {
                 self.end_of_fetch = true;
                 Ok(())
             } else {
@@ -213,12 +211,9 @@ impl Response {
         in_fetch: bool,
     ) -> Result<(), Error> {
         let metadata = statement.out_metadata();
-        let mut column_values: Vec<Option<DbValue>> =
-            Vec::with_capacity(metadata.len());
+        let mut column_values: Vec<Option<DbValue>> = Vec::with_capacity(metadata.len());
         for (i, metadata) in statement.out_metadata().iter().enumerate() {
-            let value = DbValue::from_response(
-                self, client, statement, metadata, in_fetch, i,
-            )?;
+            let value = DbValue::from_response(self, client, statement, metadata, in_fetch, i)?;
             column_values.push(value);
         }
         let db_row = DbRow::new(column_values);
@@ -232,9 +227,7 @@ impl Response {
 
     /// Deserializes a server side piggyback. These contain data from the
     /// server on which the client may need to operate.
-    pub(crate) fn deserialize_server_side_piggyback(
-        &mut self,
-    ) -> Result<(), Error> {
+    pub(crate) fn deserialize_server_side_piggyback(&mut self) -> Result<(), Error> {
         let opcode = self.read_u8()?;
         match opcode {
             constants::TTC_SERVER_PIGGYBACK_LTXID => {
@@ -308,14 +301,11 @@ impl Response {
     }
 
     /// Deserializes a universal rowid from the buffer.
-    pub(crate) fn deserialize_urowid(
-        &mut self,
-    ) -> Result<Option<String>, Error> {
+    pub(crate) fn deserialize_urowid(&mut self) -> Result<Option<String>, Error> {
         if self.read_bytes_with_length()?.is_empty() {
             Ok(None)
         } else {
-            let mut buf =
-                ReadBuffer::from_bytes(&self.read_bytes_with_length()?);
+            let mut buf = ReadBuffer::from_bytes(&self.read_bytes_with_length()?);
             if buf.read_u8()? == 1 {
                 Ok(Some(Rowid::from_buf(&mut buf)?.to_string()))
             } else {
@@ -343,13 +333,7 @@ impl Response {
         statement: &mut CachedStatement,
     ) -> Result<(), Error> {
         self.resolve_object_types(client, client_ref, statement)
-            .and_then(|_| {
-                self.finalize_rows(
-                    client,
-                    client_ref,
-                    statement.out_metadata(),
-                )
-            })
+            .and_then(|_| self.finalize_rows(client, client_ref, statement.out_metadata()))
             .inspect_err(|_| self.cleanup_pending_values(client))
     }
 
@@ -454,10 +438,7 @@ impl Response {
         }
     }
 
-    pub(crate) fn process_keyword_value_pairs(
-        &mut self,
-        num_pairs: u16,
-    ) -> Result<(), Error> {
+    pub(crate) fn process_keyword_value_pairs(&mut self, num_pairs: u16) -> Result<(), Error> {
         for _ in 0..num_pairs {
             let text_value = self.read_utf8_with_double_length()?.to_string();
             let _binary_value = self.read_bytes_with_double_length()?;
@@ -486,33 +467,22 @@ impl Response {
         Ok(())
     }
 
-    pub(crate) fn read_bytes(
-        &mut self,
-        num_bytes: usize,
-    ) -> Result<&[u8], Error> {
+    pub(crate) fn read_bytes(&mut self, num_bytes: usize) -> Result<&[u8], Error> {
         self.buf.read_bytes(num_bytes)
     }
 
-    pub(crate) fn read_bytes_with_length(
-        &mut self,
-    ) -> Result<Cow<'_, [u8]>, Error> {
+    pub(crate) fn read_bytes_with_length(&mut self) -> Result<Cow<'_, [u8]>, Error> {
         self.buf.read_bytes_with_length()
     }
 
-    pub(crate) fn read_bytes_with_double_length(
-        &mut self,
-    ) -> Result<Cow<'_, [u8]>, Error> {
+    pub(crate) fn read_bytes_with_double_length(&mut self) -> Result<Cow<'_, [u8]>, Error> {
         self.buf.read_bytes_with_double_length()
     }
 
-    pub(crate) fn read_error_info(
-        &mut self,
-        client: &Client,
-    ) -> Result<(), Error> {
+    pub(crate) fn read_error_info(&mut self, client: &Client) -> Result<(), Error> {
         let error_info = ErrorInfo::deserialize(self, client)?;
         if error_info.is_compilation_warning() {
-            self.warning =
-                Some("creation succeeded with compilation errors".to_string());
+            self.warning = Some("creation succeeded with compilation errors".to_string());
         }
         self.error_info = Some(error_info);
         Ok(())
@@ -584,10 +554,7 @@ impl Response {
 
     /// Reads the specified number of bytes from the buffer which are assumed
     /// to be valid UTF-8 encoded bytes, and returns a string reference.
-    pub(crate) fn read_utf8(
-        &mut self,
-        num_bytes: usize,
-    ) -> Result<&str, Error> {
+    pub(crate) fn read_utf8(&mut self, num_bytes: usize) -> Result<&str, Error> {
         self.buf.read_utf8(num_bytes)
     }
 
@@ -595,18 +562,14 @@ impl Response {
     /// length-encoded bytes which are assumed to be valid UTF-8 encoded bytes.
     /// An error is returned if either the integer or the bytes cannot be read
     /// from the buffer.
-    pub(crate) fn read_utf8_with_double_length(
-        &mut self,
-    ) -> Result<Cow<'_, str>, Error> {
+    pub(crate) fn read_utf8_with_double_length(&mut self) -> Result<Cow<'_, str>, Error> {
         self.buf.read_utf8_with_double_length()
     }
 
     /// Reads length encoded bytes which are assumed to be valid UTF-8 encoded
     /// bytes. An error is returned if such a string cannot be read from the
     /// buffer.
-    pub(crate) fn read_utf8_with_length(
-        &mut self,
-    ) -> Result<Cow<'_, str>, Error> {
+    pub(crate) fn read_utf8_with_length(&mut self) -> Result<Cow<'_, str>, Error> {
         self.buf.read_utf8_with_length()
     }
 
@@ -646,8 +609,7 @@ impl Response {
             other_rows.append(&mut final_rows);
             self.rows = Some(other_rows);
         }
-        let mut pending_values =
-            std::mem::take(&mut other_resp.pending_values);
+        let mut pending_values = std::mem::take(&mut other_resp.pending_values);
         pending_values.append(&mut self.pending_values);
         self.pending_values = pending_values;
         if let Some(error_info) = self.error_info.as_mut()

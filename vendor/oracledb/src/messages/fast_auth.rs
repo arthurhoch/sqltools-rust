@@ -75,26 +75,23 @@ impl Message for FastAuthMessage {
         message_type: u8,
     ) -> Result<(), Error> {
         match message_type {
-            constants::TTC_MSG_TYPE_PROTOCOL => self
-                .protocol_message
+            constants::TTC_MSG_TYPE_PROTOCOL => {
+                self.protocol_message
+                    .deserialize_ttc_message(client, resp, message_type)
+            }
+            constants::TTC_MSG_TYPE_DATA_TYPES => {
+                self.data_types_message
+                    .deserialize_ttc_message(client, resp, message_type)
+            }
+            _ => self
+                .auth_message
                 .deserialize_ttc_message(client, resp, message_type),
-            constants::TTC_MSG_TYPE_DATA_TYPES => self
-                .data_types_message
-                .deserialize_ttc_message(client, resp, message_type),
-            _ => self.auth_message.deserialize_ttc_message(
-                client,
-                resp,
-                message_type,
-            ),
         }
     }
 
-    fn is_final_ttc_message_type(
-        &self,
-        client: &Client,
-        message_type: u8,
-    ) -> bool {
-        self.auth_message.is_final_ttc_message_type(client, message_type)
+    fn is_final_ttc_message_type(&self, client: &Client, message_type: u8) -> bool {
+        self.auth_message
+            .is_final_ttc_message_type(client, message_type)
     }
 
     fn pre_deserialize(&mut self, client: &mut Client, _resp: &mut Response) {
@@ -107,11 +104,7 @@ impl Message for FastAuthMessage {
         self.auth_message.pre_process(client);
     }
 
-    fn post_deserialize(
-        &mut self,
-        client: &mut Client,
-        resp: &mut Response,
-    ) -> Result<(), Error> {
+    fn post_deserialize(&mut self, client: &mut Client, resp: &mut Response) -> Result<(), Error> {
         self.protocol_message.post_deserialize(client, resp)?;
         self.data_types_message.post_deserialize(client, resp)?;
         self.auth_message.post_deserialize(client, resp)

@@ -47,10 +47,7 @@ pub struct ExecResult {
 }
 
 impl ExecResult {
-    pub(crate) fn new(
-        statement: &CachedStatement,
-        resp: &mut Response,
-    ) -> Self {
+    pub(crate) fn new(statement: &CachedStatement, resp: &mut Response) -> Self {
         let mut out_bind_data: Option<DbRow> = None;
         let mut returned_data: Option<Vec<DbRow>> = None;
         if let Some(rows) = resp.take_rows()
@@ -90,7 +87,9 @@ impl ExecResult {
     /// This transfers ownership of the data to the caller.
     pub fn returned_data(&mut self) -> Vec<Row> {
         if let Some(rows) = self.returned_data.take() {
-            rows.into_iter().map(|r| Row::new(&self.column_info, r)).collect()
+            rows.into_iter()
+                .map(|r| Row::new(&self.column_info, r))
+                .collect()
         } else {
             Vec::new()
         }
@@ -109,11 +108,7 @@ pub struct ExecBatchResult {
 }
 
 impl ExecBatchResult {
-    pub(crate) fn new(
-        statement: &CachedStatement,
-        num_execs: usize,
-        resp: &mut Response,
-    ) -> Self {
+    pub(crate) fn new(statement: &CachedStatement, num_execs: usize, resp: &mut Response) -> Self {
         let mut out_bind_data: Option<Vec<DbRow>> = None;
         let mut returned_data: Option<Vec<Vec<DbRow>>> = None;
         if let Some(rows) = resp.take_rows()
@@ -122,9 +117,7 @@ impl ExecBatchResult {
             if statement.is_plsql() {
                 out_bind_data = Some(rows);
             } else if statement.is_dml_returning() {
-                returned_data = Some(
-                    rows.into_iter().map(|r| r.transpose_arrays()).collect(),
-                );
+                returned_data = Some(rows.into_iter().map(|r| r.transpose_arrays()).collect());
             }
         }
         Self {
@@ -145,7 +138,9 @@ impl ExecBatchResult {
     /// transfers ownership of the returned data to the caller.
     pub fn out_bind_data(&mut self) -> Vec<Row> {
         if let Some(rows) = self.out_bind_data.take() {
-            rows.into_iter().map(|r| Row::new(&self.column_info, r)).collect()
+            rows.into_iter()
+                .map(|r| Row::new(&self.column_info, r))
+                .collect()
         } else {
             std::iter::repeat_with(Row::new_empty)
                 .take(self.num_execs)

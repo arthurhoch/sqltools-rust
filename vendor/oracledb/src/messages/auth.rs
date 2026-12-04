@@ -58,7 +58,11 @@ struct Pair {
 
 impl Pair {
     fn new(key: &str, value: &str, flags: u32) -> Pair {
-        Pair { key: String::from(key), value: String::from(value), flags }
+        Pair {
+            key: String::from(key),
+            value: String::from(value),
+            flags,
+        }
     }
 }
 
@@ -95,12 +99,7 @@ fn encrypt_cbc(key: &[u8], plain_text: &[u8], encrypted_text: &mut [u8]) {
     }
 }
 
-fn get_derived_key(
-    key: &[u8],
-    salt: &[u8],
-    iterations: u32,
-    derived_key: &mut [u8],
-) {
+fn get_derived_key(key: &[u8], salt: &[u8], iterations: u32, derived_key: &mut [u8]) {
     pbkdf2::pbkdf2_hmac::<sha2::Sha512>(key, salt, iterations, derived_key);
 }
 
@@ -128,12 +127,7 @@ impl AuthMessage {
 
     /// Encrypts a password and adds a key/value pair containing the encrypted
     /// password.
-    fn encrypt_password(
-        &mut self,
-        key: &str,
-        password: &[u8],
-        combo_key: &[u8],
-    ) {
+    fn encrypt_password(&mut self, key: &str, password: &[u8], combo_key: &[u8]) {
         let pad_amount = 16 - password.len() % 16;
         let mut padded_input = vec![0u8; password.len() + pad_amount + 16];
         rand::rng().fill(&mut padded_input[..16]);
@@ -156,11 +150,7 @@ impl AuthMessage {
             combo_key,
         );
         if let Some(new_password) = client.config().get_new_password_bytes() {
-            self.encrypt_password(
-                "AUTH_NEWPASSWORD",
-                &new_password,
-                combo_key,
-            );
+            self.encrypt_password("AUTH_NEWPASSWORD", &new_password, combo_key);
         }
     }
 
@@ -171,10 +161,8 @@ impl AuthMessage {
         // byte AES-192 key), whereas the 12c verifier uses PBKDF2/SHA-512
         let mut password_key = [0u8; 64];
         let password_bytes = client.config().get_password_bytes();
-        let verifier_data = base16ct::upper::decode_vec(
-            self.session_data.get("AUTH_VFR_DATA").unwrap(),
-        )
-        .unwrap();
+        let verifier_data =
+            base16ct::upper::decode_vec(self.session_data.get("AUTH_VFR_DATA").unwrap()).unwrap();
         let is_12c = self.verifier_type == constants::VERIFIER_TYPE_12C;
         let password_hash = if is_12c {
             let iterations: u32 = self
@@ -185,12 +173,7 @@ impl AuthMessage {
                 .unwrap();
             let mut salt = verifier_data.to_vec();
             salt.extend(b"AUTH_PBKDF2_SPEEDY_KEY");
-            get_derived_key(
-                &password_bytes,
-                &salt,
-                iterations,
-                &mut password_key,
-            );
+            get_derived_key(&password_bytes, &salt, iterations, &mut password_key);
             let mut hasher = sha2::Sha512::new();
             hasher.update(password_key);
             hasher.update(verifier_data);
@@ -205,17 +188,11 @@ impl AuthMessage {
         };
 
         // decrypt first half of session key
-        let server_session_key = base16ct::upper::decode_vec(
-            self.session_data.get("AUTH_SESSKEY").unwrap(),
-        )
-        .unwrap();
+        let server_session_key =
+            base16ct::upper::decode_vec(self.session_data.get("AUTH_SESSKEY").unwrap()).unwrap();
         let session_key_len = server_session_key.len();
         let mut session_key_part_a = vec![0u8; session_key_len];
-        decrypt_cbc(
-            &password_hash,
-            &server_session_key,
-            &mut session_key_part_a,
-        );
+        decrypt_cbc(&password_hash, &server_session_key, &mut session_key_part_a);
 
         // generate second half of session key
         let mut session_key_part_b = vec![0u8; session_key_len];
@@ -247,10 +224,9 @@ impl AuthMessage {
                 .unwrap()
                 .parse()
                 .unwrap();
-            let salt = base16ct::upper::decode_vec(
-                self.session_data.get("AUTH_PBKDF2_CSK_SALT").unwrap(),
-            )
-            .unwrap();
+            let salt =
+                base16ct::upper::decode_vec(self.session_data.get("AUTH_PBKDF2_CSK_SALT").unwrap())
+                    .unwrap();
             get_derived_key(temp_key, &salt, iterations, &mut combo_key);
             combo_key.truncate(key_len);
             combo_key
@@ -283,8 +259,7 @@ impl AuthMessage {
                 _ => crate::enquote_literal(&value),
             }
         } else {
-            let offset_seconds =
-                chrono::Local::now().offset().local_minus_utc();
+            let offset_seconds = chrono::Local::now().offset().local_minus_utc();
             let tz_hour = offset_seconds / 3600;
             let tz_minute = (offset_seconds - (tz_hour * 3600)) / 60;
             if tz_hour < 0 || tz_minute < 0 {
@@ -426,9 +401,7 @@ impl AuthMessage {
             .unwrap()
             .parse::<usize>()
             .unwrap();
-        if client.supports_ttc_field_version(
-            constants::TTC_FIELD_VERSION_18_1_EXT_1,
-        ) {
+        if client.supports_ttc_field_version(constants::TTC_FIELD_VERSION_18_1_EXT_1) {
             OracleVersion(
                 (full_version_num >> 24) & 0xff,
                 (full_version_num >> 16) & 0xff,
@@ -540,23 +513,12 @@ impl Message for AuthMessage {
                 client.config().driver_name(),
                 0,
             );
-            let major =
-                env!("CARGO_PKG_VERSION_MAJOR").parse::<usize>().unwrap();
-            let minor =
-                env!("CARGO_PKG_VERSION_MINOR").parse::<usize>().unwrap();
-            let patch =
-                env!("CARGO_PKG_VERSION_PATCH").parse::<usize>().unwrap();
+            let major = env!("CARGO_PKG_VERSION_MAJOR").parse::<usize>().unwrap();
+            let minor = env!("CARGO_PKG_VERSION_MINOR").parse::<usize>().unwrap();
+            let patch = env!("CARGO_PKG_VERSION_PATCH").parse::<usize>().unwrap();
             let full_version_num = major << 24 | minor << 20 | patch << 12;
-            self.add_pair(
-                "SESSION_CLIENT_VERSION",
-                &full_version_num.to_string(),
-                0,
-            );
-            self.add_pair(
-                "AUTH_ALTER_SESSION",
-                &self.get_alter_session_statement(),
-                1,
-            );
+            self.add_pair("SESSION_CLIENT_VERSION", &full_version_num.to_string(), 0);
+            self.add_pair("AUTH_ALTER_SESSION", &self.get_alter_session_statement(), 1);
             if let Some(cclass) = client.config().cclass() {
                 self.add_pair("AUTH_KPPL_CONN_CLASS", cclass, 0);
             }

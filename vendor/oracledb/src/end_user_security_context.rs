@@ -117,20 +117,14 @@ impl EndUserSecurityContext {
 
     /// Creates a Deep Data Security context without optional data roles or
     /// attributes.
-    pub fn new(
-        identity: EndUserIdentity,
-        database_access_token: String,
-    ) -> Result<Self, Error> {
+    pub fn new(identity: EndUserIdentity, database_access_token: String) -> Result<Self, Error> {
         Self::builder(identity, database_access_token).build()
     }
 }
 
 impl EndUserSecurityContextBuilder {
     /// Sets the attribute-value pairs for the Deep Data Security context.
-    pub fn attributes(
-        mut self,
-        attributes: HashMap<String, JsonValue>,
-    ) -> Self {
+    pub fn attributes(mut self, attributes: HashMap<String, JsonValue>) -> Self {
         self.attributes = Some(attributes);
         self
     }
@@ -150,26 +144,16 @@ impl EndUserSecurityContextBuilder {
         self.validate()?;
 
         let mut payload = HashMap::new();
-        payload
-            .insert("ver".to_string(), JsonValue::String("1.0".to_string()));
+        payload.insert("ver".to_string(), JsonValue::String("1.0".to_string()));
 
         match self.identity {
             EndUserIdentity::Token(token) => {
-                payload.insert(
-                    "end_user_token".to_string(),
-                    JsonValue::String(token),
-                );
+                payload.insert("end_user_token".to_string(), JsonValue::String(token));
             }
             EndUserIdentity::DatabaseUser { name, key } => {
-                payload.insert(
-                    "end_user_name".to_string(),
-                    JsonValue::String(name),
-                );
+                payload.insert("end_user_name".to_string(), JsonValue::String(name));
                 if let Some(key) = key {
-                    payload.insert(
-                        "end_user_contextid".to_string(),
-                        JsonValue::String(key),
-                    );
+                    payload.insert("end_user_contextid".to_string(), JsonValue::String(key));
                 }
             }
         }
@@ -182,9 +166,7 @@ impl EndUserSecurityContextBuilder {
         if let Some(data_roles) = self.data_roles {
             payload.insert(
                 "data_roles".to_string(),
-                JsonValue::JsonArray(
-                    data_roles.into_iter().map(JsonValue::String).collect(),
-                ),
+                JsonValue::JsonArray(data_roles.into_iter().map(JsonValue::String).collect()),
             );
         }
 
@@ -193,17 +175,13 @@ impl EndUserSecurityContextBuilder {
                 .into_iter()
                 .map(|(name, values)| {
                     let mut attribute = HashMap::new();
-                    attribute
-                        .insert("name".to_string(), JsonValue::String(name));
+                    attribute.insert("name".to_string(), JsonValue::String(name));
                     attribute.insert("values".to_string(), values);
                     JsonValue::JsonObject(attribute)
                 })
                 .collect::<Vec<JsonValue>>();
 
-            payload.insert(
-                "attributes".to_string(),
-                JsonValue::JsonArray(attributes),
-            );
+            payload.insert("attributes".to_string(), JsonValue::JsonArray(attributes));
         }
 
         let oson_bytes = encode_oson(&JsonValue::JsonObject(payload));

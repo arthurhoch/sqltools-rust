@@ -199,9 +199,12 @@ impl SparseVector {
         for _ in 0..num_sparse_elements {
             indices.push(buf.read_u32be()? as usize);
         }
-        let values =
-            VectorData::decode(buf, num_sparse_elements, vector_format)?;
-        Ok(Self { num_dimensions, indices, values })
+        let values = VectorData::decode(buf, num_sparse_elements, vector_format)?;
+        Ok(Self {
+            num_dimensions,
+            indices,
+            values,
+        })
     }
 
     /// Encodes the sparse vector in the format required by the database.
@@ -214,12 +217,12 @@ impl SparseVector {
     }
 
     /// Creates a new sparse vector and returns it.
-    pub fn new(
-        num_dimensions: usize,
-        indices: Vec<usize>,
-        values: VectorData,
-    ) -> Self {
-        Self { num_dimensions, indices, values }
+    pub fn new(num_dimensions: usize, indices: Vec<usize>, values: VectorData) -> Self {
+        Self {
+            num_dimensions,
+            indices,
+            values,
+        }
     }
 
     /// Returns the number of dimensions in the sparse vector.
@@ -262,16 +265,13 @@ impl Vector {
         let num_elements = buf.read_u32be()? as usize;
 
         // skip norm data if present (unused)
-        if (flags & VECTOR_FLAG_NORM_RESERVED) != 0
-            || (flags & VECTOR_FLAG_NORM) != 0
-        {
+        if (flags & VECTOR_FLAG_NORM_RESERVED) != 0 || (flags & VECTOR_FLAG_NORM) != 0 {
             buf.read_bytes(8)?;
         }
 
         // handle sparse vectors
         if flags & VECTOR_FLAG_SPARSE != 0 {
-            let sparse =
-                SparseVector::decode(buf, num_elements, vector_format)?;
+            let sparse = SparseVector::decode(buf, num_elements, vector_format)?;
             Ok(Self::Sparse(sparse))
         } else {
             let values = VectorData::decode(buf, num_elements, vector_format)?;
@@ -344,12 +344,7 @@ impl FromBufFallible for Vector {
 }
 
 impl ToBuf for Vector {
-    fn to_buf(
-        &self,
-        buf: &mut WriteBuffer,
-        _db_type: &'static DbType,
-        _write_length: bool,
-    ) {
+    fn to_buf(&self, buf: &mut WriteBuffer, _db_type: &'static DbType, _write_length: bool) {
         let mut encode_buf = WriteBuffer::new();
         self.encode(&mut encode_buf);
         buf.write_qlocator(&encode_buf);
