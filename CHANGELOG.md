@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.5
+
+- Includes the updated Schema Diagram navigation, column cards, and foreign-key connectors.
+- The connection dialog has readable saved-profile columns, an arrow cursor across selectable rows, and vertically aligned session options.
+- Worksheets can restore an unresponsive idle Oracle session before sending the query. Recovery keeps the active autocommit setting and checks the current schema before execution.
+
 ## 0.4.4
 
 - Schema Diagram condenses columns as you zoom out and lets you expand individual cards. It uses the app font and higher-contrast table headers.
