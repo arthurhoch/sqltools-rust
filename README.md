@@ -102,3 +102,7 @@ cargo test --locked --lib ui::dialogs::connection::tests -- --ignored
 The [compatibility report](https://github.com/arthurhoch/sqltools-rust/blob/main/docs/compatibility.md) covers differences from SQLTools 2.0. The [original TODO review](https://github.com/arthurhoch/sqltools-rust/blob/main/docs/original-todo.md) tracks items from the build 41 source archive. The [release instructions](https://github.com/arthurhoch/sqltools-rust/blob/main/docs/releases.md) describe publishing. The five [project skills](https://github.com/arthurhoch/sqltools-rust/tree/main/.agents/skills) come from DB MCP.
 
 SQLTools Rust is licensed under [GPLv3](LICENSE). The [original SQLTools](https://www.sqltools.net/sqltools.html) was written by Aleksey Kochetov and contributors.
+
+## Support the project
+
+If you find this project useful, you can support its development on [Buy Me a Coffee](https://buymeacoffee.com/arthurhoch).
