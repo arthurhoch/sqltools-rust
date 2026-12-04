@@ -50,6 +50,17 @@ impl Drop for ConnectPermit {
 
 impl Candidate {
     pub(super) fn open(request: &ConnectionReply, cancel: &AtomicBool) -> Result<Self> {
+        let interrupt = oracledb::LoginInterrupt::default();
+        let candidate = Self::open_interruptible(request, cancel, &interrupt)?;
+        interrupt.finish();
+        Ok(candidate)
+    }
+
+    pub(super) fn open_interruptible(
+        request: &ConnectionReply,
+        cancel: &AtomicBool,
+        interrupt: &oracledb::LoginInterrupt,
+    ) -> Result<Self> {
         // This driver flag prints packets, including authentication, to stdout.
         if std::env::var_os("RSO_DEBUG_PACKETS").is_some() {
             return Err(Error::Input(
@@ -60,7 +71,6 @@ impl Candidate {
         let permit = ConnectPermit::acquire()?;
         let request = request.clone();
         let deadline = Instant::now() + Duration::from_secs(request.connect_timeout.clamp(1, 600));
-        let interrupt = oracledb::LoginInterrupt::default();
         let socket = interrupt.clone();
         let (send, receive) = mpsc::sync_channel(1);
         thread::Builder::new()
@@ -89,10 +99,9 @@ impl Candidate {
                 }
             }
         };
+        let result = check_cancel(cancel).and(result);
         if result.is_err() {
             interrupt.cancel();
-        } else {
-            interrupt.finish();
         }
         result
     }

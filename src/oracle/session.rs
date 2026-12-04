@@ -35,10 +35,11 @@ const FIRST_RESULT_ROWS: usize = 64;
 pub(super) fn open_catalog_connection(
     mut request: ConnectionReply,
     cancel: &AtomicBool,
+    interrupt: &oracledb::LoginInterrupt,
 ) -> Result<Connection> {
     request.credentials.profile.read_only = true;
     request.dbms_output = false;
-    Ok(connect::Candidate::open(&request, cancel)?.connection)
+    Ok(connect::Candidate::open_interruptible(&request, cancel, interrupt)?.connection)
 }
 
 #[derive(Clone, Copy)]

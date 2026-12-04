@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.6
+
+- Schema Diagram reads Oracle metadata without joining the dictionary views. It uses the owner's views for the connected user's schema and stops as soon as it confirms a schema has no visible tables.
+- A progress bar reflects the steps completed while loading the diagram. Cancel interrupts the diagram connection, and Retry starts a fresh load after an error.
+- Help → About SQLTools links to the optional Buy Me a Coffee support page.
+
 ## 0.4.5
 
 - Includes the updated Schema Diagram navigation, column cards, and foreign-key connectors.

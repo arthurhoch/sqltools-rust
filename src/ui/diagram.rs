@@ -10,7 +10,7 @@ use eframe::egui::{
 
 use crate::oracle::{
     Error, Worker,
-    diagram::{Catalog, CatalogLoad},
+    diagram::{Catalog, CatalogEvent, CatalogLoad, CatalogStage},
 };
 
 use self::{
@@ -45,17 +45,28 @@ impl Diagram {
         if self.pending.is_some() {
             return;
         }
+        self.window = Some(Window {
+            schema,
+            initial: selected,
+            state: LoadState::Loading(CatalogStage::Connecting),
+        });
+        self.load(worker, context);
+    }
+
+    fn load(&mut self, worker: &Worker, context: &Context) {
+        let Some(window) = &mut self.window else {
+            return;
+        };
         let wake = context.clone();
-        let state = match worker.load_diagram_catalog(schema.clone(), move || {
+        window.state = match worker.load_diagram_catalog(window.schema.clone(), move || {
             wake.request_repaint_of(ViewportId::ROOT);
         }) {
             Ok(load) => {
                 self.pending = Some(load);
-                LoadState::Loading(selected)
+                LoadState::Loading(CatalogStage::Connecting)
             }
-            Err(error) => LoadState::Failed(catalog_error(error)),
+            Err(error) => LoadState::Failed(catalog_error(error, CatalogStage::Connecting)),
         };
-        self.window = Some(Window { schema, state });
     }
 
     pub fn close(&mut self) {
@@ -65,19 +76,27 @@ impl Diagram {
         }
     }
 
-    pub fn show(&mut self, context: &Context) {
-        if let Some(result) = self.pending.as_ref().and_then(CatalogLoad::poll) {
-            self.pending = None;
-            if let Some(window) = &mut self.window {
-                window.state = match result {
-                    Ok(catalog) => {
-                        let LoadState::Loading(selected) = &window.state else {
-                            return;
-                        };
-                        LoadState::Ready(Box::new(Model::new(catalog, selected)))
+    pub fn show(&mut self, context: &Context, worker: Option<&Worker>) {
+        while let Some(event) = self.pending.as_ref().and_then(CatalogLoad::poll) {
+            match event {
+                CatalogEvent::Progress(stage) => {
+                    if let Some(window) = &mut self.window {
+                        window.state = LoadState::Loading(stage);
                     }
-                    Err(error) => LoadState::Failed(catalog_error(error)),
-                };
+                }
+                CatalogEvent::Finished(result) => {
+                    self.pending = None;
+                    if let Some(window) = &mut self.window
+                        && let LoadState::Loading(stage) = window.state
+                    {
+                        window.state = match result {
+                            Ok(catalog) => {
+                                LoadState::Ready(Box::new(Model::new(catalog, &window.initial)))
+                            }
+                            Err(error) => LoadState::Failed(catalog_error(error, stage)),
+                        };
+                    }
+                }
             }
         }
         let Some(window) = &mut self.window else {
@@ -87,14 +106,27 @@ impl Diagram {
             .with_title(format!("Schema Diagram — {}", window.schema))
             .with_inner_size([1050.0, 720.0])
             .with_min_inner_size([730.0, 410.0]);
-        let closed = context.show_viewport_immediate(viewport(), builder, |ui, class| {
+        let action = context.show_viewport_immediate(viewport(), builder, |ui, class| {
             let native_close = class != ViewportClass::EmbeddedWindow
                 && ui.input(|input| input.viewport().close_requested());
-            native_close || window.show(ui)
+            let action = window.show(ui, worker.is_some());
+            if native_close {
+                WindowAction::Close
+            } else {
+                action
+            }
         });
-        if closed {
-            self.close();
-            context.request_repaint();
+        match action {
+            WindowAction::Close => {
+                self.close();
+                context.request_repaint();
+            }
+            WindowAction::Retry => {
+                if let Some(worker) = worker {
+                    self.load(worker, context);
+                }
+            }
+            WindowAction::None => {}
         }
     }
 }
@@ -103,9 +135,12 @@ fn viewport() -> ViewportId {
     ViewportId::from_hash_of("sqltools-schema-diagram")
 }
 
-fn catalog_error(error: Error) -> String {
+fn catalog_error(error: Error, stage: CatalogStage) -> String {
     match error {
-        Error::Timeout => "Reading the diagram catalog timed out.".into(),
+        Error::Timeout => format!(
+            "The Oracle request timed out while reading {}.",
+            stage.description()
+        ),
         Error::Lost => "The diagram connection was lost.".into(),
         Error::Database { code, .. } => {
             format!("Oracle returned ORA-{code:05} while opening the diagram.")
@@ -116,17 +151,24 @@ fn catalog_error(error: Error) -> String {
 
 struct Window {
     schema: String,
+    initial: BTreeSet<String>,
     state: LoadState,
 }
 
 enum LoadState {
-    Loading(BTreeSet<String>),
+    Loading(CatalogStage),
     Failed(String),
     Ready(Box<Model>),
 }
 
+enum WindowAction {
+    None,
+    Close,
+    Retry,
+}
+
 impl Window {
-    fn show(&mut self, ui: &mut Ui) -> bool {
+    fn show(&mut self, ui: &mut Ui, can_retry: bool) -> WindowAction {
         let mut close = false;
         Panel::top("schema-diagram-toolbar")
             .resizable(false)
@@ -171,17 +213,73 @@ impl Window {
                         }
                     }
                     ui.with_layout(UiLayout::right_to_left(Align::Center), |ui| {
-                        close = ui.button("Close").clicked();
+                        let button = if matches!(self.state, LoadState::Loading(_)) {
+                            "Cancel"
+                        } else {
+                            "Close"
+                        };
+                        close = ui.button(button).clicked();
                     });
                 });
             });
 
+        let mut retry = false;
         match &mut self.state {
             LoadState::Ready(model) => model.show(ui),
-            LoadState::Loading(_) => status(ui, "Loading table relationships…"),
-            LoadState::Failed(message) => status(ui, message),
+            LoadState::Loading(stage) => {
+                CentralPanel::default().show(ui, |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(32.0);
+                        ui.label(stage.message());
+                        ui.add(egui::ProgressBar::new(stage.progress()).desired_width(360.0));
+                    });
+                });
+            }
+            LoadState::Failed(message) => {
+                CentralPanel::default().show(ui, |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(32.0);
+                        ui.label(message.as_str());
+                        retry = ui
+                            .add_enabled(can_retry, egui::Button::new("Retry"))
+                            .clicked();
+                    });
+                });
+            }
         }
-        close
+        if close {
+            WindowAction::Close
+        } else if retry {
+            WindowAction::Retry
+        } else {
+            WindowAction::None
+        }
+    }
+}
+
+impl CatalogStage {
+    fn description(self) -> &'static str {
+        match self {
+            Self::Connecting => "the connection details",
+            Self::Tables => "tables",
+            Self::Comments => "table and column comments",
+            Self::Columns => "columns",
+            Self::Constraints => "keys and constraints",
+            Self::ConstraintColumns => "key columns",
+            Self::Relationships => "table relationships",
+        }
+    }
+
+    fn message(self) -> String {
+        match self {
+            Self::Connecting => "Connecting to Oracle…".into(),
+            Self::Relationships => "Building table relationships…".into(),
+            _ => format!("Reading {}…", self.description()),
+        }
+    }
+
+    fn progress(self) -> f32 {
+        self as u8 as f32 / (Self::Relationships as u8 as f32 + 1.0)
     }
 }
 
@@ -932,6 +1030,7 @@ mod tests {
         let mut diagram = Diagram {
             window: Some(Window {
                 schema: "SHOP".into(),
+                initial: BTreeSet::new(),
                 state: LoadState::Ready(Box::new(Model::new(catalog, &BTreeSet::new()))),
             }),
             pending: None,
@@ -943,7 +1042,7 @@ mod tests {
                     events,
                     ..Default::default()
                 },
-                |ui| diagram.show(ui.ctx()),
+                |ui| diagram.show(ui.ctx(), None),
             );
             frame.textures_delta.clear();
             frame.shapes

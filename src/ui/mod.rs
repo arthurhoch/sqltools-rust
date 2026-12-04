@@ -1891,7 +1891,7 @@ impl App {
             .show(ui, |ui| self.editor_panel(ui));
         self.suspend_background_focus(&context);
         self.dialogs(&context);
-        self.diagram.show(&context);
+        self.diagram.show(&context, self.worker.as_ref());
         if !self.dialog_open() && self.dialog_return_focus.is_some() {
             context.request_repaint();
         }
