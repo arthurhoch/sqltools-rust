@@ -119,6 +119,8 @@ impl App {
                     ui.label("Based on SQLTools by Aleksey Kochetov and contributors.");
                     ui.label("Oracle thin driver shared with DB MCP.");
                     ui.label("GNU General Public License v3");
+                    ui.separator();
+                    ui.hyperlink_to("Buy Me a Coffee", "https://buymeacoffee.com/arthurhoch");
                 },
             );
         }
