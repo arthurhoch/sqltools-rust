@@ -39,7 +39,7 @@ zeroize = "1"
 
 [target.'cfg(windows)'.dependencies]
 keyring = { version = "=3.6.3", features = ["windows-native"] }
-winprint = { version = "=0.3.0", default-features = false }
+winprint = { version = "=0.4.0", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "=3.6.3", features = ["apple-native"] }
