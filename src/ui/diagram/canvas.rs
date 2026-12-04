@@ -1,17 +1,25 @@
+use std::collections::HashMap;
+
 use eframe::egui::{
-    Align2, Color32, FontId, Painter, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2,
+    Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Sense, Stroke, StrokeKind,
+    TextStyle, Ui, Vec2,
     epaint::{CubicBezierShape, text::LayoutJob},
     pos2, vec2,
 };
 
-use crate::oracle::diagram::{Catalog, Table};
+use crate::oracle::diagram::{Catalog, Relationship, Table};
 
-use super::layout::{HEADER, Layout, ROW};
+use super::{
+    Action,
+    layout::{HEADER, Layout, ROW, VisibleRows},
+};
 
 pub(super) struct Camera {
     zoom: f32,
     offset: Vec2,
     framing: Option<Framing>,
+    menu_table: Option<usize>,
+    viewport_center: Option<Pos2>,
 }
 
 enum Framing {
@@ -31,6 +39,8 @@ impl Default for Camera {
             zoom: 1.0,
             offset: Vec2::ZERO,
             framing: Some(Framing::All),
+            menu_table: None,
+            viewport_center: None,
         }
     }
 }
@@ -42,6 +52,10 @@ impl Camera {
 
     pub fn locate(&mut self, card: Rect) {
         self.framing = Some(Framing::Table(card));
+    }
+
+    pub fn keep_position(&mut self, previous: Vec2, next: Vec2) {
+        self.offset += (previous - next) * self.zoom;
     }
 
     pub fn zoom(&mut self, factor: f32) {
@@ -64,7 +78,9 @@ impl Camera {
         catalog: &Catalog,
         layout: &Layout,
         current: Option<Selection>,
-    ) -> Option<Selection> {
+        highlighted: Option<usize>,
+        menu: impl FnOnce(&mut Ui, usize) -> Option<Action>,
+    ) -> Option<Action> {
         let (response, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
         let viewport = response.rect;
         let colors = Palette::new(ui);
@@ -72,12 +88,13 @@ impl Camera {
             return None;
         }
         painter.rect_filled(viewport, 0, colors.background);
+        let previous_center = self.viewport_center.replace(viewport.center());
         if layout.size == Vec2::ZERO {
             painter.text(
                 viewport.center(),
                 Align2::CENTER_CENTER,
                 "Select tables to show in the diagram.",
-                FontId::proportional(14.0),
+                TextStyle::Body.resolve(ui.style()),
                 colors.muted,
             );
             return None;
@@ -100,8 +117,19 @@ impl Camera {
                 }
             }
             ui.ctx().request_repaint();
+        } else if let Some(previous) = previous_center.filter(|&center| center != viewport.center())
+        {
+            self.offset += previous - viewport.center();
+            if let Some(card) = current.and_then(|current| layout.cards[current.table]) {
+                let center = viewport.center()
+                    + self.offset
+                    + (card.center().to_vec2() - layout.size * 0.5) * self.zoom;
+                let inset = (viewport.size() * 0.25).min(Vec2::splat(24.0));
+                self.offset += center.clamp(viewport.min + inset, viewport.max - inset) - center;
+            }
         }
-        if response.dragged() {
+        let panning = response.dragged_by(eframe::egui::PointerButton::Primary);
+        if panning {
             self.offset += response.drag_delta();
             ui.ctx().set_cursor_icon(eframe::egui::CursorIcon::Grabbing);
         }
@@ -119,69 +147,126 @@ impl Camera {
         }
         let origin = viewport.center() + self.offset - layout.size * self.zoom * 0.5;
         paint_dots(&painter, viewport, origin, colors.dot);
-        let screen_card = |card: Rect| {
-            Rect::from_min_size(
-                origin + card.min.to_vec2() * self.zoom,
-                card.size() * self.zoom,
-            )
-        };
+        let screen_cards: Vec<_> = layout
+            .cards
+            .iter()
+            .enumerate()
+            .map(|(index, card)| {
+                card.map(|card| {
+                    let rows = layout.rows[index].visible(self.zoom);
+                    ScreenCard {
+                        rect: Rect::from_min_size(
+                            origin + card.min.to_vec2() * self.zoom,
+                            vec2(card.width(), rows.height()) * self.zoom,
+                        ),
+                        rows,
+                    }
+                })
+            })
+            .collect();
         let pointer = response.hover_pos();
-        let hovered = pointer.filter(|_| !response.dragged()).and_then(|point| {
-            layout
-                .cards
+        let hovered = pointer.filter(|_| !panning).and_then(|point| {
+            screen_cards
                 .iter()
-                .position(|card| card.is_some_and(|card| screen_card(card).contains(point)))
+                .position(|card| card.is_some_and(|card| card.rect.contains(point)))
         });
-        let focused = hovered.or(current.map(|current| current.table));
-        for link in layout.drawn_relationships(focused) {
-            if let (Some(child), Some(parent)) =
-                (layout.cards[link.child], layout.cards[link.parent])
-            {
-                let active = focused.is_some_and(|id| link.child == id || link.parent == id);
-                let stroke = if active {
-                    Stroke::new(2.0, colors.accent)
-                } else {
-                    Stroke::new((2.0 * self.zoom).clamp(0.55, 1.4), colors.link)
-                };
-                paint_link(
-                    &painter,
-                    screen_card(child),
-                    screen_card(parent),
+        if response.secondary_clicked() {
+            self.menu_table = hovered;
+        }
+        let focused = self
+            .menu_table
+            .filter(|_| response.context_menu_opened())
+            .or(hovered)
+            .or(current.map(|current| current.table));
+        let emphasize = |link: &Relationship| {
+            focused.is_some_and(|table| link.child == table || link.parent == table)
+        };
+        let links = highlighted.into_iter().map(|id| (id, 0.0)).chain(
+            layout
+                .drawn_relationships(focused)
+                .filter(|_| highlighted.is_none())
+                .map(|link| (link.id, link.lane)),
+        );
+        let mut connectors: Vec<_> = links
+            .filter_map(|(id, lane)| {
+                let link = &catalog.relationships[id];
+                Some(Connector::new(
+                    id,
+                    link,
+                    screen_cards[link.child]?,
+                    screen_cards[link.parent]?,
+                    lane,
                     self.zoom,
-                    stroke,
+                ))
+            })
+            .collect();
+        if self.zoom >= 0.20 {
+            separate_ports(&mut connectors, self.zoom);
+        }
+        for connector in connectors {
+            let link = &catalog.relationships[connector.id];
+            let active = emphasize(link) || highlighted == Some(connector.id);
+            let color = if !link.enabled {
+                colors.muted
+            } else if active {
+                colors.accent
+            } else {
+                colors.link
+            };
+            let width = if active { 2.6 } else { 1.8 };
+            connector.paint(
+                &painter,
+                link,
+                self.zoom,
+                Stroke::new((width * self.zoom).clamp(0.55, 3.0), color),
+                colors.background,
+            );
+        }
+        let style = CardStyle {
+            zoom: self.zoom,
+            body: TextStyle::Body.resolve(ui.style()),
+            colors: &colors,
+        };
+        for (index, card) in screen_cards.iter().enumerate() {
+            if let Some(card) = card.filter(|card| card.rect.intersects(viewport)) {
+                paint_card(
+                    &painter,
+                    card,
+                    &catalog.tables[index],
+                    &style,
+                    focused == Some(index),
+                    current
+                        .filter(|current| current.table == index)
+                        .and_then(|current| current.column),
                 );
             }
         }
-        for (index, card) in layout.cards.iter().enumerate() {
-            if let Some(card) = card {
-                let card = screen_card(*card);
-                if card.intersects(viewport) {
-                    paint_card(
-                        &painter,
-                        card,
-                        &catalog.tables[index],
-                        self.zoom,
-                        focused == Some(index),
-                        current
-                            .filter(|current| current.table == index)
-                            .and_then(|current| current.column),
-                        &colors,
-                    );
-                }
+        let mut action = None;
+        if let Some(table) = self.menu_table {
+            if layout.cards[table].is_some() {
+                response.context_menu(|ui| action = menu(ui, table));
+            }
+            if !response.context_menu_opened() {
+                self.menu_table = None;
             }
         }
         if let Some(index) = hovered
-            && let (Some(pointer), Some(card)) = (pointer, layout.cards[index])
+            && let (Some(pointer), Some(card)) = (pointer, screen_cards[index])
         {
             let table = &catalog.tables[index];
-            let offset = (pointer.y - screen_card(card).top()) / self.zoom - HEADER;
-            let column = (self.zoom >= 0.64 && offset >= 0.0)
-                .then_some((offset / ROW) as usize)
-                .filter(|&index| index < table.columns.len());
+            let offset = (pointer.y - card.rect.top()) / self.zoom - HEADER;
+            let column = (offset >= 0.0)
+                .then(|| card.rows.columns.get((offset / ROW) as usize).copied())
+                .flatten();
+            let summary = card.rows.hidden > 0 && offset >= card.rows.columns.len() as f32 * ROW;
             if response.clicked() {
-                return Some(Selection {
-                    table: index,
-                    column,
+                return Some(if summary && self.zoom >= 0.27 {
+                    Action::Expand(index)
+                } else {
+                    Action::Select(Selection {
+                        table: index,
+                        column,
+                    })
                 });
             }
             ui.ctx()
@@ -190,12 +275,60 @@ impl Camera {
                 ui.strong(&table.name);
                 if let Some(column) = column {
                     let column = &table.columns[column];
-                    ui.monospace(format!("{}  {}", column.name, column.data_type));
+                    ui.label(format!("{}  {}", column.name, column.data_type));
                 }
-                ui.label("Click to open details");
+                if summary && self.zoom >= 0.27 {
+                    ui.label("Click to expand all columns");
+                } else {
+                    ui.label("Right-click for table actions");
+                }
             });
         }
-        None
+        action
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ScreenCard<'a> {
+    rect: Rect,
+    rows: VisibleRows<'a>,
+}
+
+impl ScreenCard<'_> {
+    fn port(self, table: usize, right: bool, column: Option<usize>, zoom: f32) -> Port {
+        let row = column.and_then(|column| self.rows.columns.iter().position(|&id| column == id));
+        let y = self.rect.top()
+            + zoom * row.map_or(HEADER * 0.5, |row| HEADER + (row as f32 + 0.5) * ROW);
+        let x = if right {
+            self.rect.right()
+        } else {
+            self.rect.left()
+        };
+        Port {
+            slot: PortSlot { table, row, right },
+            point: pos2(x, y),
+            marker: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct PortSlot {
+    table: usize,
+    row: Option<usize>,
+    right: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Port {
+    slot: PortSlot,
+    point: Pos2,
+    marker: bool,
+}
+
+impl Port {
+    fn along(self, distance: f32) -> Pos2 {
+        self.point + vec2(if self.slot.right { distance } else { -distance }, 0.0)
     }
 }
 
@@ -204,12 +337,21 @@ struct Palette {
     dot: Color32,
     table: Color32,
     header: Color32,
+    active_header: Color32,
     border: Color32,
     link: Color32,
     accent: Color32,
     text: Color32,
     muted: Color32,
+    stripe: Color32,
     selected_row: Color32,
+    foreign_key: Color32,
+}
+
+struct CardStyle<'a> {
+    zoom: f32,
+    body: FontId,
+    colors: &'a Palette,
 }
 
 impl Palette {
@@ -218,29 +360,35 @@ impl Palette {
         let rgb = Color32::from_rgb;
         if visuals.dark_mode {
             Self {
-                background: rgb(20, 27, 36),
-                dot: rgb(44, 59, 74),
-                table: rgb(30, 43, 57),
-                header: rgb(42, 61, 80),
-                border: rgb(138, 163, 186),
-                link: rgb(141, 183, 217),
-                accent: rgb(163, 218, 255),
+                background: rgb(17, 24, 37),
+                dot: rgb(47, 61, 81),
+                table: rgb(27, 38, 57),
+                header: rgb(26, 70, 126),
+                active_header: rgb(31, 92, 175),
+                border: rgb(96, 124, 158),
+                link: rgb(105, 157, 221),
+                accent: rgb(123, 190, 255),
                 text: rgb(243, 248, 253),
                 muted: rgb(193, 211, 228),
+                stripe: rgb(31, 46, 70),
                 selected_row: rgb(46, 73, 100),
+                foreign_key: rgb(226, 193, 255),
             }
         } else {
             Self {
-                background: rgb(243, 247, 251),
-                dot: rgb(189, 204, 219),
+                background: rgb(238, 243, 249),
+                dot: rgb(187, 201, 218),
                 table: Color32::WHITE,
-                header: rgb(218, 233, 247),
-                border: rgb(92, 113, 137),
-                link: rgb(55, 90, 124),
-                accent: rgb(19, 85, 145),
-                text: rgb(23, 37, 53),
-                muted: rgb(55, 77, 98),
-                selected_row: rgb(229, 241, 253),
+                header: rgb(23, 73, 130),
+                active_header: rgb(23, 87, 179),
+                border: rgb(93, 121, 155),
+                link: rgb(53, 100, 156),
+                accent: rgb(15, 79, 166),
+                text: rgb(19, 34, 53),
+                muted: rgb(57, 75, 101),
+                stripe: rgb(242, 246, 252),
+                selected_row: rgb(216, 232, 253),
+                foreign_key: rgb(103, 48, 146),
             }
         }
     }
@@ -264,74 +412,240 @@ fn paint_dots(painter: &Painter, viewport: Rect, origin: Pos2, color: Color32) {
     }
 }
 
-fn paint_link(painter: &Painter, child: Rect, parent: Rect, zoom: f32, stroke: Stroke) {
-    let header_y = HEADER * zoom * 0.5;
-    let same_column = (child.left() - parent.left()).abs() < 0.01;
-    let (start, end, first, last) = if same_column {
-        let start = pos2(child.right(), child.top() + header_y * 0.65);
-        let end = pos2(parent.right(), parent.top() + header_y * 1.45);
-        let turn = (46.0 * zoom).max(1.0);
-        (start, end, start + vec2(turn, 0.0), end + vec2(turn, 0.0))
-    } else {
-        let (start_x, end_x) = if child.left() < parent.left() {
-            (child.right(), parent.left())
-        } else {
-            (child.left(), parent.right())
+struct Connector {
+    id: usize,
+    ports: [Port; 2],
+    lane: f32,
+}
+
+impl Connector {
+    fn new(
+        id: usize,
+        link: &Relationship,
+        child: ScreenCard<'_>,
+        parent: ScreenCard<'_>,
+        lane: f32,
+        zoom: f32,
+    ) -> Self {
+        let same_column = (child.rect.left() - parent.rect.left()).abs() < 0.01;
+        let child_right = same_column || child.rect.left() < parent.rect.left();
+        let parent_right = same_column || !child_right;
+        let pair = link
+            .columns
+            .iter()
+            .copied()
+            .find(|(source, target)| {
+                child.rows.columns.contains(source) && parent.rows.columns.contains(target)
+            })
+            .or_else(|| {
+                link.columns.iter().copied().find(|(source, target)| {
+                    child.rows.columns.contains(source) || parent.rows.columns.contains(target)
+                })
+            });
+        Self {
+            id,
+            ports: [
+                child.port(link.child, child_right, pair.map(|pair| pair.0), zoom),
+                parent.port(link.parent, parent_right, pair.map(|pair| pair.1), zoom),
+            ],
+            lane,
+        }
+    }
+
+    fn paint(
+        &self,
+        painter: &Painter,
+        link: &Relationship,
+        zoom: f32,
+        stroke: Stroke,
+        background: Color32,
+    ) {
+        let [child, parent] = self.ports;
+        let scale = zoom.clamp(0.46, 1.35);
+        let stub = |port: Port| {
+            if zoom >= 0.36 && port.marker {
+                24.0 * scale
+            } else {
+                4.0 * zoom
+            }
         };
-        let start = pos2(start_x, child.top() + header_y);
-        let end = pos2(end_x, parent.top() + header_y);
-        let middle = (start_x + end_x) * 0.5;
-        (start, end, pos2(middle, start.y), pos2(middle, end.y))
-    };
-    let bounds = Rect::from_points(&[start, first, last, end]).expand(6.0);
-    if !bounds.intersects(painter.clip_rect()) {
-        return;
+        let start = child.along(stub(child));
+        let end = parent.along(stub(parent));
+        let controls = if child.slot.right == parent.slot.right {
+            let reach =
+                (50.0 + 14.0 * self.lane.signum() * (1.0 + self.lane.abs()).ln()).max(30.0) * zoom;
+            let loop_height = if (start.y - end.y).abs() < 1.0 {
+                12.0 * zoom
+            } else {
+                0.0
+            };
+            [
+                child.along(stub(child) + reach) - vec2(0.0, loop_height),
+                parent.along(stub(parent) + reach) + vec2(0.0, loop_height),
+            ]
+        } else {
+            let lane = (self.lane * 16.0 * zoom).clamp(-24.0 * zoom, 24.0 * zoom);
+            let middle = (start.x + end.x) * 0.5 + lane;
+            [pos2(middle, start.y), pos2(middle, end.y)]
+        };
+        let [first, last] = controls;
+        let bounds =
+            Rect::from_points(&[child.point, start, first, last, end, parent.point]).expand(12.0);
+        if !bounds.intersects(painter.clip_rect()) {
+            return;
+        }
+        painter.line_segment([child.point, start], stroke);
+        painter.add(CubicBezierShape::from_points_stroke(
+            [start, first, last, end],
+            false,
+            Color32::TRANSPARENT,
+            stroke,
+        ));
+        painter.line_segment([end, parent.point], stroke);
+        if zoom >= 0.36 {
+            if child.marker {
+                paint_cardinality(
+                    painter,
+                    child,
+                    scale,
+                    true,
+                    !link.child_unique,
+                    stroke,
+                    background,
+                );
+            }
+            if parent.marker {
+                paint_cardinality(
+                    painter,
+                    parent,
+                    scale,
+                    link.parent_optional,
+                    false,
+                    stroke,
+                    background,
+                );
+            }
+        }
     }
-    painter.add(CubicBezierShape::from_points_stroke(
-        [start, first, last, end],
-        false,
-        Color32::TRANSPARENT,
-        stroke,
-    ));
-    if zoom < 0.25 {
-        return;
+}
+
+fn separate_ports(connectors: &mut [Connector], zoom: f32) {
+    let mut usage = HashMap::<PortSlot, (usize, usize)>::new();
+    for port in connectors.iter().flat_map(|connector| &connector.ports) {
+        usage.entry(port.slot).or_default().0 += 1;
     }
-    let wing = (5.0 * zoom).clamp(2.0, 6.0);
-    let tip = end + vec2((last.x - end.x).signum() * 1.0, 0.0);
-    let back = tip + vec2((last.x - end.x).signum() * wing, 0.0);
-    painter.line_segment([back - vec2(0.0, wing * 0.65), tip], stroke);
-    painter.line_segment([back + vec2(0.0, wing * 0.65), tip], stroke);
+    for port in connectors
+        .iter_mut()
+        .flat_map(|connector| &mut connector.ports)
+    {
+        let (count, index) = usage.entry(port.slot).or_default();
+        if *count > 1 {
+            let intervals = (*count - 1) as f32;
+            let spacing = (18.0 / intervals).min(12.0) * zoom;
+            port.point.y += (*index as f32 - intervals * 0.5) * spacing;
+            port.marker = *count <= 3;
+            *index += 1;
+        }
+    }
+}
+
+fn paint_cardinality(
+    painter: &Painter,
+    port: Port,
+    scale: f32,
+    optional: bool,
+    many: bool,
+    stroke: Stroke,
+    background: Color32,
+) {
+    let at = |distance, height| port.along(scale * distance) + vec2(0.0, scale * height);
+    if many {
+        let joint = at(11.0, 0.0);
+        painter.line_segment([at(2.0, -6.0), joint], stroke);
+        painter.line_segment([at(2.0, 6.0), joint], stroke);
+    } else {
+        painter.line_segment([at(7.0, -5.5), at(7.0, 5.5)], stroke);
+    }
+    if optional {
+        painter.circle(at(18.0, 0.0), 4.0 * scale, background, stroke);
+    } else {
+        painter.line_segment([at(17.0, -5.5), at(17.0, 5.5)], stroke);
+    }
+}
+
+pub(super) fn legend(ui: &mut Ui) {
+    let stroke = Stroke::new(1.3, ui.visuals().text_color());
+    for (index, label) in ["Optional", "One", "Many"].into_iter().enumerate() {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            let (response, painter) = ui.allocate_painter(vec2(13.0, 14.0), Sense::hover());
+            let center = response.rect.center();
+            match index {
+                0 => {
+                    painter.circle_stroke(center, 3.6, stroke);
+                }
+                1 => {
+                    painter
+                        .line_segment([center - vec2(0.0, 4.0), center + vec2(0.0, 4.0)], stroke);
+                }
+                _ => {
+                    for y in [-4.0, 0.0, 4.0] {
+                        painter.line_segment(
+                            [center + vec2(-4.0, y), center + vec2(4.0, 0.0)],
+                            stroke,
+                        );
+                    }
+                }
+            }
+            ui.small(label);
+        });
+    }
 }
 
 fn paint_card(
     painter: &Painter,
-    card: Rect,
+    card: ScreenCard<'_>,
     table: &Table,
-    zoom: f32,
+    style: &CardStyle<'_>,
     active: bool,
     active_column: Option<usize>,
-    colors: &Palette,
 ) {
+    let CardStyle { zoom, body, colors } = style;
+    let zoom = *zoom;
     let outline = if active { colors.accent } else { colors.border };
-    let header = Rect::from_min_size(card.min, vec2(card.width(), HEADER * zoom));
-    painter.rect_filled(card, 0, colors.table);
-    painter.rect_filled(header, 0, colors.header);
-    painter.rect_stroke(card, 0, Stroke::new(1.0, outline), StrokeKind::Inside);
-    if zoom < 0.29 {
+    let outline = Stroke::new(if active { 1.8 } else { 1.0 }, outline);
+    let rect = card.rect;
+    let header = Rect::from_min_size(rect.min, vec2(rect.width(), HEADER * zoom));
+    painter.rect_filled(rect, 2, colors.table);
+    painter.rect_filled(
+        header,
+        CornerRadius {
+            nw: 2,
+            ne: 2,
+            sw: 0,
+            se: 0,
+        },
+        if active {
+            colors.active_header
+        } else {
+            colors.header
+        },
+    );
+    if zoom < 0.20 {
+        painter.rect_stroke(rect, 2, outline, StrokeKind::Inside);
         return;
     }
-
+    let mut title = body.clone();
+    title.size = ((body.size + 3.5) * zoom).max(8.5);
     label(
         painter,
-        header.shrink2(vec2(11.0 * zoom, 0.0)),
+        header.shrink2(vec2((12.0 * zoom).max(3.0), 0.0)),
         &table.name,
-        FontId::proportional((15.0 * zoom).max(8.0)),
-        colors.text,
+        title,
+        Color32::WHITE,
     );
-    if zoom < 0.64 {
-        return;
-    }
-    let font = FontId::monospace(11.5 * zoom);
+    let mut font = body.clone();
+    font.size = ((body.size + 1.5) * zoom).max(9.0);
     let row_height = ROW * zoom;
     let clip = painter.clip_rect();
     let start = ((clip.top() - header.bottom()) / row_height)
@@ -340,19 +654,27 @@ fn paint_card(
     let end = (((clip.bottom() - header.bottom()) / row_height)
         .ceil()
         .max(0.0) as usize)
-        .min(table.columns.len());
-    for index in start..end {
+        .min(card.rows.columns.len());
+    for row_index in start..end {
+        let index = card.rows.columns[row_index];
         let column = &table.columns[index];
-        let y = header.bottom() + index as f32 * row_height;
-        let row = Rect::from_min_size(pos2(card.left(), y), vec2(card.width(), row_height));
-        if active_column == Some(index) {
-            painter.rect_filled(row.shrink2(vec2(1.0, 0.0)), 0, colors.selected_row);
+        let y = header.bottom() + row_index as f32 * row_height;
+        let row = Rect::from_min_size(pos2(rect.left(), y), vec2(rect.width(), row_height));
+        let fill = if active_column == Some(index) {
+            Some(colors.selected_row)
+        } else if row_index % 2 == 1 {
+            Some(colors.stripe)
+        } else {
+            None
+        };
+        if let Some(fill) = fill {
+            painter.rect_filled(row.intersect(rect.shrink(1.0)), 0, fill);
         }
-        let key = match (column.primary, column.foreign) {
-            (true, true) => "PK/FK",
-            (true, false) => "PK",
-            (false, true) => "FK",
-            (false, false) => "",
+        let key = column.key_label();
+        let key = if zoom < 0.70 {
+            key.split('/').next().unwrap_or(key)
+        } else {
+            key
         };
         let field = |x, width| {
             Rect::from_min_size(
@@ -363,27 +685,53 @@ fn paint_card(
         if !key.is_empty() {
             label(
                 painter,
-                field(9.0, 34.0),
+                field(10.0, 40.0),
                 key,
-                FontId::proportional(9.4 * zoom),
-                colors.accent,
+                FontId::new(((body.size - 1.0) * zoom).max(8.0), font.family.clone()),
+                if column.primary || column.unique {
+                    colors.accent
+                } else {
+                    colors.foreign_key
+                },
             );
         }
         label(
             painter,
-            field(46.0, 140.0),
+            field(54.0, if zoom >= 0.70 { 171.0 } else { 241.0 }),
             &column.name,
             font.clone(),
             colors.text,
         );
-        label(
-            painter,
-            field(192.0, 71.0),
-            &column.data_type,
-            font.clone(),
-            colors.muted,
-        );
+        if zoom >= 0.70 {
+            label(
+                painter,
+                field(231.0, 67.0),
+                &column.data_type,
+                font.clone(),
+                colors.muted,
+            );
+        }
     }
+    if card.rows.hidden > 0 && zoom >= 0.27 {
+        let footer = Rect::from_min_max(
+            pos2(
+                rect.left() + 1.0,
+                header.bottom() + card.rows.columns.len() as f32 * row_height,
+            ),
+            rect.max - vec2(1.0, 1.0),
+        );
+        if footer.intersects(clip) {
+            painter.rect_filled(footer, 0, colors.stripe);
+            label(
+                painter,
+                footer.shrink2(vec2(12.0 * zoom, 0.0)),
+                &format!("+{} columns", card.rows.hidden),
+                font,
+                colors.accent,
+            );
+        }
+    }
+    painter.rect_stroke(rect, 2, outline, StrokeKind::Inside);
 }
 
 fn label(painter: &Painter, area: Rect, text: &str, font: FontId, color: Color32) {
@@ -399,4 +747,115 @@ fn label(painter: &Painter, area: Rect, text: &str, font: FontId, color: Color32
         galley,
         color,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use eframe::egui::{Context, RawInput, Shape};
+
+    use super::*;
+    use crate::oracle::diagram::Column;
+
+    #[test]
+    fn optional_foreign_keys_on_the_same_column_have_separate_connected_markers() {
+        let rows = VisibleRows {
+            columns: &[0, 1],
+            hidden: 0,
+        };
+        let child = ScreenCard {
+            rect: Rect::from_min_size(pos2(15.0, 135.0), vec2(200.0, rows.height())),
+            rows,
+        };
+        let parent = ScreenCard {
+            rect: Rect::from_min_size(pos2(360.0, 35.0), vec2(200.0, rows.height())),
+            rows,
+        };
+        let links = [0, 1].map(|column| Relationship {
+            child: 0,
+            parent: 1,
+            columns: vec![(column, 0)],
+            parent_optional: true,
+            enabled: true,
+            ..Relationship::default()
+        });
+        let mut routes = [
+            Connector::new(0, &links[0], child, parent, -0.5, 1.0),
+            Connector::new(1, &links[1], child, parent, 0.5, 1.0),
+        ];
+        separate_ports(&mut routes, 1.0);
+        assert_eq!(
+            routes[1].ports[1].point.y - routes[0].ports[1].point.y,
+            12.0
+        );
+        let mut output = Context::default().run_ui(RawInput::default(), |ui| {
+            for (route, link) in routes.iter().zip(&links) {
+                route.paint(
+                    ui.painter(),
+                    link,
+                    1.0,
+                    Stroke::new(2.0, Color32::BLUE),
+                    Color32::WHITE,
+                );
+            }
+        });
+        output.textures_delta.clear();
+        let mut markers = 0;
+        for entry in &output.shapes {
+            if let Shape::Circle(circle) = &entry.shape {
+                markers += 1;
+                assert!(output.shapes.iter().any(|segment| {
+                    matches!(segment.shape, Shape::LineSegment { points: [start, end], .. }
+                        if start.y == circle.center.y && end.y == circle.center.y
+                        && (start.x.min(end.x)..=start.x.max(end.x)).contains(&circle.center.x))
+                }));
+            }
+        }
+        assert_eq!(markers, 4);
+    }
+
+    #[test]
+    fn paints_the_complete_card_outline_after_the_last_stripe() {
+        let rows = VisibleRows {
+            columns: &[0, 1],
+            hidden: 0,
+        };
+        let card = ScreenCard {
+            rect: Rect::from_min_size(pos2(20.0, 20.0), vec2(308.0, rows.height())),
+            rows,
+        };
+        let table = Table {
+            name: "SHIPPING_LABELS".into(),
+            comment: None,
+            columns: ["LABEL_ID", "ORDER_ID"]
+                .map(|name| Column {
+                    name: name.into(),
+                    ..Column::default()
+                })
+                .into(),
+        };
+        let mut output = Context::default().run_ui(RawInput::default(), |ui| {
+            let colors = Palette::new(ui);
+            let style = CardStyle {
+                zoom: 1.0,
+                body: TextStyle::Body.resolve(ui.style()),
+                colors: &colors,
+            };
+            paint_card(ui.painter(), card, &table, &style, false, None);
+        });
+        output.textures_delta.clear();
+        let last_rectangle = output
+            .shapes
+            .iter()
+            .rev()
+            .find_map(|item| {
+                if let Shape::Rect(rectangle) = &item.shape {
+                    Some(rectangle)
+                } else {
+                    None
+                }
+            })
+            .expect("the painted card outline");
+        assert_eq!(last_rectangle.rect, card.rect);
+        assert!(last_rectangle.stroke.width > 0.0);
+    }
 }

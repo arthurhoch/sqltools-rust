@@ -2,16 +2,114 @@ use std::{cmp::Reverse, collections::VecDeque};
 
 use eframe::egui::{Pos2, Rect, Vec2, pos2, vec2};
 
-use crate::oracle::diagram::{Catalog, Relationship};
+use crate::oracle::diagram::{Catalog, Table};
 
-pub(super) const TABLE_WIDTH: f32 = 272.0;
-pub(super) const HEADER: f32 = 36.0;
-pub(super) const ROW: f32 = 21.0;
+pub(super) const TABLE_WIDTH: f32 = 308.0;
+pub(super) const HEADER: f32 = 38.0;
+pub(super) const ROW: f32 = 24.0;
+pub(super) const SUMMARY: f32 = 24.0;
 const COLUMN_GAP: f32 = 100.0;
 const ROW_GAP: f32 = 34.0;
 const GROUP_GAP: f32 = 84.0;
 const MIN_GROUP_ROW_WIDTH: f32 = 1100.0;
 const FOCUS_LINK_THRESHOLD: usize = 1500;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Columns {
+    #[default]
+    Auto,
+    All,
+    Keys,
+    Names,
+}
+
+impl Columns {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Automatic",
+            Self::All => "All columns",
+            Self::Keys => "Key columns",
+            Self::Names => "Table names",
+        }
+    }
+}
+
+pub(super) struct CardRows {
+    regular: Vec<usize>,
+    preview: Vec<usize>,
+    total: usize,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct VisibleRows<'a> {
+    pub columns: &'a [usize],
+    pub hidden: usize,
+}
+
+impl VisibleRows<'_> {
+    pub fn height(self) -> f32 {
+        HEADER + ROW * self.columns.len() as f32 + if self.hidden > 0 { SUMMARY } else { 0.0 }
+    }
+}
+
+impl CardRows {
+    fn new(table: &Table, columns: Columns) -> Self {
+        let total = table.columns.len();
+        let is_key = |index: usize| !table.columns[index].key_label().is_empty();
+        let regular: Vec<_> = match columns {
+            Columns::Names => Vec::new(),
+            Columns::Keys => (0..total).filter(|&index| is_key(index)).collect(),
+            Columns::All => (0..total).collect(),
+            Columns::Auto if total > 7 => {
+                let mut visible: Vec<_> = (0..total)
+                    .filter(|&index| is_key(index))
+                    .chain((0..total).filter(|&index| !is_key(index)))
+                    .take(7)
+                    .collect();
+                visible.sort_unstable();
+                visible
+            }
+            Columns::Auto => (0..total).collect(),
+        };
+        let mut preview: Vec<_> = regular
+            .iter()
+            .copied()
+            .filter(|&index| is_key(index))
+            .take(3)
+            .collect();
+        if preview.is_empty() {
+            preview.extend(regular.iter().copied().take(2));
+        }
+        Self {
+            regular,
+            preview,
+            total,
+        }
+    }
+
+    pub fn visible(&self, zoom: f32) -> VisibleRows<'_> {
+        let columns = if zoom >= 0.70 {
+            self.regular.as_slice()
+        } else if zoom >= 0.39 {
+            self.preview.as_slice()
+        } else {
+            &[]
+        };
+        VisibleRows {
+            columns,
+            hidden: self.total - columns.len(),
+        }
+    }
+
+    fn height(&self) -> f32 {
+        self.visible(1.0).height().max(self.visible(0.6).height())
+    }
+}
+
+pub(super) struct PlacedLink {
+    pub id: usize,
+    pub lane: f32,
+}
 
 struct Group {
     layers: Vec<Vec<usize>>,
@@ -22,30 +120,60 @@ struct Group {
 #[derive(Default)]
 pub(super) struct Layout {
     pub cards: Vec<Option<Rect>>,
+    pub rows: Vec<CardRows>,
     pub size: Vec2,
-    links: Vec<Relationship>,
+    links: Vec<PlacedLink>,
     incident: Vec<Vec<usize>>,
 }
 
 impl Layout {
-    pub fn arrange(catalog: &Catalog, selected: &[bool]) -> Self {
+    pub fn arrange(
+        catalog: &Catalog,
+        selected: &[bool],
+        columns: Columns,
+        overrides: &[Option<Columns>],
+    ) -> Self {
         let mut layout = Self {
             cards: vec![None; catalog.tables.len()],
+            rows: catalog
+                .tables
+                .iter()
+                .enumerate()
+                .map(|(id, table)| {
+                    CardRows::new(
+                        table,
+                        overrides.get(id).copied().flatten().unwrap_or(columns),
+                    )
+                })
+                .collect(),
             incident: vec![Vec::new(); catalog.tables.len()],
             ..Self::default()
         };
         let mut neighbors = vec![Vec::new(); catalog.tables.len()];
-        for &link in &catalog.relationships {
+        for (relationship, link) in catalog.relationships.iter().enumerate() {
             if !selected[link.child] || !selected[link.parent] {
                 continue;
             }
             let id = layout.links.len();
-            layout.links.push(link);
+            layout.links.push(PlacedLink {
+                id: relationship,
+                lane: 0.0,
+            });
             layout.incident[link.child].push(id);
             if link.child != link.parent {
                 layout.incident[link.parent].push(id);
                 neighbors[link.child].push(link.parent);
                 neighbors[link.parent].push(link.child);
+            }
+        }
+        let pair = |item: &PlacedLink| {
+            let link = &catalog.relationships[item.id];
+            (link.child, link.parent)
+        };
+        for parallel in layout.links.chunk_by_mut(|a, b| pair(a) == pair(b)) {
+            let middle = (parallel.len() - 1) as f32 * 0.5;
+            for (lane, link) in parallel.iter_mut().enumerate() {
+                link.lane = lane as f32 - middle;
             }
         }
         for adjacent in &mut neighbors {
@@ -61,8 +189,8 @@ impl Layout {
             if seen[root] {
                 continue;
             }
-            let group = Group::new(catalog, layers(root, &neighbors, &mut seen));
-            groups.push(group.balance(catalog));
+            let group = Group::new(&layout.rows, layers(root, &neighbors, &mut seen));
+            groups.push(group.balance(&layout.rows));
         }
 
         // A fixed row width stacks disconnected groups into a long strip in large schemas.
@@ -86,7 +214,7 @@ impl Layout {
                 let x = origin.x + column as f32 * (TABLE_WIDTH + COLUMN_GAP);
                 let mut y = origin.y + (group.size.y - layer_height) * 0.5;
                 for id in layer {
-                    let height = card_height(catalog, id);
+                    let height = layout.rows[id].height();
                     layout.cards[id] =
                         Some(Rect::from_min_size(pos2(x, y), vec2(TABLE_WIDTH, height)));
                     y += height + ROW_GAP;
@@ -111,11 +239,7 @@ impl Layout {
         self.incident[table].len()
     }
 
-    pub fn table_relationships(&self, table: usize) -> impl Iterator<Item = &Relationship> {
-        self.incident[table].iter().map(|&id| &self.links[id])
-    }
-
-    pub fn drawn_relationships(&self, focus: Option<usize>) -> impl Iterator<Item = &Relationship> {
+    pub fn drawn_relationships(&self, focus: Option<usize>) -> impl Iterator<Item = &PlacedLink> {
         let (all, incident) = if self.focuses_relationships() {
             (
                 &[][..],
@@ -129,14 +253,14 @@ impl Layout {
 }
 
 impl Group {
-    fn new(catalog: &Catalog, layers: Vec<Vec<usize>>) -> Self {
+    fn new(rows: &[CardRows], layers: Vec<Vec<usize>>) -> Self {
         let width = layers.len() as f32 * (TABLE_WIDTH + COLUMN_GAP) - COLUMN_GAP;
         let heights: Vec<_> = layers
             .iter()
             .map(|layer| {
                 layer
                     .iter()
-                    .map(|&id| card_height(catalog, id) + ROW_GAP)
+                    .map(|&id| rows[id].height() + ROW_GAP)
                     .sum::<f32>()
                     - ROW_GAP
             })
@@ -149,7 +273,7 @@ impl Group {
         }
     }
 
-    fn balance(self, catalog: &Catalog) -> Self {
+    fn balance(self, rows: &[CardRows]) -> Self {
         let count = self.layers.iter().map(Vec::len).sum::<usize>();
         if count < 24 || (self.size.x <= self.size.y * 2.4 && self.size.y <= self.size.x * 1.8) {
             return self;
@@ -162,7 +286,7 @@ impl Group {
         let mut column = Vec::new();
         let mut height = 0.0;
         for id in self.layers.into_iter().flatten() {
-            let size = card_height(catalog, id) + ROW_GAP;
+            let size = rows[id].height() + ROW_GAP;
             if !column.is_empty() && height + size > target_height {
                 columns.push(std::mem::take(&mut column));
                 height = 0.0;
@@ -173,12 +297,8 @@ impl Group {
         if !column.is_empty() {
             columns.push(column);
         }
-        Self::new(catalog, columns)
+        Self::new(rows, columns)
     }
-}
-
-fn card_height(catalog: &Catalog, index: usize) -> f32 {
-    HEADER + ROW * catalog.tables[index].columns.len() as f32 + 6.0
 }
 
 fn layers(root: usize, neighbors: &[Vec<usize>], seen: &mut [bool]) -> Vec<Vec<usize>> {
@@ -203,7 +323,39 @@ fn layers(root: usize, neighbors: &[Vec<usize>], seen: &mut [bool]) -> Vec<Vec<u
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::oracle::diagram::Table;
+    use crate::oracle::diagram::{Column, Relationship, Table};
+
+    fn arrange(catalog: &Catalog, selected: &[bool]) -> Layout {
+        Layout::arrange(catalog, selected, Columns::Auto, &[])
+    }
+
+    #[test]
+    fn previews_key_columns_at_low_zoom_and_expands_in_schema_order() {
+        let table = Table {
+            name: "ORDERS".into(),
+            comment: None,
+            columns: (0..10)
+                .map(|index| Column {
+                    primary: index == 9,
+                    foreign: index == 8,
+                    ..Column::default()
+                })
+                .collect(),
+        };
+        let automatic = CardRows::new(&table, Columns::Auto);
+        assert_eq!(automatic.visible(1.0).columns, [0, 1, 2, 3, 4, 8, 9]);
+        assert_eq!(automatic.visible(0.55).columns, [8, 9]);
+        assert_eq!(automatic.visible(0.55).hidden, 8);
+        assert_eq!(automatic.visible(0.30).hidden, 10);
+        assert_eq!(
+            CardRows::new(&table, Columns::Names).visible(1.0).hidden,
+            10
+        );
+        assert_eq!(
+            CardRows::new(&table, Columns::All).visible(1.0).columns,
+            (0..10).collect::<Vec<_>>()
+        );
+    }
 
     #[test]
     fn packs_a_thousand_tables_with_a_direct_relationship_between_every_pair() {
@@ -217,11 +369,17 @@ mod tests {
                 })
                 .collect(),
             relationships: (0..TABLES)
-                .flat_map(|child| (0..child).map(move |parent| Relationship { child, parent }))
+                .flat_map(|child| {
+                    (0..child).map(move |parent| Relationship {
+                        child,
+                        parent,
+                        ..Default::default()
+                    })
+                })
                 .collect(),
         };
         let mut selected = [true; TABLES];
-        let layout = Layout::arrange(&catalog, &selected);
+        let layout = arrange(&catalog, &selected);
         assert_eq!(layout.relationship_count(), 499_500);
         assert_eq!(layout.drawn_relationships(None).count(), 0);
         for table in 0..TABLES {
@@ -240,7 +398,7 @@ mod tests {
             );
         }
         selected[500] = false;
-        let layout = Layout::arrange(&catalog, &selected);
+        let layout = arrange(&catalog, &selected);
         assert!(layout.cards[500].is_none());
         assert_eq!(layout.table_relationship_count(500), 0);
         assert_eq!(layout.relationship_count(), 498_501);
@@ -258,7 +416,7 @@ mod tests {
                 .collect(),
             relationships: Vec::new(),
         };
-        let layout = Layout::arrange(&catalog, &[true; 1000]);
+        let layout = arrange(&catalog, &[true; 1000]);
         assert_eq!(layout.cards.iter().flatten().count(), 1000);
         assert!(layout.size.x > layout.size.y * 0.6);
         assert!(layout.size.x < layout.size.y * 2.0);
@@ -277,11 +435,15 @@ mod tests {
                 .collect(),
             relationships: [(0, 1), (1, 2), (2, 0), (3, 3)]
                 .into_iter()
-                .map(|(child, parent)| Relationship { child, parent })
+                .map(|(child, parent)| Relationship {
+                    child,
+                    parent,
+                    ..Default::default()
+                })
                 .collect(),
         };
         let selected = [true, false, true, true, true];
-        let layout = Layout::arrange(&catalog, &selected);
+        let layout = arrange(&catalog, &selected);
         assert!(layout.cards[1].is_none());
         assert!(layout.cards[0].unwrap().right() < layout.cards[2].unwrap().left());
         let bounds = Rect::from_min_size(Pos2::ZERO, layout.size);
@@ -296,7 +458,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(layout.cards, Layout::arrange(&catalog, &selected).cards);
-        assert_eq!(Layout::arrange(&catalog, &[false; 5]).size, Vec2::ZERO);
+        assert_eq!(layout.cards, arrange(&catalog, &selected).cards);
+        assert_eq!(arrange(&catalog, &[false; 5]).size, Vec2::ZERO);
     }
 }

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.4
+
+- Schema Diagram condenses columns as you zoom out and lets you expand individual cards. It uses the app font and higher-contrast table headers.
+- Right-click a table to show, hide, or isolate its direct neighbors, switch column modes, or open its comments and foreign keys.
+- Foreign-key connectors attach to the corresponding columns and show cardinality. The inspector shows each named constraint and the ordered column mappings for composite keys.
+- Read foreign-key metadata without joining the Oracle dictionary views, reducing catalog load time for dense schemas.
+- Table outlines stay visible over the last column row. Separate connectors sharing a column keep their cardinality markers attached.
+
 ## 0.4.3
 
 - Run Step finds the current and next statements in a single pass through the worksheet.

@@ -56,7 +56,9 @@ Double-click an object in Object List to open its dictionary properties, or use 
 
 Use **Tools → Schema Diagram** to view tables and their foreign-key relationships for the schema selected in **Object List**. Select tables in the diagram sidebar to rearrange the view automatically. Drag the canvas to pan, scroll to zoom, or use **Fit** to frame the selection. Use **Locate** to center a table and read its comments and column details. Click a table or column in the diagram to open the same details. The diagram uses a separate read-only connection to load metadata and keeps the selection and layout in memory until you close the window.
 
-For dense selections, the overview shows the tables and total relationship count. Hover over a table or use **Locate** to draw its incoming and outgoing links. In the **Relationships** tab, filter the related tables and select one to jump to it.
+Use the toolbar to choose automatic column previews, all columns, key columns, or table names. At lower zoom levels, cards condense to a key preview and a count of hidden columns. Right-click a table to expand its columns, show or hide its direct neighbors, or focus the view on that table and its neighbors.
+
+Connectors follow foreign keys to their referenced columns and show cardinality at both ends. In dense diagrams, select or hover a table to see its incoming and outgoing links. The **Relationships** tab includes hidden neighbors. Select a neighbor to reveal and locate it, or select **FK** to read the constraint name and its column mappings.
 
 Use **File → Compare Worksheet** to compare the current text to its saved file, another tab, or a file on disk. **Print Preview** and **Print** are available from the **File** and **Grid** menus. The preview and PDF export use the same pagination as the printer queue. On macOS and Linux, printer discovery and submission use CUPS.
 
