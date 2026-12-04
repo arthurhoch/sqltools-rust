@@ -329,9 +329,9 @@ impl Typography {
                 Align::Center => spare / 2.0,
                 Align::End => spare,
             };
-        let y = rect.y
-            + (rect.height - metrics.ascent - metrics.descent).max(0.0) / 2.0
-            + metrics.ascent;
+        let content_height = metrics.content_block_max_coord - metrics.content_block_min_coord;
+        let baseline_in_content = metrics.baseline - metrics.content_block_min_coord;
+        let y = rect.y + (rect.height - content_height).max(0.0) / 2.0 + baseline_in_content;
         let color = if !monochrome && face == Face::Heading {
             rgb::Color::new(21, 52, 75)
         } else {
