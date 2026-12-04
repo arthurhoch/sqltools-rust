@@ -22,7 +22,7 @@ hayro = { version = "=0.9.0", default-features = false }
 image = { version = "0.25", default-features = false, features = ["bmp", "ico"] }
 krilla = { version = "=0.8.2", default-features = false }
 oracledb = { version = "=26.0.0-beta.6", path = "vendor/oracledb" }
-parley = { version = "=0.8.0", default-features = false, features = ["std"] }
+parley = { version = "=0.13.0", default-features = false, features = ["std"] }
 regex = "1"
 rfd = "0.18"
 roxmltree = "0.21"
