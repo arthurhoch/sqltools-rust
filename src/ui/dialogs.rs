@@ -10,7 +10,7 @@ use regex::{Regex, RegexBuilder};
 
 use crate::{oracle::Task, workspace};
 
-use super::{Action, App, Confirm, ResultTab, apply_style, editor};
+use super::{Action, App, Confirm, DEVELOPER_TOOLS_URL, ResultTab, apply_style, editor};
 
 fn dialog_window(
     context: &Context,
@@ -121,6 +121,7 @@ impl App {
                     ui.label("GNU General Public License v3");
                     ui.separator();
                     ui.hyperlink_to("Buy Me a Coffee", "https://buymeacoffee.com/arthurhoch");
+                    ui.hyperlink_to("Explore more developer tools", DEVELOPER_TOOLS_URL);
                 },
             );
         }
@@ -541,6 +542,13 @@ impl App {
                         egui::Slider::new(&mut settings.connect_timeout_seconds, 1..=120)
                             .logarithmic(true)
                             .text("Oracle connection deadline (s)"),
+                    )
+                    .changed();
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut settings.idle_probe_timeout_ms, 100..=30_000)
+                            .logarithmic(true)
+                            .text("Idle session check timeout (ms)"),
                     )
                     .changed();
                 changed |= ui

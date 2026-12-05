@@ -46,6 +46,7 @@ use workbook::{WindowLayout, WindowSwitch, Workbook};
 pub(crate) use theme::window_icon;
 
 const AUTOSAVE_INTERVAL: Duration = Duration::from_secs(10);
+const DEVELOPER_TOOLS_URL: &str = "https://dev.arhoch.com";
 
 pub(super) struct Document {
     id: u64,
@@ -922,6 +923,7 @@ impl App {
                 statistics: self.preferences.settings.session_statistics,
                 halt_on_error: self.preferences.settings.halt_on_error,
                 progressive: true,
+                idle_probe_timeout_ms: self.preferences.settings.idle_probe_timeout_ms,
             }
         };
         let label = if matches!(action, Action::Explain) {
@@ -2275,7 +2277,12 @@ impl App {
                         ("Help Topics      F1", Action::Help),
                         ("About SQLTools", Action::About),
                     ],
-                )
+                );
+                ui.separator();
+                if ui.button("Explore more developer tools").clicked() {
+                    ui.close();
+                    context.open_url(egui::OpenUrl::new_tab(DEVELOPER_TOOLS_URL));
+                }
             });
         });
     }

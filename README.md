@@ -28,6 +28,8 @@ Use **Session → Reconnect** or **Ctrl+D**, then **E**, to open a fresh session
 
 The **Oracle connection deadline** in **Tools → Settings** covers DNS, login, and session initialization. It defaults to eight seconds and is separate from the timeout for Oracle calls. Changes take effect at the next login. Use **Refresh** in Object List when you need the catalog after reconnecting.
 
+Before the first statement of a run, the worksheet checks a session that has been idle for five seconds without an open transaction or an unconfirmed write. If the connection no longer answers, it opens a new session with the last login, confirms the current schema, and runs the pending statements once. The **idle session check timeout** in **Tools → Settings** bounds that check. It defaults to 750 ms and applies to the next run. Raise it on a high-latency network so that a healthy session is not replaced.
+
 | Shortcut | Action |
 | --- | --- |
 | **F10** or **Ctrl+Enter** | Execute the statement at the cursor |
@@ -102,6 +104,12 @@ cargo test --locked --lib ui::dialogs::connection::tests -- --ignored
 The [compatibility report](https://github.com/arthurhoch/sqltools-rust/blob/main/docs/compatibility.md) covers differences from SQLTools 2.0. The [original TODO review](https://github.com/arthurhoch/sqltools-rust/blob/main/docs/original-todo.md) tracks items from the build 41 source archive. The [release instructions](https://github.com/arthurhoch/sqltools-rust/blob/main/docs/releases.md) describe publishing. The five [project skills](https://github.com/arthurhoch/sqltools-rust/tree/main/.agents/skills) come from DB MCP.
 
 SQLTools Rust is licensed under [GPLv3](LICENSE). The [original SQLTools](https://www.sqltools.net/sqltools.html) was written by Aleksey Kochetov and contributors.
+
+## ARHOCH Developer Tools
+
+This project is part of the ARHOCH developer ecosystem — practical tools built for software engineers.
+
+Explore more developer tools at [https://dev.arhoch.com](https://dev.arhoch.com).
 
 ## Support the project
 

@@ -6,6 +6,7 @@ rust-version = "1.99"
 description = "Native desktop SQL worksheet and object browser for Oracle"
 license = "GPL-3.0-only"
 repository = "https://github.com/arthurhoch/sqltools-rust"
+homepage = "https://dev.arhoch.com"
 
 [dependencies]
 base64 = "0.23"
