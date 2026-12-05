@@ -473,7 +473,12 @@ impl App {
             return;
         };
         let directory = path.join("snapshots");
-        let timestamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S-%3f");
+        let timestamp = time::OffsetDateTime::now_local()
+            .unwrap()
+            .format(&time::macros::format_description!(
+                "[year]-[month]-[day]_[hour]-[minute]-[second]-[subsecond digits:3]"
+            ))
+            .unwrap();
         let name = format!("QS_{timestamp}_{}.oe-snapshot", std::process::id());
         let result = fs::create_dir_all(&directory)
             .and_then(|()| self.snapshot().save(&directory.join(name)));

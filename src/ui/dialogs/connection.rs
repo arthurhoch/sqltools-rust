@@ -223,7 +223,12 @@ impl App {
             self.connect.connected_profile = Some(tag.clone());
             let usage = self.preferences.profile_activity.entry(tag).or_default();
             usage.count = usage.count.saturating_add(1);
-            usage.last_used = chrono::Local::now().format("%Y-%m-%d %H:%M").to_string();
+            usage.last_used = time::OffsetDateTime::now_local()
+                .unwrap()
+                .format(&time::macros::format_description!(
+                    "[year]-[month]-[day] [hour]:[minute]"
+                ))
+                .unwrap();
             self.dirty_snapshot = true;
         }
     }

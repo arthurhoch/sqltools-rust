@@ -1307,7 +1307,12 @@ impl App {
                 }
             }
             Command::InsertTimestamp => {
-                let stamp = chrono::Local::now().format("%d.%m.%Y %H:%M").to_string();
+                let stamp = time::OffsetDateTime::now_local()
+                    .unwrap()
+                    .format(&time::macros::format_description!(
+                        "[day].[month].[year] [hour]:[minute]"
+                    ))
+                    .unwrap();
                 if let Some(columns) = &mut editor.columns {
                     changed = columns.replace(text, &[&stamp], false);
                     editor.sync_column_cursor(text);

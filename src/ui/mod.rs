@@ -741,7 +741,12 @@ impl App {
                         self.preferences.history.remove(0);
                     }
                     self.preferences.history.push(HistoryItem {
-                        time: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                        time: time::OffsetDateTime::now_local()
+                            .unwrap()
+                            .format(&time::macros::format_description!(
+                                "[year]-[month]-[day] [hour]:[minute]:[second]"
+                            ))
+                            .unwrap(),
                         sql,
                         summary,
                     });

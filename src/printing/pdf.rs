@@ -192,14 +192,16 @@ impl PrintFonts {
     }
 }
 
+use read_fonts::{CollectionRef, FontRef, TableProvider};
+
 fn load_faces(directories: &[PathBuf], names: &[&str]) -> Vec<Blob<u8>> {
     names
         .iter()
         .filter_map(|name| {
             directories.iter().find_map(|dir| {
                 let bytes = std::fs::read(dir.join(name)).ok()?;
-                let faces = ttf_parser::fonts_in_collection(&bytes).unwrap_or(1);
-                (0..faces)
+                let face_count = CollectionRef::new(&bytes).map(|c| c.len()).unwrap_or(1);
+                (0..face_count)
                     .all(|index| permitted(&bytes, index))
                     .then(|| Blob::new(Arc::new(bytes)))
             })
@@ -208,17 +210,27 @@ fn load_faces(directories: &[PathBuf], names: &[&str]) -> Vec<Blob<u8>> {
 }
 
 fn permitted(bytes: &[u8], index: u32) -> bool {
-    ttf_parser::Face::parse(bytes, index).is_ok_and(|face| {
-        face.is_outline_embedding_allowed()
-            && face.is_subsetting_allowed()
-            && matches!(
-                face.permissions(),
-                Some(
-                    ttf_parser::Permissions::Installable
-                        | ttf_parser::Permissions::Editable
-                        | ttf_parser::Permissions::PreviewAndPrint
-                )
-            )
+    // Try to get font from collection or as single font
+    let font = CollectionRef::new(bytes)
+        .and_then(|c| c.get(index))
+        .or_else(|_| FontRef::new(bytes));
+
+    font.is_ok_and(|font| {
+        font.os2().is_ok_and(|os2| {
+            let fs_type = os2.fs_type();
+            // fsType bits (OpenType spec):
+            // 0 = Installable embedding
+            // 1 = Restricted license embedding
+            // 2 = Preview & Print embedding
+            // 3 = Editable embedding
+            // 4 = No subsetting
+            let installable = (fs_type & 0x0001) != 0;
+            let preview_print = (fs_type & 0x0004) != 0;
+            let editable = (fs_type & 0x0008) != 0;
+            let no_subsetting = (fs_type & 0x0010) != 0;
+
+            (installable || preview_print || editable) && !no_subsetting
+        })
     })
 }
 

@@ -11,6 +11,7 @@ repository = "https://github.com/arthurhoch/sqltools-rust"
 base64 = "0.23"
 bigdecimal = "0.4"
 chrono = "0.4"
+time = { version = "0.3", features = ["local-offset", "formatting", "parsing", "macros"] }
 csv = "1.4"
 directories = "6"
 eframe = { version = "0.37", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "links", "wayland", "x11"] }
@@ -30,7 +31,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["arbitrary_precision"] }
 tempfile = "3"
 thiserror = "2"
-ttf-parser = "=0.25.1"
+skrifa = "=0.50.0"
+read-fonts = "=0.47.0"
 unicode-segmentation = "=1.13.3"
 unicode-width = "=0.2.3"
 uuid = { version = "1", features = ["v4"] }

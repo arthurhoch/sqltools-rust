@@ -2,7 +2,6 @@ mod layout;
 mod pdf;
 mod spool;
 
-use chrono::Local;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -96,13 +95,27 @@ pub(crate) struct PrintMetadata {
 
 impl PrintMetadata {
     pub(crate) fn now(title: String) -> Self {
-        let now = Local::now();
+        let now = time::OffsetDateTime::now_local().unwrap();
         Self {
             title,
-            short_date: now.format("%x").to_string(),
-            long_date: now.format("%A, %B %-d, %Y").to_string(),
-            local_time: now.format("%X").to_string(),
-            time_24h: now.format("%H:%M:%S").to_string(),
+            short_date: now
+                .format(&time::macros::format_description!("[year]-[month]-[day]"))
+                .unwrap(),
+            long_date: now
+                .format(&time::macros::format_description!(
+                    "[weekday repr:long], [month repr:long] [day], [year]"
+                ))
+                .unwrap(),
+            local_time: now
+                .format(&time::macros::format_description!(
+                    "[hour]:[minute]:[second]"
+                ))
+                .unwrap(),
+            time_24h: now
+                .format(&time::macros::format_description!(
+                    "[hour]:[minute]:[second]"
+                ))
+                .unwrap(),
         }
     }
 }
