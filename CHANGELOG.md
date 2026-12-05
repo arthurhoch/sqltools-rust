@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.8
+
+- **Tools → Settings** has an **idle session check timeout** for the check that precedes SQL on an idle worksheet session. It defaults to 750 ms and accepts 100 ms to 30 s. Raise it on a high-latency network so that a healthy session is not replaced.
+
 ## 0.4.7
 
 - Fixed potential bug in bind variable handling where clippy detected suspicious comparison pattern
