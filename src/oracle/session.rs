@@ -230,6 +230,7 @@ impl Session {
                 statistics,
                 halt_on_error,
                 progressive,
+                idle_probe_timeout_ms,
             } => {
                 self.run_script(
                     ScriptRun {
@@ -239,6 +240,7 @@ impl Session {
                         statistics,
                         halt_on_error,
                         worksheet: true,
+                        idle_probe: connect::probe_timeout(idle_probe_timeout_ms),
                     },
                     cancel,
                     emit,
@@ -343,6 +345,8 @@ impl Session {
                         statistics,
                         halt_on_error: true,
                         worksheet: false,
+                        // Administration never waits for an idle session.
+                        idle_probe: Duration::ZERO,
                     },
                     cancel,
                     emit,
@@ -537,6 +541,7 @@ impl Session {
 
     fn prepare_worksheet_connection(
         &mut self,
+        idle_probe: Duration,
         cancel: &AtomicBool,
         emit: &impl Fn(Event),
     ) -> Result<()> {
@@ -548,7 +553,7 @@ impl Session {
             if recent || self.info.pending_transaction || self.info.unconfirmed_write {
                 return Ok(());
             }
-            match connect::probe(self.connection()?) {
+            match connect::probe(self.connection()?, idle_probe) {
                 Ok(()) => {
                     self.worksheet_connection = WorksheetConnection::Active(SystemTime::now());
                     return Ok(());
@@ -613,7 +618,7 @@ impl Session {
                 && run.worksheet
                 && same_session
                 && let Err(error) = check_cancel(cancel)
-                    .and_then(|()| self.prepare_worksheet_connection(cancel, emit))
+                    .and_then(|()| self.prepare_worksheet_connection(run.idle_probe, cancel, emit))
             {
                 self.report(error, Some(line), emit);
                 break;
@@ -1387,6 +1392,8 @@ struct ScriptRun<'a> {
     statistics: bool,
     halt_on_error: bool,
     worksheet: bool,
+    /// Deadline of the ping that precedes SQL on an idle worksheet session.
+    idle_probe: Duration,
 }
 
 fn query_batch_size(page_rows: usize) -> u32 {

@@ -22,11 +22,19 @@ pub(super) struct Candidate {
 
 const MAX_CONNECT_ATTEMPTS: usize = 3;
 const CANCEL_POLL: Duration = Duration::from_millis(25);
-const PROBE_TIMEOUT: Duration = Duration::from_millis(750);
+const MIN_PROBE_TIMEOUT: Duration = Duration::from_millis(100);
+const MAX_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 static CONNECT_ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
 
-pub(super) fn probe(connection: &Connection) -> Result<()> {
-    Ok(connection.ping_with_deadline(PROBE_TIMEOUT)?)
+/// Bounds a configured idle check. A shorter deadline fails on every real
+/// network, and a longer one exceeds the call timeout the check replaces.
+pub(super) fn probe_timeout(milliseconds: u64) -> Duration {
+    Duration::from_millis(milliseconds).clamp(MIN_PROBE_TIMEOUT, MAX_PROBE_TIMEOUT)
+}
+
+/// Checks an idle session in one round trip before the worksheet sends SQL.
+pub(super) fn probe(connection: &Connection, timeout: Duration) -> Result<()> {
+    Ok(connection.ping_with_deadline(timeout)?)
 }
 
 struct ConnectPermit;
@@ -327,6 +335,13 @@ impl Profile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_probe_timeout_stays_between_a_round_trip_and_the_call_timeout() {
+        assert_eq!(probe_timeout(0), MIN_PROBE_TIMEOUT);
+        assert_eq!(probe_timeout(750), Duration::from_millis(750));
+        assert_eq!(probe_timeout(u64::MAX), MAX_PROBE_TIMEOUT);
+    }
 
     #[test]
     fn sqlplus_preserves_service_sid_alias_transport_and_login_role() {

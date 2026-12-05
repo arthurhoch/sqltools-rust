@@ -650,6 +650,7 @@ mod tests {
             statistics: false,
             halt_on_error: true,
             progressive: false,
+            idle_probe_timeout_ms: 750,
         }
     }
 

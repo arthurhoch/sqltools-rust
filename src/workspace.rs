@@ -204,6 +204,7 @@ pub struct Settings {
     pub row_limit: usize,
     pub timeout_seconds: u64,
     pub connect_timeout_seconds: u64,
+    pub idle_probe_timeout_ms: u64,
     pub editor_size: f32,
     pub use_dbms_output: bool,
     pub session_statistics: bool,
@@ -242,6 +243,7 @@ impl Default for Settings {
             row_limit: 1_000,
             timeout_seconds: 30,
             connect_timeout_seconds: 8,
+            idle_probe_timeout_ms: 750,
             editor_size: 12.0,
             use_dbms_output: false,
             session_statistics: false,
@@ -657,6 +659,14 @@ pub fn search_files(root: &Path, pattern: &regex::Regex) -> Vec<(PathBuf, usize,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_saved_before_the_idle_check_keep_the_default_probe_timeout() {
+        let settings: Settings = serde_json::from_str(r#"{"timeout_seconds": 60}"#).unwrap();
+
+        assert_eq!(settings.timeout_seconds, 60);
+        assert_eq!(settings.idle_probe_timeout_ms, 750);
+    }
 
     #[test]
     fn utf16_round_trip_and_workspace_snapshot_keep_unsaved_text() -> io::Result<()> {

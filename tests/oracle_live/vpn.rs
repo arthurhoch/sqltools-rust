@@ -16,6 +16,7 @@ const ONE_WAY: Duration = Duration::from_millis(60);
 struct Route {
     online: AtomicBool,
     discard_replies: AtomicBool,
+    one_way: Duration,
     sockets: Mutex<Option<[TcpStream; 2]>>,
 }
 
@@ -28,9 +29,17 @@ struct Relay {
 
 impl Relay {
     fn start(oracle_port: u16) -> io::Result<Self> {
+        Self::with_latency(oracle_port, ONE_WAY)
+    }
+
+    /// Delays each direction by `one_way`, so a round trip takes twice as long.
+    fn with_latency(oracle_port: u16, one_way: Duration) -> io::Result<Self> {
         let listener = TcpListener::bind(("127.0.0.1", 0))?;
         let port = listener.local_addr()?.port();
-        let route = Arc::new(Route::default());
+        let route = Arc::new(Route {
+            one_way,
+            ..Route::default()
+        });
         route.online.store(true, Ordering::Release);
         let stop = Arc::new(AtomicBool::new(false));
         let runner = {
@@ -51,8 +60,13 @@ impl Relay {
                     *route.sockets.lock().unwrap() =
                         Some([client.try_clone()?, server.try_clone()?]);
                     thread::scope(|scope| {
-                        scope.spawn(|| forward(&client, &server, None));
-                        forward(&server, &client, Some(&route.discard_replies));
+                        scope.spawn(|| forward(&client, &server, None, route.one_way));
+                        forward(
+                            &server,
+                            &client,
+                            Some(&route.discard_replies),
+                            route.one_way,
+                        );
                     });
                     route.sockets.lock().unwrap().take();
                     route.discard_replies.store(false, Ordering::Release);
@@ -96,7 +110,12 @@ impl Drop for Relay {
 }
 
 // Timestamp each arriving chunk so adjacent packets overlap in flight.
-fn forward(mut from: &TcpStream, mut to: &TcpStream, discard: Option<&AtomicBool>) {
+fn forward(
+    mut from: &TcpStream,
+    mut to: &TcpStream,
+    discard: Option<&AtomicBool>,
+    one_way: Duration,
+) {
     let (tx, rx) = mpsc::sync_channel::<(Instant, Vec<u8>)>(16);
     thread::scope(|scope| {
         scope.spawn(move || {
@@ -104,7 +123,7 @@ fn forward(mut from: &TcpStream, mut to: &TcpStream, discard: Option<&AtomicBool
             while let Ok(count) = from.read(&mut buf) {
                 if count == 0
                     || tx
-                        .send((Instant::now() + ONE_WAY, buf[..count].to_vec()))
+                        .send((Instant::now() + one_way, buf[..count].to_vec()))
                         .is_err()
                 {
                     break;
@@ -187,6 +206,66 @@ fn worksheet_restores_a_silent_idle_connection_before_sending_sql() -> Result<()
             .connection
             .is_none()
     );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a disposable Oracle Free database"]
+fn a_raised_idle_check_timeout_keeps_a_slow_but_healthy_session() -> Result<(), Box<dyn Error>> {
+    // Each direction waits 450 ms, so one round trip outlasts the default check.
+    let mut credentials = fixture_credentials()?;
+    let relay = Relay::with_latency(credentials.profile.port, Duration::from_millis(450))?;
+    credentials.profile.port = relay.port;
+    let worker = Worker::start(|| {})?;
+    let connected = invoke(
+        &worker,
+        Task::Connect {
+            credentials,
+            timeout: 60,
+            connect_timeout: 60,
+            dbms_output: false,
+        },
+    )?;
+    let session = |events: &[Event]| -> Result<u64, Box<dyn Error>> {
+        events
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                Event::Status(info) => Some(info.generation),
+                _ => None,
+            })
+            .ok_or_else(|| "No session status was emitted".into())
+    };
+    let query = "SELECT SYS_CONTEXT('USERENV', 'SESSIONID') FROM SYS.DUAL";
+    let run_after_idle = |idle_probe_timeout_ms: u64| -> Result<Vec<Event>, Box<dyn Error>> {
+        thread::sleep(Duration::from_secs(6));
+        let events = invoke(&worker, worksheet_with_probe(query, idle_probe_timeout_ms))?;
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, Event::QueryResult { .. }))
+                .count(),
+            1
+        );
+        Ok(events)
+    };
+
+    let generation = session(&connected)?;
+    let replaced = run_after_idle(750)?;
+    assert!(
+        replaced
+            .iter()
+            .any(|event| matches!(event, Event::RestoringConnection))
+    );
+    assert_ne!(session(&replaced)?, generation);
+
+    let kept = run_after_idle(3_000)?;
+    assert!(
+        !kept
+            .iter()
+            .any(|event| matches!(event, Event::RestoringConnection))
+    );
+    assert_eq!(session(&kept)?, session(&replaced)?);
     Ok(())
 }
 
@@ -303,7 +382,8 @@ fn vpn_recovery_and_progressive_page_at_120_ms() -> Result<(), Box<dyn Error>> {
                     rows: 1000,
                     statistics: false,
                     halt_on_error: true,
-                    progressive: true
+                    progressive: true,
+                    idle_probe_timeout_ms: 750
                 },
                 1
             ));

@@ -51,6 +51,19 @@ fn worksheet(text: &str, start_line: usize, rows: usize) -> Task {
         statistics: false,
         halt_on_error: true,
         progressive: false,
+        idle_probe_timeout_ms: 750,
+    }
+}
+
+fn worksheet_with_probe(text: &str, idle_probe_timeout_ms: u64) -> Task {
+    Task::Run {
+        source: text.into(),
+        start_line: 1,
+        rows: 1,
+        statistics: false,
+        halt_on_error: true,
+        progressive: false,
+        idle_probe_timeout_ms,
     }
 }
 
@@ -384,6 +397,7 @@ fn autocommit_is_per_session_and_commits_only_successful_writes() -> Result<(), 
             statistics: false,
             halt_on_error: false,
             progressive: true,
+            idle_probe_timeout_ms: 750,
         };
         assert!(invoke(&writer, invalid).is_err());
         assert_eq!(visible()?, "5");
@@ -550,6 +564,7 @@ fn worksheet_fetch_window_keeps_page_boundaries_and_select_output() -> Result<()
                 statistics: true,
                 halt_on_error: true,
                 progressive: false,
+                idle_probe_timeout_ms: 750,
             },
         )?;
     }
@@ -564,6 +579,7 @@ fn worksheet_fetch_window_keeps_page_boundaries_and_select_output() -> Result<()
             statistics: stats_available,
             halt_on_error: true,
             progressive: false,
+            idle_probe_timeout_ms: 750,
         },
     )?;
     let elapsed = started.elapsed();
@@ -598,6 +614,7 @@ fn worksheet_fetch_window_keeps_page_boundaries_and_select_output() -> Result<()
                 statistics: true,
                 halt_on_error: true,
                 progressive: true,
+                idle_probe_timeout_ms: 750,
             },
         )?;
         let preview = grid(&progressive)?;
@@ -687,6 +704,7 @@ fn progressive_query_delivers_the_same_rows_and_loads_large_values_on_demand()
         statistics: false,
         halt_on_error: true,
         progressive: true,
+        idle_probe_timeout_ms: 750,
     };
     let events = invoke(
         &worker,
@@ -895,6 +913,7 @@ fn session_statistics_have_calibrated_totals_and_never_cross_connections()
         statistics: true,
         halt_on_error: true,
         progressive: false,
+        idle_probe_timeout_ms: 750,
     };
     let events = invoke(&worker, measure("SELECT 1 FROM SYS.DUAL;"))?;
     let statistics = |events: Vec<Event>| {

@@ -149,6 +149,7 @@ pub enum Task {
         statistics: bool,
         halt_on_error: bool,
         progressive: bool,
+        idle_probe_timeout_ms: u64,
     },
     Fetch {
         cursor: u64,
@@ -676,6 +677,7 @@ mod tests {
             statistics: false,
             halt_on_error: true,
             progressive: false,
+            idle_probe_timeout_ms: 750,
         };
         let wait = Duration::from_secs(5);
         assert!(worker.submit(prompt("PROMPT Old worksheet"), 1));
