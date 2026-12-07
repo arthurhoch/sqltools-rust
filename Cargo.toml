@@ -15,7 +15,7 @@ chrono = "0.4"
 time = { version = "0.3", features = ["local-offset", "formatting", "parsing", "macros"] }
 csv = "1.4"
 directories = "6"
-eframe = { version = "0.37", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "links", "wayland", "x11"] }
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "links", "wayland", "x11"] }
 egui_extras = { version = "0.37", default-features = false }
 encoding_rs = "0.8"
 epaint_default_fonts = { version = "=0.37.0", features = ["monochrome_emoji_fonts"] }
