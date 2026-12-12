@@ -76,7 +76,9 @@ mod tests {
 
     #[test]
     fn round_trips_connection_options_without_vault_entries() {
-        let file = tempfile::NamedTempFile::new().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("connections.json");
+        std::fs::write(&file, "previous export").unwrap();
         let profile = Profile {
             name: "Lab".into(),
             username: "TEST_USER".into(),
@@ -91,9 +93,9 @@ mod tests {
             read_only: true,
             autocommit: true,
         };
-        write(file.path(), std::slice::from_ref(&profile)).unwrap();
-        assert!(read(file.path()).unwrap() == [profile]);
-        let exported = std::fs::read_to_string(file.path()).unwrap();
+        write(&file, std::slice::from_ref(&profile)).unwrap();
+        assert!(read(&file).unwrap() == [profile]);
+        let exported = std::fs::read_to_string(&file).unwrap();
         assert!(!exported.contains("password"));
     }
 
