@@ -247,7 +247,7 @@ impl Default for Settings {
             editor_size: 12.0,
             use_dbms_output: false,
             session_statistics: false,
-            remember_connection_passwords: false,
+            remember_connection_passwords: true,
             statistics_display: StatisticsDisplay::default(),
             halt_on_error: true,
             dark_mode: false,

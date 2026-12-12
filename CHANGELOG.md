@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.10
+
+- **Save password** is selected by default for new connections and profiles without a saved password. Existing preferences are respected. Turn the default off in **Connect → Settings…**, or clear the checkbox for the current connection.
+
 ## 0.4.9
 
 - Export saved connections as JSON and import them alongside classic XML files. Passwords stay in the system credential store. Imports skip identical profiles and keep profiles with conflicting tags under distinct names.

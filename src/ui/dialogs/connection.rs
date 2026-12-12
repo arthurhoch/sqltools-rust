@@ -109,7 +109,7 @@ impl ConnectDialog {
         self.remember = remember;
     }
 
-    fn select(&mut self, profile: &Profile, has_password: bool) {
+    fn select(&mut self, profile: &Profile, remember: bool) {
         self.clear_password();
         self.profile = profile.clone();
         self.selected = Some(profile.name.clone());
@@ -121,7 +121,7 @@ impl ConnectDialog {
             self.direct_database.clone_from(&profile.database);
             self.tns.clear();
         }
-        self.remember = has_password;
+        self.remember = remember;
     }
 
     fn candidate(&self) -> Option<Profile> {
@@ -254,7 +254,10 @@ impl App {
             return false;
         };
         let saved = self.preferences.profile_passwords.contains_key(tag);
-        self.connect.select(profile, saved);
+        self.connect.select(
+            profile,
+            saved || self.preferences.settings.remember_connection_passwords,
+        );
         self.connect.open = true;
         self.connect.reconnecting_profile = true;
         if saved {
@@ -265,6 +268,7 @@ impl App {
 
     pub(in crate::ui) fn open_connection_dialog(&mut self) {
         if self.connect.selected.is_none() {
+            let remember = self.preferences.settings.remember_connection_passwords;
             if let Some(recent) = self
                 .preferences
                 .profiles
@@ -278,12 +282,14 @@ impl App {
             {
                 self.connect.select(
                     recent,
-                    self.preferences
-                        .profile_passwords
-                        .contains_key(&recent.name),
+                    remember
+                        || self
+                            .preferences
+                            .profile_passwords
+                            .contains_key(&recent.name),
                 );
             } else {
-                self.connect.remember = self.preferences.settings.remember_connection_passwords;
+                self.connect.remember = remember;
             }
         }
         self.connect.open = true;
@@ -463,9 +469,11 @@ impl App {
             if row_action.is_some() || self.connect.selected.as_deref() != Some(&profile.name) {
                 self.connect.select(
                     profile,
-                    self.preferences
-                        .profile_passwords
-                        .contains_key(&profile.name),
+                    self.preferences.settings.remember_connection_passwords
+                        || self
+                            .preferences
+                            .profile_passwords
+                            .contains_key(&profile.name),
                 );
             }
             match row_action {
@@ -676,15 +684,9 @@ impl App {
             password_key: None,
             after_login: self.connect.save_after_login,
         };
-        if !self.connect.remember {
+        if self.connect.password.is_empty() || !self.connect.remember {
+            edit.password_key = old_key.filter(|_| self.connect.remember);
             self.commit_profile_edit(context, edit, false);
-        } else if self.connect.password.is_empty() {
-            if let Some(key) = old_key {
-                edit.password_key = Some(key);
-                self.commit_profile_edit(context, edit, false);
-            } else {
-                self.notice("Enter the password to save it.");
-            }
         } else if self.storage.is_some() {
             let key = uuid::Uuid::new_v4().to_string();
             edit.password_key = Some(key.clone());
@@ -752,7 +754,7 @@ impl App {
             }
         }
         if let Some(profile) = edit.profile {
-            self.connect.select(&profile, edit.password_key.is_some());
+            self.connect.select(&profile, self.connect.remember);
             self.notice(if edit.original.is_some() {
                 "Connection profile updated."
             } else {
@@ -883,10 +885,13 @@ impl App {
             self.connect.profile.tns_admin = settings.tns_admin;
             self.connect.profile.wallet = settings.wallet;
             self.connect.profile.tcps = settings.tcps;
-            self.preferences.settings.remember_connection_passwords = settings.remember_passwords;
-            if self.connect.selected.is_none() {
+            if self.preferences.settings.remember_connection_passwords
+                != settings.remember_passwords
+                && self.selected_password_key().is_none()
+            {
                 self.connect.remember = settings.remember_passwords;
             }
+            self.preferences.settings.remember_connection_passwords = settings.remember_passwords;
             self.persist_preferences();
         } else if cancel || modal.should_close() {
             self.connect.advanced = None;
@@ -1052,6 +1057,7 @@ mod tests {
             let hover = click(&mut app, position);
             assert_eq!(app.connect.selected.as_deref(), Some(name));
             assert_eq!(app.connect.profile.username, username);
+            assert!(app.connect.remember);
             assert_eq!(hover.platform_output.cursor_icon, egui::CursorIcon::Default);
             assert!(app.job.is_none());
         }
@@ -1307,6 +1313,40 @@ mod tests {
     }
 
     #[test]
+    fn recent_connection_defaults_to_saving_passwords_and_respects_an_explicit_opt_out() {
+        let context = Context::default();
+        for (settings, remember) in [
+            (serde_json::json!({}), true),
+            (
+                serde_json::json!({ "remember_connection_passwords": false }),
+                false,
+            ),
+        ] {
+            let storage = tempfile::tempdir().unwrap();
+            let preferences = serde_json::json!({
+                "settings": settings,
+                "profiles": [{ "name": "Recent", "username": "demo" }],
+                "profile_activity": { "Recent": { "last_used": "2026-01-01 12:00" } },
+            });
+            std::fs::write(
+                storage.path().join("preferences.json"),
+                preferences.to_string(),
+            )
+            .unwrap();
+            let load = || App::initialize(&context, Some(storage.path().into()), Vec::new());
+            let mut app = load();
+            app.open_connection_dialog();
+            assert_eq!(app.connect.selected.as_deref(), Some("Recent"));
+            assert_eq!(app.connect.remember, remember);
+            app.connect.profile.name = "Renamed".into();
+            app.save_profile(&context, false);
+            assert_eq!(load().preferences.profiles[0].name, "Renamed");
+            assert_eq!(app.connect.remember, remember);
+            assert!(app.selected_password_key().is_none());
+        }
+    }
+
+    #[test]
     fn incomplete_port_and_modified_login_do_not_use_the_saved_password() {
         let mut dialog = ConnectDialog::default();
         let profile = Profile {
@@ -1536,7 +1576,7 @@ mod tests {
         app.open_connection_dialog();
         app.connect.profile.name = "Credential store test".into();
         app.connect.profile.username = "worksheet-test".into();
-        app.connect.remember = true;
+        assert!(app.connect.remember);
         let password = Zeroizing::new(uuid::Uuid::new_v4().to_string());
         app.connect.password = password.clone();
         let wait = |app: &mut App| {
