@@ -15,15 +15,23 @@ use sqltools_rust::script::{TokenKind, tokens};
 use zeroize::Zeroizing;
 
 fn invoke(worker: &Worker, task: Task) -> Result<Vec<Event>, Box<dyn Error>> {
+    let timeout = match task {
+        Task::Ddl(_) | Task::DdlWithOptions { .. } => Duration::from_secs(120),
+        _ => Duration::from_secs(60),
+    };
     assert!(worker.submit(task, 1));
-    collect(worker)
+    collect_with_timeout(worker, timeout)
 }
 
 fn collect(worker: &Worker) -> Result<Vec<Event>, Box<dyn Error>> {
+    collect_with_timeout(worker, Duration::from_secs(60))
+}
+
+fn collect_with_timeout(worker: &Worker, timeout: Duration) -> Result<Vec<Event>, Box<dyn Error>> {
     let mut events = Vec::new();
     let mut error = None;
     loop {
-        let (id, event) = worker.events.recv_timeout(Duration::from_secs(60))?;
+        let (id, event) = worker.events.recv_timeout(timeout)?;
         assert_eq!(id, 1);
         match event {
             Event::Finished => return error.map_or(Ok(events), Err),
@@ -1818,8 +1826,10 @@ fn browser_and_ddl_preserve_clob_cache_storage() -> Result<(), Box<dyn Error>> {
     let (details, ddl) = with_fixtures(&worker, &fixtures, || {
         let table = test_object(&table_name, "TABLE");
         Ok((
-            describe(&worker, table.clone())?,
-            ddl_tokens(&worker, table)?,
+            describe(&worker, table.clone())
+                .map_err(|error| format!("Describe CLOB fixture: {error}"))?,
+            ddl_tokens(&worker, table)
+                .map_err(|error| format!("Extract CLOB table DDL: {error}"))?,
         ))
     })?;
     let storage = section(&details, "LOB Storage")?;

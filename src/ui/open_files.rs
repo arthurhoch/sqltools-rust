@@ -1,4 +1,4 @@
-use std::{fs, path::Path};
+use std::{borrow::Cow, fs, path::Path};
 
 use eframe::egui::{self, Button, Context, Id, Key, Modifiers, Sense, Ui};
 
@@ -26,6 +26,8 @@ impl App {
 
         let mut selection = navigation.map(|row| order[row]);
         let mut command = None;
+        file_columns(ui, row_height, true, false, "Name", "Location");
+        ui.separator();
         let scroll = egui::ScrollArea::vertical()
             .id_salt("open-files-scroll")
             .auto_shrink([false, false])
@@ -47,21 +49,26 @@ impl App {
                         } else {
                             document.name().to_owned()
                         };
-                        let response = ui.add_sized(
-                            [ui.available_width(), row_height],
-                            Button::selectable(active == index, title).truncate(),
+                        let location = document
+                            .sheet
+                            .path
+                            .as_deref()
+                            .and_then(Path::parent)
+                            .map(|parent| file_location(ui, parent));
+                        let response = file_columns(
+                            ui,
+                            row_height,
+                            false,
+                            active == index,
+                            &title,
+                            location.as_deref().unwrap_or(""),
                         );
                         if response.clicked() || response.secondary_clicked() {
                             selection = Some(index);
                             focus(&context);
                         }
                         response.context_menu(|ui| {
-                            if let Some(action) = file_menu(
-                                ui,
-                                document,
-                                self.documents.len() > 1,
-                                &self.preferences.settings,
-                            ) {
+                            if let Some(action) = file_menu(ui, document, self) {
                                 command = Some((index, action));
                             }
                         });
@@ -88,69 +95,154 @@ impl App {
     }
 }
 
-pub(super) fn file_menu(
+fn file_columns(
     ui: &mut Ui,
-    document: &Document,
-    has_other_tabs: bool,
-    settings: &crate::workspace::Settings,
-) -> Option<Action> {
+    row_height: f32,
+    header: bool,
+    highlighted: bool,
+    name: &str,
+    location: &str,
+) -> egui::Response {
+    let sense = if header {
+        Sense::hover()
+    } else {
+        Sense::click()
+    };
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), row_height), sense);
+    let style = ui.style().interact_selectable(&response, highlighted);
+    if highlighted || response.hovered() {
+        ui.painter().rect_filled(rect, 0, style.weak_bg_fill);
+    }
+    let name_color = style.text_color();
+    let columns = rect.shrink2(egui::vec2(8.0, 0.0));
+    let split = columns.left() + columns.width() * NAME_FRACTION;
+    let name_area = egui::Rect::from_min_max(columns.min, egui::pos2(split, columns.bottom()));
+    let location_area =
+        egui::Rect::from_min_max(egui::pos2(split + 7.0, columns.top()), columns.max);
+    let name_text = egui::RichText::new(name).color(name_color);
+    let location_text = egui::RichText::new(location);
+    let texts = if header {
+        [name_text.strong(), location_text.strong()]
+    } else {
+        [name_text, location_text.weak()]
+    };
+    for (area, text) in [name_area, location_area].into_iter().zip(texts) {
+        let mut cell = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(area)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        cell.set_clip_rect(ui.clip_rect().intersect(area));
+        cell.add(egui::Label::new(text).truncate().selectable(false));
+    }
+    if !header {
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::Role::ListBoxOption,
+                ui.is_enabled(),
+                highlighted,
+                format!("{name} {location}"),
+            )
+        });
+    }
+    response
+}
+
+const NAME_FRACTION: f32 = 0.45;
+
+fn file_location<'a>(ui: &Ui, parent: &'a Path) -> Cow<'a, str> {
+    let full = parent.to_string_lossy();
+    let width = (ui.available_width() - 16.0) * (1.0 - NAME_FRACTION) - 7.0;
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    if ui
+        .painter()
+        .layout_no_wrap(full.to_string(), font, ui.visuals().text_color())
+        .size()
+        .x
+        <= width
+    {
+        full
+    } else {
+        parent
+            .file_name()
+            .unwrap_or(parent.as_os_str())
+            .to_string_lossy()
+    }
+}
+
+pub(super) fn file_menu(ui: &mut Ui, document: &Document, app: &App) -> Option<Action> {
     let path = document.sheet.path.as_deref();
     let existing = is_existing_file(path);
     let mut selected = None;
+    let mut command = |ui: &mut Ui, label, action, enabled| {
+        let mut button = Button::new(label);
+        if let Some(shortcut) = app.shortcut_label(ui.ctx(), action) {
+            button = button.shortcut_text(shortcut);
+        }
+        if ui.add_enabled(enabled, button).clicked() {
+            selected = Some(action);
+            ui.close();
+        }
+    };
     for (label, action, enabled) in [
         ("Save", Action::Save, true),
         ("Save As…", Action::SaveAs, true),
         ("Reload", Action::Reload, existing),
         ("Close", Action::Close, true),
-        ("Close Others", Action::CloseOthers, has_other_tabs),
+        ("Close Others", Action::CloseOthers, app.documents.len() > 1),
         ("Close All", Action::CloseAll, true),
-        ("Move / Rename…", Action::Move, existing),
     ] {
-        if ui.add_enabled(enabled, Button::new(label)).clicked() {
-            selected = Some(action);
-            ui.close();
-        }
+        command(ui, label, action, enabled);
     }
     ui.separator();
-    if ui
-        .add_enabled(path.is_some(), Button::new("Copy File Location"))
-        .clicked()
-        && let Some(path) = path
-    {
-        ui.ctx().copy_text(path.display().to_string());
-        ui.close();
-    }
+    command(ui, "Move / Rename…", Action::Move, existing);
+    ui.separator();
+    command(ui, "Show File Location", Action::RevealFile, existing);
+    command(
+        ui,
+        "Copy File Location",
+        Action::CopyFileLocation,
+        path.is_some(),
+    );
     if ui.button("Copy File Name").clicked() {
         ui.ctx().copy_text(document.name().to_owned());
         ui.close();
     }
+    ui.separator();
+    command(ui, "File Settings…", Action::FileSettings, true);
+    let format = line_ending_menu(ui, document.sheet.line_ending);
     let source_control = path
-        .and_then(|path| super::source_control::menu(ui, path, settings))
+        .and_then(|path| super::source_control::menu(ui, path, &app.preferences.settings))
         .map(|request| Action::SourceControl(request.repo, request.operation));
-    selected
-        .or(source_control)
-        .or_else(|| line_ending_menu(ui, document.sheet.line_ending))
+    selected.or(format).or(source_control)
 }
 
 pub(super) fn line_ending_menu(ui: &mut Ui, current: LineEnding) -> Option<Action> {
+    ui.menu_button("File Line Ending Style", |ui| {
+        line_ending_choices(ui, current)
+    })
+    .inner
+    .flatten()
+}
+
+pub(super) fn line_ending_choices(ui: &mut Ui, current: LineEnding) -> Option<Action> {
     let mut selected = None;
-    ui.menu_button("File Format", |ui| {
-        for ending in [
-            LineEnding::Windows,
-            LineEnding::Unix,
-            LineEnding::LegacySqlTools,
-            LineEnding::ClassicMac,
-            LineEnding::Preserve,
-        ] {
-            if ui
-                .selectable_label(current == ending, ending.label())
-                .clicked()
-            {
-                selected = Some(Action::SetLineEnding(ending));
-                ui.close();
-            }
+    for ending in [
+        LineEnding::Windows,
+        LineEnding::Unix,
+        LineEnding::LegacySqlTools,
+        LineEnding::ClassicMac,
+        LineEnding::Preserve,
+    ] {
+        if ui
+            .selectable_label(current == ending, ending.label())
+            .clicked()
+        {
+            selected = Some(Action::SetLineEnding(ending));
+            ui.close();
         }
-    });
+    }
     selected
 }
 

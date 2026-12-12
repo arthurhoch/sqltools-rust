@@ -1,3 +1,4 @@
+mod floating;
 mod grid_transfer;
 mod object_reference;
 mod object_tree;
@@ -7,7 +8,13 @@ mod query_grid;
 pub(super) struct GridDrop(pub String);
 pub(super) use grid_transfer::GridTransferJob;
 
-use std::{collections::BTreeSet, ops::RangeInclusive, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::RangeInclusive,
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
 
 use eframe::egui::{self, Align, Color32, Id, RichText, Sense, Ui, vec2};
 use egui_extras::{Column as TableColumn, TableBuilder};
@@ -16,12 +23,17 @@ use crate::oracle::{
     self, Bind, BindType, Cell, Grid, GridFormat, GridView, ObjectDetails, ObjectRef, Task,
 };
 
-use super::{App, Toolbar, bar_frame, print_dialog::PrintMode, theme::grid_font};
+use super::{
+    App, Toolbar, bar_frame,
+    print_dialog::PrintMode,
+    theme::{NEW_FILE_ICON, OPEN_FOLDER_ICON, SmallIcon, grid_font},
+};
+use floating::Placement;
 use grid_transfer::GridTransfer;
 use outline::OutlineCache;
 use query_grid::{GridEvent, GridState, OutputOptions, OutputRequest, Transfer};
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum SideTab {
     #[default]
     Objects,
@@ -33,6 +45,15 @@ pub(super) enum SideTab {
 }
 
 impl SideTab {
+    const ITEMS: [(Self, &'static str); 6] = [
+        (Self::Objects, "Objects"),
+        (Self::Viewer, "Viewer"),
+        (Self::Outline, "Outline"),
+        (Self::Files, "Files"),
+        (Self::OpenFiles, "Open Files"),
+        (Self::Properties, "Properties"),
+    ];
+
     fn title(self) -> &'static str {
         match self {
             Self::Objects => "Object List",
@@ -47,8 +68,12 @@ impl SideTab {
 
 pub(super) struct Browser {
     pub tab: SideTab,
+    placement: BTreeMap<SideTab, Placement>,
+    floating_focus: Option<SideTab>,
+    auto_hide_open: Option<SideTab>,
     pub schema: String,
     pub filter: String,
+    focus_object_filter: bool,
     pub kind: String,
     pub objects: Vec<ObjectRef>,
     pub schemas: Vec<String>,
@@ -66,8 +91,12 @@ impl Default for Browser {
     fn default() -> Self {
         Self {
             tab: SideTab::Objects,
+            placement: BTreeMap::new(),
+            floating_focus: None,
+            auto_hide_open: None,
             schema: String::new(),
             filter: String::new(),
+            focus_object_filter: false,
             kind: "All".into(),
             objects: Vec::new(),
             schemas: Vec::new(),
@@ -449,8 +478,7 @@ impl App {
         if let Some(table) = table {
             self.object_action(ObjectAction::Transform(table));
         } else {
-            self.browser.tab = SideTab::Objects;
-            self.show_browser = true;
+            self.present_side_tab(SideTab::Objects);
             self.notice("Select a table in the Object List.");
         }
     }
@@ -614,49 +642,7 @@ impl App {
         self.object_action(action);
     }
 
-    pub(super) fn side_panel(&mut self, ui: &mut Ui) {
-        let tab = self.browser.tab;
-        egui::Panel::bottom("browser-tabs")
-            .resizable(false)
-            .frame(bar_frame(ui, 4, 3))
-            .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    for (candidate, label) in [
-                        (SideTab::Objects, "Objects"),
-                        (SideTab::Viewer, "Viewer"),
-                        (SideTab::Outline, "Outline"),
-                        (SideTab::Files, "Files"),
-                        (SideTab::OpenFiles, "Open Files"),
-                        (SideTab::Properties, "Properties"),
-                    ] {
-                        let response = ui
-                            .selectable_value(&mut self.browser.tab, candidate, label)
-                            .on_hover_text(candidate.title());
-                        if candidate == self.browser.tab {
-                            self.browser.tab_focus = Some(response.id);
-                        }
-                    }
-                });
-            });
-        let title = if ui.visuals().dark_mode {
-            ui.visuals().panel_fill
-        } else {
-            Color32::from_rgb(156, 180, 204)
-        };
-        bar_frame(ui, 6, 3).fill(title).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(tab.title()).strong());
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    if ui
-                        .small_button("×")
-                        .on_hover_text("Hide side panel")
-                        .clicked()
-                    {
-                        self.show_browser = false;
-                    }
-                });
-            });
-        });
+    fn side_tab_content(&mut self, ui: &mut Ui, tab: SideTab) {
         match tab {
             SideTab::Objects => self.object_list(ui),
             SideTab::Viewer => self.object_viewer(ui),
@@ -670,6 +656,7 @@ impl App {
     fn object_list(&mut self, ui: &mut Ui) {
         let connected = self.session.connection.is_some();
         let ready = self.job.is_none() && connected;
+        let filter_id = egui::Id::unique("object-list-filter");
         let mut refresh = false;
         let mut schemas = false;
         bar_frame(ui, 7, 5).show(ui, |ui| {
@@ -727,9 +714,13 @@ impl App {
                 });
             let filter = ui.add(
                 egui::TextEdit::singleline(&mut self.browser.filter)
+                    .id(filter_id)
                     .hint_text("Filter objects…")
                     .desired_width(f32::INFINITY),
             );
+            if std::mem::take(&mut self.browser.focus_object_filter) {
+                filter.request_focus();
+            }
             if filter.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && ready {
                 refresh = true;
             }
@@ -737,7 +728,7 @@ impl App {
         if schemas {
             self.submit(Task::Schemas, "Loading schemas");
         }
-        if refresh {
+        if std::mem::take(&mut refresh) {
             self.refresh_objects();
         }
         if !connected {
@@ -778,10 +769,13 @@ impl App {
                             object.name.clone()
                         };
                         let selected = self.browser.selected.contains(&index);
-                        let button = self.icons.object(&object.kind).map_or_else(
-                            || egui::Button::selectable(selected, &text),
-                            |icon| egui::Button::image_and_text(icon, &text).selected(selected),
-                        );
+                        let button = self
+                            .icons
+                            .object(&object.kind, ui.visuals().dark_mode)
+                            .map_or_else(
+                                || egui::Button::selectable(selected, &text),
+                                |icon| egui::Button::image_and_text(icon, &text).selected(selected),
+                            );
                         let response =
                             ui.add_sized([ui.available_width(), row_height], button.truncate());
                         if response.clicked() {
@@ -804,6 +798,27 @@ impl App {
                                 object.status
                             ))
                             .context_menu(|ui| {
+                                if ui
+                                    .add_enabled(ready, egui::Button::new("Refresh"))
+                                    .clicked()
+                                {
+                                    refresh = true;
+                                    ui.close();
+                                }
+                                ui.separator();
+                                if object.has_rows() {
+                                    for (title, command, count) in [
+                                        ("Query", super::Action::QuickQuery, false),
+                                        ("Count Query", super::Action::QuickCount, true),
+                                    ] {
+                                        if self.action_button(ui, title, command).clicked() {
+                                            action =
+                                                Some(ObjectAction::Query(object.clone(), count));
+                                            ui.close();
+                                        }
+                                    }
+                                    ui.separator();
+                                }
                                 if ui.button("Show in Object Viewer").clicked() {
                                     action = Some(ObjectAction::Describe(
                                         object.clone(),
@@ -818,24 +833,11 @@ impl App {
                                     ));
                                     ui.close();
                                 }
-                                if object.has_rows() {
-                                    for (title, count) in [("Query", false), ("Quick Count", true)]
-                                    {
-                                        if ui.button(title).clicked() {
-                                            action =
-                                                Some(ObjectAction::Query(object.clone(), count));
-                                            ui.close();
-                                        }
-                                    }
-                                }
                                 if ui.button("Load DDL").clicked() {
                                     action = Some(ObjectAction::Ddl(object.clone()));
                                     ui.close();
                                 }
-                                if ui.button("Copy Name").clicked() {
-                                    ui.ctx().copy_text(object.identifier());
-                                    ui.close();
-                                }
+                                ui.separator();
                                 let targets: Vec<_> = if self.browser.selected.contains(&index) {
                                     self.browser.selected_objects().cloned().collect()
                                 } else {
@@ -902,11 +904,29 @@ impl App {
                                         }
                                     }
                                 }
+                                ui.separator();
+                                if ui.button("Copy").clicked() {
+                                    let identifiers: Vec<_> =
+                                        targets.iter().map(ObjectRef::identifier).collect();
+                                    ui.ctx().copy_text(identifiers.join("\n"));
+                                    ui.close();
+                                }
+                                if ui.button("Select All").clicked() {
+                                    self.browser.selected = visible.iter().copied().collect();
+                                    ui.close();
+                                }
+                                if ui.button("Filter…").clicked() {
+                                    ui.memory_mut(|memory| memory.request_focus(filter_id));
+                                    ui.close();
+                                }
                             });
                     });
                 }
             },
         );
+        if refresh && self.job.is_none() {
+            self.refresh_objects();
+        }
         if let Some(action) = action {
             self.object_action(action);
         }
@@ -962,6 +982,7 @@ impl App {
             ui.label("Choose an object from the Object List.");
             return;
         };
+        let mut show_viewer = false;
         bar_frame(ui, 6, 4).show(ui, |ui| {
             ui.add(
                 egui::Label::new(
@@ -971,10 +992,12 @@ impl App {
                 )
                 .selectable(true),
             );
-            if ui.small_button("Object Viewer").clicked() {
-                self.browser.tab = SideTab::Viewer;
-            }
+            show_viewer = ui.small_button("Object Viewer").clicked();
         });
+        if show_viewer {
+            self.present_side_tab(SideTab::Viewer);
+            return;
+        }
         if details.properties.is_empty() {
             ui.label("No dictionary properties are visible for this object.");
             return;
@@ -1011,6 +1034,7 @@ impl App {
             return;
         };
         let mut action = None;
+        let mut show_properties = false;
         bar_frame(ui, 6, 4).show(ui, |ui| {
             ui.add(
                 egui::Label::new(
@@ -1028,9 +1052,7 @@ impl App {
                 if details.object.has_rows() && ui.small_button("Query").clicked() {
                     action = Some(ObjectAction::Query(details.object.clone(), false));
                 }
-                if ui.small_button("Properties").clicked() {
-                    self.browser.tab = SideTab::Properties;
-                }
+                show_properties = ui.small_button("Properties").clicked();
             });
             egui::ComboBox::from_id_salt("object-section")
                 .selected_text(match self.browser.details_tab {
@@ -1071,6 +1093,10 @@ impl App {
                     }
                 });
         });
+        if show_properties {
+            self.present_side_tab(SideTab::Properties);
+            return;
+        }
         let mut selected = Selection::default();
         match self.browser.details_tab {
             ObjectPage::Tree => match object_tree::show(ui, &self.icons, details) {
@@ -1117,22 +1143,25 @@ impl App {
         let mut open = None;
         let mut folder = None;
         let mut source_control = None;
+        let mut file_manager_error = None;
+        let dark = ui.visuals().dark_mode;
         bar_frame(ui, 6, 4).show(ui, |ui| {
             ui.horizontal(|ui| {
-                if ui.small_button("Open Folder…").clicked() {
+                let icon = self.icons.image(Toolbar::File, OPEN_FOLDER_ICON, dark);
+                let open_folder =
+                    egui::Button::opt_image_and_text(icon, Some("Open Folder…".into()))
+                        .small()
+                        .min_size(vec2(0.0, 16.0));
+                if ui.add(open_folder).clicked() {
                     folder = rfd::FileDialog::new().pick_folder();
                 }
-                if ui
-                    .small_button("↑")
-                    .on_hover_text("Parent folder")
-                    .clicked()
-                {
-                    folder = self
-                        .browser
-                        .folder
-                        .as_deref()
-                        .and_then(std::path::Path::parent)
-                        .map(Into::into);
+                let parent = self
+                    .browser
+                    .folder
+                    .as_deref()
+                    .and_then(std::path::Path::parent);
+                if SmallIcon::ParentFolder.button(ui, parent.is_some()) {
+                    folder = parent.map(Into::into);
                 }
             });
             if let Some(path) = &self.browser.folder {
@@ -1147,12 +1176,16 @@ impl App {
                     .unwrap_or(path.as_os_str())
                     .to_string_lossy();
                 let directory = path.is_dir();
-                let label = if directory {
-                    format!("▸ {name}")
+                let index = if directory {
+                    OPEN_FOLDER_ICON
                 } else {
-                    format!("  {name}")
+                    NEW_FILE_ICON
                 };
-                let response = ui.selectable_label(false, label);
+                let icon = self.icons.image(Toolbar::File, index, dark);
+                let response = ui.add(
+                    egui::Button::opt_image_and_text(icon, Some(name.as_ref().into()))
+                        .frame_when_inactive(false),
+                );
                 if response.double_clicked() {
                     if directory {
                         folder = Some(path.clone());
@@ -1161,6 +1194,29 @@ impl App {
                     }
                 }
                 response.context_menu(|ui| {
+                    if ui.button("Open").clicked() {
+                        if directory {
+                            folder = Some(path.clone());
+                        } else {
+                            open = Some(path.clone());
+                        }
+                        ui.close();
+                    }
+                    if ui.button("Show File Location").clicked() {
+                        if let Err(error) = super::files::show_file_manager(path, true) {
+                            file_manager_error = Some(error);
+                        }
+                        ui.close();
+                    }
+                    if ui.button("Copy File Location").clicked() {
+                        ui.ctx().copy_text(path.display().to_string());
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("Refresh").clicked() {
+                        folder = self.browser.folder.clone();
+                        ui.close();
+                    }
                     if let Some(request) =
                         super::source_control::menu(ui, path, &self.preferences.settings)
                     {
@@ -1169,20 +1225,11 @@ impl App {
                 });
             }
         });
+        if let Some(error) = file_manager_error {
+            self.notice(format!("Could not show the file location. {error}"));
+        }
         if let Some(path) = folder {
-            match std::fs::read_dir(&path) {
-                Ok(entries) => {
-                    self.browser.entries = entries
-                        .filter_map(Result::ok)
-                        .filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
-                        .take(2_000)
-                        .map(|entry| entry.path())
-                        .collect();
-                    self.browser.entries.sort();
-                    self.browser.folder = Some(path);
-                }
-                Err(error) => self.notice(format!("Could not open folder: {error}")),
-            }
+            self.load_browser_folder(path);
         }
         if let Some(path) = open {
             self.open_file(path, None);
@@ -1192,16 +1239,32 @@ impl App {
         }
     }
 
+    fn load_browser_folder(&mut self, path: PathBuf) {
+        match std::fs::read_dir(&path) {
+            Ok(entries) => {
+                self.browser.entries = entries
+                    .filter_map(Result::ok)
+                    .filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
+                    .take(2_000)
+                    .map(|entry| entry.path())
+                    .collect();
+                self.browser.entries.sort();
+                self.browser.folder = Some(path);
+            }
+            Err(error) => self.notice(format!("Could not open folder: {error}")),
+        }
+    }
+
     pub(super) fn result_panel(&mut self, ui: &mut Ui) {
         ui.set_min_height(ui.available_height());
         let document_id = self.document().id;
         bar_frame(ui, 5, 4).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 for tab in ResultTab::ALL {
-                    let button = if let Some(image) = tab
-                        .icon()
-                        .and_then(|index| self.icons.image(Toolbar::Results, index))
-                    {
+                    let button = if let Some(image) = tab.icon().and_then(|index| {
+                        self.icons
+                            .image(Toolbar::Results, index, ui.visuals().dark_mode)
+                    }) {
                         egui::Button::image_and_text(image, tab.title())
                             .selected(self.document().results.tab == tab)
                     } else {
@@ -1456,20 +1519,23 @@ impl App {
         let mut options = self.grid_output_options();
         let results = &mut self.documents[self.active].results;
         let Some(grid) = results.grids.get(results.active) else {
-            ui.label("Execute a query to work with the grid.");
+            ui.add_enabled(false, egui::Button::new("Size Columns to Data"));
+            ui.add_enabled(false, egui::Button::new("Size Columns to Headers"));
+            ui.separator();
+            ui.label("Run a query to use the grid commands.");
             return;
         };
         let view = GridView::new(&grid.grid, results.pivot);
+        if ui.button("Size Columns to Data").clicked() {
+            results.query_grid.fit_columns(ui, view, true);
+            ui.close();
+        }
+        if ui.button("Size Columns to Headers").clicked() {
+            results.query_grid.fit_columns(ui, view, false);
+            ui.close();
+        }
+        ui.separator();
         let request = query_grid::output_menu(ui, view, &results.query_grid, options);
-        if ui.button("Copy Column Header").clicked() {
-            ui.ctx()
-                .copy_text(results.query_grid.selected_headers(view));
-            ui.close();
-        }
-        if ui.button("Copy All Column Headers").clicked() {
-            ui.ctx().copy_text(view.column_list(&view.area()));
-            ui.close();
-        }
         if ui.button("Select All").clicked() {
             results.query_grid.select_all(view);
             ui.close();
@@ -1481,19 +1547,11 @@ impl App {
             ui.close();
         }
         ui.separator();
-        if ui.button("Size Columns to Data").clicked() {
-            results.query_grid.fit_columns(ui, view, true);
-            ui.close();
-        }
-        if ui.button("Size Columns to Headers").clicked() {
-            results.query_grid.fit_columns(ui, view, false);
-            ui.close();
-        }
         if ui.checkbox(&mut results.pivot, "Pivot").changed() {
             results.query_grid.reset_orientation();
         }
         ui.separator();
-        ui.menu_button("Copy/Export Options", |ui| {
+        ui.menu_button("Format Options", |ui| {
             grid_options(ui, &mut options);
         });
         ui.separator();
@@ -1688,6 +1746,7 @@ impl App {
 
     fn output_panel(&mut self, ui: &mut Ui) {
         let mut goto = None;
+        let mut open_output = None;
         let results = &self.document().results;
         if results.output.is_empty() {
             empty(ui, "Messages from the current worksheet appear here.");
@@ -1696,19 +1755,48 @@ impl App {
             .stick_to_bottom(true)
             .show(ui, |ui| {
                 for (line, message) in &results.output {
-                    if let Some(line) = line {
-                        if ui.link(format!("Line {line}: {message}")).clicked() {
+                    let response = if let Some(line) = line {
+                        let response = ui.link(format!("Line {line}: {message}"));
+                        if response.clicked() {
                             goto = Some(*line);
                         }
+                        response
                     } else {
                         ui.add(
                             egui::Label::new(RichText::new(message).monospace()).selectable(true),
-                        );
-                    }
+                        )
+                    };
+                    response.context_menu(|ui| {
+                        if ui.button("Copy").clicked() {
+                            ui.ctx().copy_text(output_entry(*line, message));
+                            ui.close();
+                        }
+                        if ui.button("Copy Text Column").clicked() {
+                            ui.ctx().copy_text(collect_output(&results.output, false));
+                            ui.close();
+                        }
+                        if ui.button("Copy All").clicked() {
+                            ui.ctx().copy_text(collect_output(&results.output, true));
+                            ui.close();
+                        }
+                        ui.separator();
+                        for (label, with_lines) in [
+                            ("Open Text Column in Editor", false),
+                            ("Open All in Editor", true),
+                        ] {
+                            if ui.button(label).clicked() {
+                                open_output = Some(collect_output(&results.output, with_lines));
+                                ui.close();
+                            }
+                        }
+                    });
                 }
             });
         if goto.is_some() {
             self.document_mut().editor.goto = goto;
+        }
+        if let Some(output) = open_output {
+            self.new_document(output, Some("Output".into()));
         }
     }
 
@@ -1858,6 +1946,29 @@ impl App {
             self.open_file(path, Some(line));
         }
     }
+}
+
+fn output_entry(line: Option<usize>, message: &str) -> String {
+    match line {
+        Some(line) => format!("Line {line}: {message}"),
+        None => message.to_owned(),
+    }
+}
+
+fn collect_output(output: &[(Option<usize>, String)], with_lines: bool) -> String {
+    use std::fmt::Write;
+
+    let mut text = String::new();
+    for (index, (line, message)) in output.iter().enumerate() {
+        if index > 0 {
+            text.push('\n');
+        }
+        if with_lines && let Some(line) = line {
+            let _ = write!(text, "Line {line}: ");
+        }
+        text.push_str(message);
+    }
+    text
 }
 
 fn current_qualifier(document: &super::Document) -> Option<oracle::ObjectName> {

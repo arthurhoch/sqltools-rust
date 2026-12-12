@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 
 use eframe::egui::{
-    Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Sense, Stroke, StrokeKind,
-    TextStyle, Ui, Vec2,
+    Align2, Color32, ColorImage, CornerRadius, FontId, Painter, Pos2, Rect, Sense, Stroke,
+    StrokeKind, TextStyle, TextureHandle, TextureOptions, Ui, Vec2,
     epaint::{CubicBezierShape, text::LayoutJob},
     pos2, vec2,
 };
@@ -20,6 +20,7 @@ pub(super) struct Camera {
     framing: Option<Framing>,
     menu_table: Option<usize>,
     viewport_center: Option<Pos2>,
+    grid: Option<TextureHandle>,
 }
 
 enum Framing {
@@ -41,6 +42,7 @@ impl Default for Camera {
             framing: Some(Framing::All),
             menu_table: None,
             viewport_center: None,
+            grid: None,
         }
     }
 }
@@ -146,14 +148,22 @@ impl Camera {
             }
         }
         let origin = viewport.center() + self.offset - layout.size * self.zoom * 0.5;
-        paint_dots(&painter, viewport, origin, colors.dot);
+        let grid = self.grid.get_or_insert_with(|| grid_texture(ui));
+        let uv = Rect::from_min_size(
+            pos2(
+                (viewport.left() - origin.x) / GRID_STEP,
+                (viewport.top() - origin.y) / GRID_STEP,
+            ) + Vec2::splat(0.5),
+            viewport.size() / GRID_STEP,
+        );
+        painter.image(grid.id(), viewport, uv, colors.dot);
         let screen_cards: Vec<_> = layout
             .cards
             .iter()
             .enumerate()
             .map(|(index, card)| {
                 card.map(|card| {
-                    let rows = layout.rows[index].visible(self.zoom);
+                    let rows = layout.rows[index].visible();
                     ScreenCard {
                         rect: Rect::from_min_size(
                             origin + card.min.to_vec2() * self.zoom,
@@ -242,13 +252,22 @@ impl Camera {
             }
         }
         let mut action = None;
-        if let Some(table) = self.menu_table {
-            if layout.cards[table].is_some() {
-                response.context_menu(|ui| action = menu(ui, table));
+        response.context_menu(|ui| {
+            if let Some(table) = self
+                .menu_table
+                .filter(|&table| layout.cards[table].is_some())
+            {
+                action = menu(ui, table);
+            } else if ui.button("Fit selected tables").clicked() {
+                action = Some(Action::Fit);
+                ui.close();
             }
-            if !response.context_menu_opened() {
-                self.menu_table = None;
-            }
+        });
+        if !response.context_menu_opened() {
+            self.menu_table = None;
+        }
+        if action.is_some() {
+            return action;
         }
         if let Some(index) = hovered
             && let (Some(pointer), Some(card)) = (pointer, screen_cards[index])
@@ -259,15 +278,14 @@ impl Camera {
                 .then(|| card.rows.columns.get((offset / ROW) as usize).copied())
                 .flatten();
             let summary = card.rows.hidden > 0 && offset >= card.rows.columns.len() as f32 * ROW;
+            if response.double_clicked() || (response.clicked() && summary) {
+                return Some(Action::Expand(index));
+            }
             if response.clicked() {
-                return Some(if summary && self.zoom >= 0.27 {
-                    Action::Expand(index)
-                } else {
-                    Action::Select(Selection {
-                        table: index,
-                        column,
-                    })
-                });
+                return Some(Action::Select(Selection {
+                    table: index,
+                    column,
+                }));
             }
             ui.ctx()
                 .set_cursor_icon(eframe::egui::CursorIcon::PointingHand);
@@ -277,10 +295,10 @@ impl Camera {
                     let column = &table.columns[column];
                     ui.label(format!("{}  {}", column.name, column.data_type));
                 }
-                if summary && self.zoom >= 0.27 {
+                if summary {
                     ui.label("Click to expand all columns");
                 } else {
-                    ui.label("Right-click for table actions");
+                    ui.label("Double-click to focus and show all columns");
                 }
             });
         }
@@ -394,22 +412,22 @@ impl Palette {
     }
 }
 
-fn paint_dots(painter: &Painter, viewport: Rect, origin: Pos2, color: Color32) {
-    const STEP: f32 = 24.0;
-    let start = viewport.min
-        + vec2(
-            (origin.x - viewport.left()).rem_euclid(STEP),
-            (origin.y - viewport.top()).rem_euclid(STEP),
-        );
-    let mut y = start.y;
-    while y < viewport.bottom() {
-        let mut x = start.x;
-        while x < viewport.right() {
-            painter.circle_filled(pos2(x, y), 0.8, color);
-            x += STEP;
+const GRID_STEP: f32 = 24.0;
+
+fn grid_texture(ui: &Ui) -> TextureHandle {
+    const SIZE: usize = 96;
+    const SCALE: f32 = SIZE as f32 / GRID_STEP;
+    let center = Vec2::splat(SIZE as f32 * 0.5 - 0.5);
+    let mut image = ColorImage::filled([SIZE; 2], Color32::TRANSPARENT);
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let distance = (vec2(x as f32, y as f32) - center).length();
+            let coverage = (0.8 * SCALE + 0.5 - distance).clamp(0.0, 1.0);
+            image[(x, y)] = Color32::from_white_alpha((coverage * 255.0).round() as u8);
         }
-        y += STEP;
     }
+    ui.ctx()
+        .load_texture("schema-diagram-grid", image, TextureOptions::LINEAR_REPEAT)
 }
 
 struct Connector {
@@ -631,19 +649,17 @@ fn paint_card(
             colors.header
         },
     );
-    if zoom < 0.20 {
-        painter.rect_stroke(rect, 2, outline, StrokeKind::Inside);
-        return;
+    if zoom >= 0.20 {
+        let mut title = body.clone();
+        title.size = ((body.size + 3.5) * zoom).max(8.5);
+        label(
+            painter,
+            header.shrink2(vec2((12.0 * zoom).max(3.0), 0.0)),
+            &table.name,
+            title,
+            Color32::WHITE,
+        );
     }
-    let mut title = body.clone();
-    title.size = ((body.size + 3.5) * zoom).max(8.5);
-    label(
-        painter,
-        header.shrink2(vec2((12.0 * zoom).max(3.0), 0.0)),
-        &table.name,
-        title,
-        Color32::WHITE,
-    );
     let mut font = body.clone();
     font.size = ((body.size + 1.5) * zoom).max(9.0);
     let row_height = ROW * zoom;
@@ -669,6 +685,9 @@ fn paint_card(
         };
         if let Some(fill) = fill {
             painter.rect_filled(row.intersect(rect.shrink(1.0)), 0, fill);
+        }
+        if zoom < 0.39 {
+            continue;
         }
         let key = column.key_label();
         let key = if zoom < 0.70 {
@@ -712,7 +731,7 @@ fn paint_card(
             );
         }
     }
-    if card.rows.hidden > 0 && zoom >= 0.27 {
+    if card.rows.hidden > 0 && zoom >= 0.39 {
         let footer = Rect::from_min_max(
             pos2(
                 rect.left() + 1.0,
@@ -725,7 +744,7 @@ fn paint_card(
             label(
                 painter,
                 footer.shrink2(vec2(12.0 * zoom, 0.0)),
-                &format!("+{} columns", card.rows.hidden),
+                &format!("{} more columns", card.rows.hidden),
                 font,
                 colors.accent,
             );

@@ -11,6 +11,7 @@ pub(super) struct Keymap {
 pub(super) struct Entry {
     pub(super) command: String,
     pub(super) shortcut: Option<Shortcut>,
+    pub(super) shortcut_label: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -98,6 +99,7 @@ impl Keymap {
             entries.push(Entry {
                 command: name.into(),
                 shortcut,
+                shortcut_label: keys.into(),
             });
         }
         Ok(Self { entries })

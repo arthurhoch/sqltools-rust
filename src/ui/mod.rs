@@ -40,7 +40,7 @@ use dialogs::{ConnectDialog, FindDialog};
 use editor::{ClipboardRing, DisplayOption, Editor, EditorCommand, SplitLines};
 use panels::{Browser, ObjectPage, ResultTab, Results, SideTab};
 use print_dialog::{PrintDialog, PrintMode, PrintTarget};
-use theme::{Icons, Toolbar, apply_style};
+use theme::{Icons, NEW_FILE_ICON, OPEN_FOLDER_ICON, Toolbar, apply_style};
 use workbook::{WindowLayout, WindowSwitch, Workbook};
 
 pub(crate) use theme::window_icon;
@@ -106,12 +106,15 @@ enum Confirm {
     Reload,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
     New,
     Open,
     OpenUnderCursor,
     RevealFile,
+    CopyFileLocation,
+    FileSettings,
+    OpenSettingsFolder,
     SourceControl(source_control::Repository, source_control::Operation),
     Save,
     SaveAs,
@@ -230,6 +233,7 @@ pub(super) struct App {
     pending_workspace: Option<PathBuf>,
     dirty_snapshot: bool,
     last_snapshot: Instant,
+    window_document_name: String,
     output_status: String,
     worker: Option<Worker>,
     job: Option<Job>,
@@ -246,6 +250,7 @@ pub(super) struct App {
     browser_rect: Option<egui::Rect>,
     results_rect: Option<egui::Rect>,
     settings_open: bool,
+    file_settings_open: bool,
     format_options: Option<script::FormatOptions>,
     extraction_options: Option<crate::oracle::DdlOptions>,
     print_dialog: Option<PrintDialog>,
@@ -314,6 +319,7 @@ impl App {
             pending_workspace: None,
             dirty_snapshot: false,
             last_snapshot: Instant::now(),
+            window_document_name: String::new(),
             output_status: status,
             worker,
             job: None,
@@ -330,6 +336,7 @@ impl App {
             browser_rect: None,
             results_rect: None,
             settings_open: false,
+            file_settings_open: false,
             format_options: None,
             extraction_options: None,
             print_dialog: None,
@@ -782,8 +789,7 @@ impl App {
                 Event::Object(details) => {
                     self.browser.details_tab = ObjectPage::Tree;
                     self.browser.details = Some(details);
-                    self.browser.tab = self.browser.description_destination;
-                    self.show_browser = true;
+                    self.present_side_tab(self.browser.description_destination);
                 }
                 Event::Ddl { title, text } => {
                     if let Some(job) = self.job.as_mut().filter(|job| job.document == id)
@@ -956,6 +962,13 @@ impl App {
             Action::Open => self.choose_open(),
             Action::OpenUnderCursor => self.open_under_cursor(),
             Action::RevealFile => self.reveal_file(),
+            Action::CopyFileLocation => {
+                if let Some(path) = &self.document().sheet.path {
+                    context.copy_text(path.display().to_string());
+                }
+            }
+            Action::FileSettings => self.file_settings_open = true,
+            Action::OpenSettingsFolder => self.open_settings_folder(),
             Action::SourceControl(repo, operation) => {
                 if let Some(path) = self.document().sheet.path.as_deref()
                     && let Some(request) = source_control::Request::for_path(
@@ -1168,16 +1181,7 @@ impl App {
             Action::FindFiles => {
                 self.find.files_open = true;
             }
-            Action::ShowSide(tab) => {
-                self.show_browser = true;
-                if tab == SideTab::Properties && self.browser.tab == SideTab::Objects {
-                    self.describe_selected_properties();
-                }
-                self.browser.tab = tab;
-                if tab == SideTab::OpenFiles {
-                    open_files::focus(context);
-                }
-            }
+            Action::ShowSide(tab) => self.open_side_tab(tab, context),
             Action::ShowResults(tab) => {
                 self.show_results = true;
                 self.document_mut().results.tab = tab;
@@ -1271,6 +1275,7 @@ impl App {
             || self.find.files_open
             || self.confirm.is_some()
             || self.settings_open
+            || self.file_settings_open
             || self.format_options.is_some()
             || self.extraction_options.is_some()
             || self.print_dialog.is_some()
@@ -1335,224 +1340,7 @@ impl App {
             self.action(Action::Close, context);
             return;
         }
-        let shortcuts = [
-            (Modifiers::COMMAND, Key::N, Action::New),
-            (Modifiers::COMMAND, Key::O, Action::Open),
-            (Modifiers::COMMAND, Key::S, Action::Save),
-            (Modifiers::ALT | Modifiers::SHIFT, Key::S, Action::SaveAll),
-            (
-                Modifiers::COMMAND | Modifiers::SHIFT,
-                Key::S,
-                Action::SaveAs,
-            ),
-            (
-                Modifiers::CTRL,
-                Key::W,
-                Action::Editor(EditorCommand::SelectWord),
-            ),
-            (
-                Modifiers::COMMAND,
-                Key::L,
-                Action::Editor(EditorCommand::SelectLine),
-            ),
-            (
-                Modifiers::COMMAND,
-                Key::I,
-                Action::Editor(EditorCommand::Indent),
-            ),
-            (
-                Modifiers::COMMAND,
-                Key::U,
-                Action::Editor(EditorCommand::Unindent),
-            ),
-            (
-                Modifiers::COMMAND,
-                Key::T,
-                Action::Editor(EditorCommand::InsertTimestamp),
-            ),
-            (
-                Modifiers::NONE,
-                Key::F8,
-                Action::Editor(EditorCommand::StreamMode),
-            ),
-            (
-                Modifiers::NONE,
-                Key::F6,
-                Action::Editor(EditorCommand::FocusOtherPane),
-            ),
-            (
-                Modifiers::SHIFT,
-                Key::F6,
-                Action::Editor(EditorCommand::FocusOtherPane),
-            ),
-            (
-                Modifiers::ALT,
-                Key::PageDown,
-                Action::Editor(EditorCommand::FocusOtherPane),
-            ),
-            (
-                Modifiers::ALT,
-                Key::PageUp,
-                Action::Editor(EditorCommand::FocusOtherPane),
-            ),
-            (Modifiers::NONE, Key::F7, Action::CycleResultTab(true)),
-            (Modifiers::SHIFT, Key::F7, Action::CycleResultTab(false)),
-            (Modifiers::CTRL, Key::F6, Action::CycleFocus(true)),
-            (
-                Modifiers::CTRL | Modifiers::SHIFT,
-                Key::F6,
-                Action::CycleFocus(false),
-            ),
-            (
-                Modifiers::CTRL | Modifiers::SHIFT,
-                Key::F8,
-                Action::Editor(EditorCommand::ToggleColumnMode),
-            ),
-            (Modifiers::COMMAND, Key::F, Action::Find),
-            (
-                Modifiers::COMMAND | Modifiers::SHIFT,
-                Key::F,
-                Action::FindFiles,
-            ),
-            (Modifiers::COMMAND, Key::G, Action::GoTo),
-            (
-                Modifiers::CTRL,
-                Key::CloseBracket,
-                Action::Editor(EditorCommand::FindMatch),
-            ),
-            (
-                Modifiers::CTRL | Modifiers::SHIFT,
-                Key::CloseBracket,
-                Action::Editor(EditorCommand::SelectMatch),
-            ),
-            (
-                Modifiers::CTRL | Modifiers::SHIFT,
-                Key::CloseCurlyBracket,
-                Action::Editor(EditorCommand::SelectMatch),
-            ),
-            (Modifiers::COMMAND, Key::Slash, Action::Comment),
-            (Modifiers::CTRL, Key::F4, Action::Close),
-            (Modifiers::ALT | Modifiers::SHIFT, Key::F4, Action::CloseAll),
-            (
-                Modifiers::CTRL,
-                Key::Tab,
-                Action::SwitchWindow(WindowSwitch::Last),
-            ),
-            (
-                Modifiers::CTRL,
-                Key::PageDown,
-                Action::SwitchWindow(WindowSwitch::Next),
-            ),
-            (
-                Modifiers::CTRL,
-                Key::PageUp,
-                Action::SwitchWindow(WindowSwitch::Previous),
-            ),
-            (Modifiers::COMMAND, Key::H, Action::Find),
-            (Modifiers::NONE, Key::F3, Action::FindNext),
-            (Modifiers::SHIFT, Key::F3, Action::FindPrevious),
-            (Modifiers::CTRL, Key::F3, Action::FindSelected(true)),
-            (
-                Modifiers::CTRL | Modifiers::SHIFT,
-                Key::F3,
-                Action::FindSelected(false),
-            ),
-            (Modifiers::COMMAND, Key::R, Action::Redo),
-            (Modifiers::ALT, Key::Backspace, Action::Undo),
-            (
-                Modifiers::CTRL,
-                Key::Y,
-                Action::Editor(EditorCommand::DeleteLine),
-            ),
-            (Modifiers::COMMAND, Key::Space, Action::Complete),
-            (
-                Modifiers::COMMAND | Modifiers::SHIFT,
-                Key::Space,
-                Action::Autocomplete,
-            ),
-            (Modifiers::CTRL, Key::Enter, Action::Run),
-            (Modifiers::NONE, Key::F10, Action::Run),
-            (Modifiers::ALT, Key::F10, Action::Run),
-            (Modifiers::CTRL, Key::F10, Action::RunStep),
-            (Modifiers::NONE, Key::F5, Action::Script),
-            (Modifiers::CTRL, Key::F5, Action::RunFrom),
-            (Modifiers::NONE, Key::F9, Action::Explain),
-            (Modifiers::NONE, Key::F11, Action::QuickQuery),
-            (Modifiers::CTRL, Key::F11, Action::QuickCount),
-            (Modifiers::NONE, Key::F12, Action::FindObject),
-            (Modifiers::CTRL, Key::F12, Action::LoadDdl),
-            (
-                Modifiers::CTRL | Modifiers::SHIFT,
-                Key::F12,
-                Action::LoadDdl,
-            ),
-            (Modifiers::ALT, Key::F12, Action::LoadDdl),
-            (Modifiers::NONE, Key::F4, Action::NextError),
-            (Modifiers::SHIFT, Key::F4, Action::PreviousError),
-            (Modifiers::NONE, Key::Escape, Action::Cancel),
-            (Modifiers::CTRL, Key::F2, Action::ToggleBookmark),
-            (Modifiers::NONE, Key::F2, Action::NextBookmark),
-            (Modifiers::NONE, Key::F1, Action::Help),
-            (Modifiers::SHIFT, Key::F2, Action::PreviousBookmark),
-            (
-                Modifiers::CTRL | Modifiers::SHIFT,
-                Key::F2,
-                Action::ClearBookmarks,
-            ),
-            (
-                Modifiers::ALT,
-                Key::Num3,
-                Action::ShowSide(SideTab::Objects),
-            ),
-            (
-                Modifiers::ALT,
-                Key::Num2,
-                Action::ShowSide(SideTab::Properties),
-            ),
-            (
-                Modifiers::ALT,
-                Key::Num4,
-                Action::ShowSide(SideTab::Outline),
-            ),
-            (
-                Modifiers::ALT,
-                Key::Num9,
-                Action::ShowSide(SideTab::OpenFiles),
-            ),
-            (Modifiers::ALT, Key::Num0, Action::ShowSide(SideTab::Files)),
-            (Modifiers::ALT, Key::Num1, Action::ShowSide(SideTab::Viewer)),
-            (
-                Modifiers::ALT,
-                Key::Num7,
-                Action::ShowResults(ResultTab::Find),
-            ),
-            (
-                Modifiers::ALT,
-                Key::Num8,
-                Action::ShowResults(ResultTab::History),
-            ),
-            (
-                Modifiers::CTRL | Modifiers::SHIFT,
-                Key::ArrowDown,
-                Action::Lower,
-            ),
-            (
-                Modifiers::CTRL | Modifiers::SHIFT,
-                Key::ArrowUp,
-                Action::Upper,
-            ),
-            (
-                Modifiers::CTRL,
-                Key::ArrowUp,
-                Action::Editor(EditorCommand::ScrollUp),
-            ),
-            (
-                Modifiers::CTRL,
-                Key::ArrowDown,
-                Action::Editor(EditorCommand::ScrollDown),
-            ),
-        ];
-        for (modifiers, key, action) in shortcuts {
+        for (modifiers, key, action) in direct_shortcuts() {
             if context.input_mut(|input| editor::consume_exact_key(input, modifiers, key)) {
                 self.action(action, context);
             }
@@ -1672,6 +1460,7 @@ impl App {
                 KeyPrefix::Files => &[
                     (Key::R, Action::Reload),
                     (Key::O, Action::RevealFile),
+                    (Key::F, Action::FileSettings),
                     (Key::S, Action::Settings),
                     (Key::L, Action::ToggleDisplay(DisplayOption::LineNumbers)),
                     (Key::U, Action::ToggleDisplay(DisplayOption::Ruler)),
@@ -1775,11 +1564,16 @@ impl eframe::App for App {
             self.file_search = None;
             self.notice(format!("{} matching lines", self.file_matches.len()));
         }
-        if self.dirty_snapshot && self.last_snapshot.elapsed() >= AUTOSAVE_INTERVAL {
-            self.autosave();
-        }
         if self.dirty_snapshot {
-            context.request_repaint_after(AUTOSAVE_INTERVAL);
+            let remaining = AUTOSAVE_INTERVAL.saturating_sub(self.last_snapshot.elapsed());
+            if remaining.is_zero() {
+                self.autosave();
+            }
+            if self.dirty_snapshot {
+                context.request_repaint_after(
+                    AUTOSAVE_INTERVAL.saturating_sub(self.last_snapshot.elapsed()),
+                );
+            }
         }
     }
 
@@ -1824,6 +1618,7 @@ impl App {
             context.send_viewport_cmd(ViewportCommand::CancelClose);
             self.ask_exit(&context);
         }
+        self.apply_editor_context(&context);
         self.shortcuts(&context);
         self.suspend_background_focus(&context);
         self.receive_workspace_paste(&context);
@@ -1838,8 +1633,13 @@ impl App {
         for path in dropped {
             self.open_file(path, None);
         }
-        let title = format!("SQLTools — {}", self.document().name());
-        context.send_viewport_cmd(ViewportCommand::Title(title));
+        if self.window_document_name != self.document().name() {
+            self.window_document_name = self.document().name().to_owned();
+            context.send_viewport_cmd(ViewportCommand::Title(format!(
+                "SQLTools — {}",
+                self.window_document_name
+            )));
+        }
         Panel::top("menu")
             .resizable(false)
             .frame(bar_frame(ui, 4, 1))
@@ -1864,7 +1664,11 @@ impl App {
                 .frame(bar_frame(ui, 7, 2))
                 .show(ui, |ui| self.status(ui));
         }
-        self.browser_rect = if self.show_browser {
+        let auto_hide_strip = self
+            .show_browser
+            .then(|| self.auto_hide_strip(ui))
+            .flatten();
+        self.browser_rect = if self.show_browser && self.has_docked_side_tabs() {
             Some(
                 Panel::left("browser")
                     .default_size(260.0)
@@ -1896,6 +1700,8 @@ impl App {
         egui::CentralPanel::default()
             .frame(Frame::new().fill(ui.visuals().extreme_bg_color))
             .show(ui, |ui| self.editor_panel(ui));
+        self.show_auto_hide_panel(&context, auto_hide_strip);
+        self.show_floating_side_tabs(&context);
         self.suspend_background_focus(&context);
         self.dialogs(&context);
         self.diagram.show(&context, self.worker.as_ref());
@@ -1903,6 +1709,226 @@ impl App {
             context.request_repaint();
         }
     }
+}
+
+fn direct_shortcuts() -> impl IntoIterator<Item = (Modifiers, Key, Action)> {
+    [
+        (Modifiers::COMMAND, Key::N, Action::New),
+        (Modifiers::COMMAND, Key::O, Action::Open),
+        (Modifiers::COMMAND, Key::S, Action::Save),
+        (Modifiers::ALT | Modifiers::SHIFT, Key::S, Action::SaveAll),
+        (
+            Modifiers::COMMAND | Modifiers::SHIFT,
+            Key::S,
+            Action::SaveAs,
+        ),
+        (
+            Modifiers::CTRL,
+            Key::W,
+            Action::Editor(EditorCommand::SelectWord),
+        ),
+        (
+            Modifiers::COMMAND,
+            Key::L,
+            Action::Editor(EditorCommand::SelectLine),
+        ),
+        (
+            Modifiers::COMMAND,
+            Key::I,
+            Action::Editor(EditorCommand::Indent),
+        ),
+        (
+            Modifiers::COMMAND,
+            Key::U,
+            Action::Editor(EditorCommand::Unindent),
+        ),
+        (
+            Modifiers::COMMAND,
+            Key::T,
+            Action::Editor(EditorCommand::InsertTimestamp),
+        ),
+        (
+            Modifiers::NONE,
+            Key::F8,
+            Action::Editor(EditorCommand::StreamMode),
+        ),
+        (
+            Modifiers::NONE,
+            Key::F6,
+            Action::Editor(EditorCommand::FocusOtherPane),
+        ),
+        (
+            Modifiers::SHIFT,
+            Key::F6,
+            Action::Editor(EditorCommand::FocusOtherPane),
+        ),
+        (
+            Modifiers::ALT,
+            Key::PageDown,
+            Action::Editor(EditorCommand::FocusOtherPane),
+        ),
+        (
+            Modifiers::ALT,
+            Key::PageUp,
+            Action::Editor(EditorCommand::FocusOtherPane),
+        ),
+        (Modifiers::NONE, Key::F7, Action::CycleResultTab(true)),
+        (Modifiers::SHIFT, Key::F7, Action::CycleResultTab(false)),
+        (Modifiers::CTRL, Key::F6, Action::CycleFocus(true)),
+        (
+            Modifiers::CTRL | Modifiers::SHIFT,
+            Key::F6,
+            Action::CycleFocus(false),
+        ),
+        (
+            Modifiers::CTRL | Modifiers::SHIFT,
+            Key::F8,
+            Action::Editor(EditorCommand::ToggleColumnMode),
+        ),
+        (Modifiers::COMMAND, Key::F, Action::Find),
+        (
+            Modifiers::COMMAND | Modifiers::SHIFT,
+            Key::F,
+            Action::FindFiles,
+        ),
+        (Modifiers::COMMAND, Key::G, Action::GoTo),
+        (
+            Modifiers::CTRL,
+            Key::CloseBracket,
+            Action::Editor(EditorCommand::FindMatch),
+        ),
+        (
+            Modifiers::CTRL | Modifiers::SHIFT,
+            Key::CloseBracket,
+            Action::Editor(EditorCommand::SelectMatch),
+        ),
+        (
+            Modifiers::CTRL | Modifiers::SHIFT,
+            Key::CloseCurlyBracket,
+            Action::Editor(EditorCommand::SelectMatch),
+        ),
+        (Modifiers::COMMAND, Key::Slash, Action::Comment),
+        (Modifiers::CTRL, Key::F4, Action::Close),
+        (Modifiers::ALT | Modifiers::SHIFT, Key::F4, Action::CloseAll),
+        (
+            Modifiers::CTRL,
+            Key::Tab,
+            Action::SwitchWindow(WindowSwitch::Last),
+        ),
+        (
+            Modifiers::CTRL,
+            Key::PageDown,
+            Action::SwitchWindow(WindowSwitch::Next),
+        ),
+        (
+            Modifiers::CTRL,
+            Key::PageUp,
+            Action::SwitchWindow(WindowSwitch::Previous),
+        ),
+        (Modifiers::COMMAND, Key::H, Action::Find),
+        (Modifiers::NONE, Key::F3, Action::FindNext),
+        (Modifiers::SHIFT, Key::F3, Action::FindPrevious),
+        (Modifiers::CTRL, Key::F3, Action::FindSelected(true)),
+        (
+            Modifiers::CTRL | Modifiers::SHIFT,
+            Key::F3,
+            Action::FindSelected(false),
+        ),
+        (Modifiers::COMMAND, Key::R, Action::Redo),
+        (Modifiers::ALT, Key::Backspace, Action::Undo),
+        (
+            Modifiers::CTRL,
+            Key::Y,
+            Action::Editor(EditorCommand::DeleteLine),
+        ),
+        (Modifiers::COMMAND, Key::Space, Action::Complete),
+        (
+            Modifiers::COMMAND | Modifiers::SHIFT,
+            Key::Space,
+            Action::Autocomplete,
+        ),
+        (Modifiers::CTRL, Key::Enter, Action::Run),
+        (Modifiers::NONE, Key::F10, Action::Run),
+        (Modifiers::ALT, Key::F10, Action::Run),
+        (Modifiers::CTRL, Key::F10, Action::RunStep),
+        (Modifiers::NONE, Key::F5, Action::Script),
+        (Modifiers::CTRL, Key::F5, Action::RunFrom),
+        (Modifiers::NONE, Key::F9, Action::Explain),
+        (Modifiers::NONE, Key::F11, Action::QuickQuery),
+        (Modifiers::CTRL, Key::F11, Action::QuickCount),
+        (Modifiers::NONE, Key::F12, Action::FindObject),
+        (Modifiers::CTRL, Key::F12, Action::LoadDdl),
+        (
+            Modifiers::CTRL | Modifiers::SHIFT,
+            Key::F12,
+            Action::LoadDdl,
+        ),
+        (Modifiers::ALT, Key::F12, Action::LoadDdl),
+        (Modifiers::NONE, Key::F4, Action::NextError),
+        (Modifiers::SHIFT, Key::F4, Action::PreviousError),
+        (Modifiers::NONE, Key::Escape, Action::Cancel),
+        (Modifiers::CTRL, Key::F2, Action::ToggleBookmark),
+        (Modifiers::NONE, Key::F2, Action::NextBookmark),
+        (Modifiers::NONE, Key::F1, Action::Help),
+        (Modifiers::SHIFT, Key::F2, Action::PreviousBookmark),
+        (
+            Modifiers::CTRL | Modifiers::SHIFT,
+            Key::F2,
+            Action::ClearBookmarks,
+        ),
+        (
+            Modifiers::ALT,
+            Key::Num3,
+            Action::ShowSide(SideTab::Objects),
+        ),
+        (
+            Modifiers::ALT,
+            Key::Num2,
+            Action::ShowSide(SideTab::Properties),
+        ),
+        (
+            Modifiers::ALT,
+            Key::Num4,
+            Action::ShowSide(SideTab::Outline),
+        ),
+        (
+            Modifiers::ALT,
+            Key::Num9,
+            Action::ShowSide(SideTab::OpenFiles),
+        ),
+        (Modifiers::ALT, Key::Num0, Action::ShowSide(SideTab::Files)),
+        (Modifiers::ALT, Key::Num1, Action::ShowSide(SideTab::Viewer)),
+        (
+            Modifiers::ALT,
+            Key::Num7,
+            Action::ShowResults(ResultTab::Find),
+        ),
+        (
+            Modifiers::ALT,
+            Key::Num8,
+            Action::ShowResults(ResultTab::History),
+        ),
+        (
+            Modifiers::CTRL | Modifiers::SHIFT,
+            Key::ArrowDown,
+            Action::Lower,
+        ),
+        (
+            Modifiers::CTRL | Modifiers::SHIFT,
+            Key::ArrowUp,
+            Action::Upper,
+        ),
+        (
+            Modifiers::CTRL,
+            Key::ArrowUp,
+            Action::Editor(EditorCommand::ScrollUp),
+        ),
+        (
+            Modifiers::CTRL,
+            Key::ArrowDown,
+            Action::Editor(EditorCommand::ScrollDown),
+        ),
+    ]
 }
 
 fn bar_frame(ui: &Ui, horizontal: i8, vertical: i8) -> Frame {
@@ -1930,18 +1956,38 @@ impl App {
                     &[
                         ("New", Action::New),
                         ("Open…", Action::Open),
-                        ("Show File Location", Action::RevealFile),
                         ("Reload", Action::Reload),
-                        ("Save", Action::Save),
-                        ("Save As…", Action::SaveAs),
-                        ("Save All", Action::SaveAll),
-                        ("Move / Rename…", Action::Move),
-                        ("Close", Action::Close),
                     ],
                 );
                 ui.separator();
-                self.print_menu(ui, PrintTarget::Worksheet);
-                self.menu_entries(ui, &context, &[("Compare Worksheet…", Action::Diff)]);
+                self.menu_entries(
+                    ui,
+                    &context,
+                    &[("Close", Action::Close), ("Close All", Action::CloseAll)],
+                );
+                ui.separator();
+                self.menu_entries(
+                    ui,
+                    &context,
+                    &[
+                        ("Save", Action::Save),
+                        ("Save As…", Action::SaveAs),
+                        ("Save All", Action::SaveAll),
+                    ],
+                );
+                ui.separator();
+                self.menu_entries(ui, &context, &[("Move / Rename…", Action::Move)]);
+                ui.separator();
+                self.menu_entries(
+                    ui,
+                    &context,
+                    &[
+                        ("Show File Location", Action::RevealFile),
+                        ("Copy File Location", Action::CopyFileLocation),
+                        ("Properties…", Action::FileSettings),
+                        ("Compare Worksheet…", Action::Diff),
+                    ],
+                );
                 ui.separator();
                 ui.menu_button("Workspace", |ui| {
                     self.menu_entries(
@@ -1960,14 +2006,17 @@ impl App {
                         ui,
                         &context,
                         &[
-                            ("Quick Save", Action::QuickSave),
                             ("Open Quick Save…", Action::QuickOpen),
                             ("Open Autosaved Workspace", Action::OpenAutosaved),
+                            ("Quick Save", Action::QuickSave),
                             ("Copy Workspace", Action::CopyWorkspace),
                             ("Paste Workspace", Action::PasteWorkspace),
                         ],
                     )
                 });
+                ui.separator();
+                self.print_menu(ui, PrintTarget::Worksheet);
+                ui.separator();
                 ui.menu_button("Recent Files", |ui| {
                     for path in self.preferences.recent.clone() {
                         if ui
@@ -2005,6 +2054,41 @@ impl App {
             });
             ui.menu_button("Edit", |ui| self.edit_menu(ui, &context));
             ui.menu_button("View", |ui| {
+                let settings = &mut self.preferences.settings;
+                let mut changed = ui
+                    .checkbox(&mut settings.show_file_toolbar, "File Toolbar")
+                    .changed()
+                    | ui.checkbox(&mut settings.show_sql_toolbar, "SQL Toolbar")
+                        .changed()
+                    | ui.checkbox(&mut settings.show_connection_toolbar, "Connection Toolbar")
+                        .changed();
+                ui.separator();
+                self.menu_entries(
+                    ui,
+                    &context,
+                    &[
+                        ("Object Viewer", Action::ShowSide(SideTab::Viewer)),
+                        ("Properties", Action::ShowSide(SideTab::Properties)),
+                        ("Object List", Action::ShowSide(SideTab::Objects)),
+                        ("Code Outline", Action::ShowSide(SideTab::Outline)),
+                        ("Find in Files Output", Action::ShowResults(ResultTab::Find)),
+                    ],
+                );
+                ui.separator();
+                self.menu_entries(
+                    ui,
+                    &context,
+                    &[
+                        ("File Panel", Action::ShowSide(SideTab::Files)),
+                        ("Open Files", Action::ShowSide(SideTab::OpenFiles)),
+                        ("History", Action::ShowResults(ResultTab::History)),
+                        ("Bind Variables", Action::ShowResults(ResultTab::Binds)),
+                    ],
+                );
+                ui.separator();
+                changed |= ui
+                    .checkbox(&mut self.preferences.settings.show_status_bar, "Status Bar")
+                    .changed();
                 ui.checkbox(&mut self.show_browser, "Side Panel");
                 ui.checkbox(&mut self.show_results, "Results Panel");
                 ui.menu_button("Code Folding", |ui| {
@@ -2021,48 +2105,17 @@ impl App {
                         ],
                     );
                 });
-                let settings = &mut self.preferences.settings;
-                let mut changed = false;
-                for (option, label) in DisplayOption::ITEMS {
-                    changed |= ui.checkbox(option.setting(settings), label).changed();
-                }
-                changed |= ui
-                    .checkbox(&mut settings.show_file_toolbar, "File Toolbar")
-                    .changed()
-                    | ui.checkbox(&mut settings.show_sql_toolbar, "SQL Toolbar")
-                        .changed()
-                    | ui.checkbox(&mut settings.show_connection_toolbar, "Connection Toolbar")
-                        .changed()
-                    | ui.checkbox(&mut settings.show_status_bar, "Status Bar")
-                        .changed();
-                if changed {
-                    self.persist_preferences();
-                }
                 self.menu_entries(
                     ui,
                     &context,
                     &[
-                        ("Object List", Action::ShowSide(SideTab::Objects)),
-                        ("Object Viewer", Action::ShowSide(SideTab::Viewer)),
-                        (
-                            "Properties      Alt+2",
-                            Action::ShowSide(SideTab::Properties),
-                        ),
-                        ("Code Outline", Action::ShowSide(SideTab::Outline)),
-                        ("Next Work Area      Ctrl+F6", Action::CycleFocus(true)),
-                        (
-                            "Previous Work Area      Ctrl+Shift+F6",
-                            Action::CycleFocus(false),
-                        ),
-                        ("File Panel", Action::ShowSide(SideTab::Files)),
-                        (
-                            "Open Files      Alt+9",
-                            Action::ShowSide(SideTab::OpenFiles),
-                        ),
-                        ("History", Action::ShowResults(ResultTab::History)),
-                        ("Bind Variables", Action::ShowResults(ResultTab::Binds)),
+                        ("Next Work Area", Action::CycleFocus(true)),
+                        ("Previous Work Area", Action::CycleFocus(false)),
                     ],
                 );
+                if changed {
+                    self.persist_preferences();
+                }
             });
             ui.menu_button("Search", |ui| {
                 self.menu_entries(
@@ -2074,19 +2127,22 @@ impl App {
                         ("Find Previous", Action::FindPrevious),
                         ("Find Selected", Action::FindSelected(true)),
                         ("Find Selected Backward", Action::FindSelected(false)),
-                        ("Go to Line…", Action::GoTo),
-                        ("Find in Files…", Action::FindFiles),
-                        ("Find Match", Action::Editor(EditorCommand::FindMatch)),
-                        (
-                            "Find Match & Select",
-                            Action::Editor(EditorCommand::SelectMatch),
-                        ),
+                    ],
+                );
+                ui.separator();
+                self.menu_entries(ui, &context, &[("Go to Line…", Action::GoTo)]);
+                ui.separator();
+                self.menu_entries(
+                    ui,
+                    &context,
+                    &[
                         ("Toggle Bookmark", Action::ToggleBookmark),
                         ("Next Bookmark", Action::NextBookmark),
                         ("Previous Bookmark", Action::PreviousBookmark),
                         ("Remove All Bookmarks", Action::ClearBookmarks),
                     ],
                 );
+                ui.separator();
                 for (title, set) in [
                     ("Set Numbered Bookmark", true),
                     ("Go to Numbered Bookmark", false),
@@ -2107,26 +2163,21 @@ impl App {
                         }
                     });
                 }
-            });
-            ui.menu_button("Text", |ui| {
+                ui.separator();
                 self.menu_entries(
                     ui,
                     &context,
                     &[
-                        ("Comment / Uncomment", Action::Comment),
-                        ("Uppercase", Action::Upper),
-                        ("Lowercase", Action::Lower),
-                        ("Complete", Action::Complete),
+                        ("Find Match", Action::Editor(EditorCommand::FindMatch)),
+                        (
+                            "Find Match & Select",
+                            Action::Editor(EditorCommand::SelectMatch),
+                        ),
+                        ("Find in Files…", Action::FindFiles),
                     ],
                 );
-                self.encoding_menu(ui);
-                if let Some(action) =
-                    open_files::line_ending_menu(ui, self.document().sheet.line_ending)
-                {
-                    self.action(action, &context);
-                }
-                self.template_menu(ui);
             });
+            ui.menu_button("Text", |ui| self.text_menu(ui, &context));
             ui.menu_button("Text/Format", |ui| {
                 self.menu_entries(
                     ui,
@@ -2137,6 +2188,13 @@ impl App {
                     ],
                 );
                 self.text_format_menu(ui, &context);
+                ui.separator();
+                self.encoding_menu(ui);
+                if let Some(action) =
+                    open_files::line_ending_menu(ui, self.document().sheet.line_ending)
+                {
+                    self.action(action, &context);
+                }
             });
             ui.menu_button("Grid", |ui| self.grid_menu(ui));
             ui.menu_button("Session", |ui| {
@@ -2145,91 +2203,140 @@ impl App {
                     &context,
                     &[
                         ("Connect…", Action::Connect),
-                        ("Reconnect", Action::Reconnect),
                         ("Disconnect", Action::Disconnect),
                         ("Test Connection", Action::Ping),
-                        ("Commit", Action::Commit),
-                        ("Rollback", Action::Rollback),
-                        (
-                            if self.session.read_only {
-                                "Disable Read Only"
-                            } else {
-                                "Enable Read Only"
-                            },
-                            Action::ReadOnly,
-                        ),
-                        (
-                            if self.session.dbms_output {
-                                "Disable DBMS Output"
-                            } else {
-                                "Enable DBMS Output"
-                            },
-                            Action::OutputOn,
-                        ),
-                        (
-                            if self.preferences.settings.session_statistics {
-                                "Disable Statistics"
-                            } else {
-                                "Enable Statistics"
-                            },
-                            Action::Stats,
-                        ),
-                        ("Configure Statistics…", Action::ConfigureStats),
+                        ("Reconnect", Action::Reconnect),
+                    ],
+                );
+                ui.separator();
+                self.menu_entries(
+                    ui,
+                    &context,
+                    &[
                         ("Cancel", Action::Cancel),
                         ("Abandon Connection…", Action::AbandonConnection),
                     ],
-                )
+                );
+                ui.separator();
+                self.menu_entries(
+                    ui,
+                    &context,
+                    &[("Commit", Action::Commit), ("Rollback", Action::Rollback)],
+                );
+                ui.separator();
+                self.menu_entries(ui, &context, &[("Refresh Objects", Action::Refresh)]);
+                ui.separator();
+                self.menu_toggle(
+                    ui,
+                    &context,
+                    "Read Only",
+                    Action::ReadOnly,
+                    self.session.read_only,
+                );
+                self.menu_toggle(
+                    ui,
+                    &context,
+                    "Enable DBMS Output",
+                    Action::OutputOn,
+                    self.session.dbms_output,
+                );
+                self.menu_toggle(
+                    ui,
+                    &context,
+                    "Enable Session Statistics",
+                    Action::Stats,
+                    self.preferences.settings.session_statistics,
+                );
+                self.menu_entries(
+                    ui,
+                    &context,
+                    &[("Configure Statistics…", Action::ConfigureStats)],
+                );
             });
             ui.menu_button("Script", |ui| {
                 self.menu_entries(
                     ui,
                     &context,
                     &[
-                        ("Execute Current      F10", Action::Run),
-                        ("Execute and Step      Ctrl+F10", Action::RunStep),
-                        ("Run Script      F5", Action::Script),
-                        ("Execute from Cursor      Ctrl+F5", Action::RunFrom),
-                        ("Quick Query      F11", Action::QuickQuery),
-                        ("Quick Count      Ctrl+F11", Action::QuickCount),
-                        ("Find Object      F12", Action::FindObject),
-                        ("Load DDL Script      Ctrl+F12", Action::LoadDdl),
-                        ("Explain Plan      F9", Action::Explain),
-                        ("Next Error      F4", Action::NextError),
-                        ("Previous Error      Shift+F4", Action::PreviousError),
-                        (
-                            if self.preferences.settings.halt_on_error {
-                                "✓ Halt Execution on Errors"
-                            } else {
-                                "Halt Execution on Errors"
-                            },
-                            Action::HaltOnError,
-                        ),
-                        (
-                            if self.session.substitution {
-                                "✓ Enable Substitution Variables"
-                            } else {
-                                "Enable Substitution Variables"
-                            },
-                            Action::ToggleSubstitution,
-                        ),
+                        ("Execute Current", Action::Run),
+                        ("Execute and Step", Action::RunStep),
                     ],
-                )
+                );
+                ui.separator();
+                self.menu_entries(
+                    ui,
+                    &context,
+                    &[
+                        ("Execute", Action::Script),
+                        ("Execute from Cursor Position", Action::RunFrom),
+                    ],
+                );
+                ui.separator();
+                self.menu_entries(
+                    ui,
+                    &context,
+                    &[
+                        ("Quick Query", Action::QuickQuery),
+                        ("Quick Count", Action::QuickCount),
+                    ],
+                );
+                ui.separator();
+                self.menu_entries(
+                    ui,
+                    &context,
+                    &[
+                        ("Next Error", Action::NextError),
+                        ("Previous Error", Action::PreviousError),
+                    ],
+                );
+                ui.separator();
+                self.menu_entries(
+                    ui,
+                    &context,
+                    &[
+                        ("Find Object", Action::FindObject),
+                        ("Load DDL Script", Action::LoadDdl),
+                        ("Explain Plan", Action::Explain),
+                    ],
+                );
+                ui.separator();
+                self.menu_toggle(
+                    ui,
+                    &context,
+                    "Halt Execution on Errors",
+                    Action::HaltOnError,
+                    self.preferences.settings.halt_on_error,
+                );
+                self.menu_toggle(
+                    ui,
+                    &context,
+                    "Enable Substitution Variables",
+                    Action::ToggleSubstitution,
+                    self.session.substitution,
+                );
             });
             ui.menu_button("Tools", |ui| {
                 self.menu_entries(
                     ui,
                     &context,
                     &[
-                        ("Refresh Objects", Action::Refresh),
-                        ("Schema Diagram…", Action::SchemaDiagram),
-                        ("Extract Schema DDL", Action::Extract),
+                        ("Extract Schema DDL…", Action::Extract),
                         ("Schema Extraction Settings…", Action::ExtractSettings),
                         ("Table Transformation Helper…", Action::TransformTable),
+                        ("Schema Diagram…", Action::SchemaDiagram),
                         ("Recycle Bin", Action::RecycleBin),
                         ("Application Launcher…", Action::Launcher),
-                        ("Settings…", Action::Settings),
                     ],
-                )
+                );
+                ui.separator();
+                self.menu_entries(
+                    ui,
+                    &context,
+                    &[
+                        ("Settings…", Action::Settings),
+                        ("Open Settings Folder", Action::OpenSettingsFolder),
+                    ],
+                );
             });
             ui.menu_button("Window", |ui| {
                 self.menu_entries(
@@ -2250,8 +2357,13 @@ impl App {
                             "Maximize Worksheet",
                             Action::ArrangeWindows(WindowLayout::Tabbed),
                         ),
-                        ("Split", Action::Editor(EditorCommand::SplitEditor)),
                     ],
+                );
+                ui.separator();
+                self.menu_entries(
+                    ui,
+                    &context,
+                    &[("Split", Action::Editor(EditorCommand::SplitEditor))],
                 );
                 self.keyboard_menu(ui);
                 ui.separator();
@@ -2270,15 +2382,13 @@ impl App {
                 }
             });
             ui.menu_button("Help", |ui| {
-                self.menu_entries(
-                    ui,
-                    &context,
-                    &[
-                        ("Help Topics      F1", Action::Help),
-                        ("About SQLTools", Action::About),
-                    ],
-                );
+                self.menu_entries(ui, &context, &[("Help Topics", Action::Help)]);
+                if ui.button("SQLTools on the Web").clicked() {
+                    ui.close();
+                    context.open_url(egui::OpenUrl::new_tab("https://sqltools.net/"));
+                }
                 ui.separator();
+                self.menu_entries(ui, &context, &[("About SQLTools", Action::About)]);
                 if ui.button("Explore more developer tools").clicked() {
                     ui.close();
                     context.open_url(egui::OpenUrl::new_tab(DEVELOPER_TOOLS_URL));
@@ -2289,14 +2399,91 @@ impl App {
 
     fn menu_entries(&mut self, ui: &mut Ui, context: &Context, entries: &[(&str, Action)]) {
         for &(label, action) in entries {
-            if ui
-                .add_enabled(self.enabled(action), egui::Button::new(label))
-                .clicked()
-            {
+            if self.action_button(ui, label, action).clicked() {
                 ui.close();
                 self.action(action, context);
             }
         }
+    }
+
+    fn menu_toggle(
+        &mut self,
+        ui: &mut Ui,
+        context: &Context,
+        label: &str,
+        action: Action,
+        checked: bool,
+    ) {
+        let mut checked = checked;
+        if ui
+            .add_enabled(
+                self.enabled(action),
+                egui::Checkbox::new(&mut checked, label),
+            )
+            .changed()
+        {
+            ui.close();
+            self.action(action, context);
+        }
+    }
+
+    fn action_button(&self, ui: &mut Ui, label: &str, action: Action) -> egui::Response {
+        let button = egui::Button::new(label);
+        let shortcut = self.shortcut_label(ui.ctx(), action);
+        let button = if let Some(shortcut) = shortcut {
+            button.shortcut_text(shortcut)
+        } else {
+            button
+        };
+        ui.add_enabled(self.enabled(action), button)
+    }
+
+    fn shortcut_label(
+        &self,
+        context: &Context,
+        action: Action,
+    ) -> Option<std::borrow::Cow<'_, str>> {
+        if self.keymap.is_some() {
+            return self.custom_shortcut_label(action).map(Into::into);
+        }
+        let chord = match action {
+            Action::RevealFile => "Ctrl+Q, O",
+            Action::Reload => "Ctrl+Q, R",
+            Action::FileSettings => "Ctrl+Q, F",
+            Action::Format => "Ctrl+K, E",
+            Action::FormatSettings => "Ctrl+Shift+K, E",
+            _ => "",
+        };
+        if !chord.is_empty() {
+            return Some(chord.into());
+        }
+        let common = match action {
+            Action::Cut => (Modifiers::COMMAND, Key::X),
+            Action::Copy => (Modifiers::COMMAND, Key::C),
+            Action::Paste => (Modifiers::COMMAND, Key::V),
+            Action::Undo => (Modifiers::COMMAND, Key::Z),
+            Action::PasteRing => (Modifiers::COMMAND | Modifiers::SHIFT, Key::V),
+            Action::Editor(EditorCommand::SelectAll) => (Modifiers::COMMAND, Key::A),
+            Action::Close if cfg!(target_os = "macos") => (Modifiers::COMMAND, Key::W),
+            Action::Print(_, PrintMode::Print) => (Modifiers::COMMAND, Key::P),
+            Action::Print(_, PrintMode::Preview) => (Modifiers::COMMAND | Modifiers::SHIFT, Key::P),
+            _ => {
+                let (_, modifiers, key) =
+                    direct_shortcuts()
+                        .into_iter()
+                        .find_map(|(modifiers, key, command)| {
+                            (action == command
+                                && !(matches!(action, Action::Run) && key == Key::Enter))
+                                .then_some((command, modifiers, key))
+                        })?;
+                (modifiers, key)
+            }
+        };
+        Some(
+            context
+                .format_shortcut(&egui::KeyboardShortcut::new(common.0, common.1))
+                .into(),
+        )
     }
 
     fn enabled(&self, action: Action) -> bool {
@@ -2326,7 +2513,7 @@ impl App {
             Action::Cancel => self.job.is_some(),
             Action::Reconnect => self.session.can_reconnect,
             Action::AbandonConnection => self.job.is_some() || self.session.connection.is_some(),
-            Action::Reload | Action::Move | Action::RevealFile => {
+            Action::Reload | Action::Move | Action::RevealFile | Action::CopyFileLocation => {
                 self.document().sheet.path.is_some()
             }
             Action::OpenAutosaved => self
@@ -2352,8 +2539,8 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 1.0;
                     for (index, hint, action) in [
-                        (0, "New", Action::New),
-                        (1, "Open…", Action::Open),
+                        (NEW_FILE_ICON, "New", Action::New),
+                        (OPEN_FOLDER_ICON, "Open…", Action::Open),
                         (2, "Save", Action::Save),
                         (3, "Save All", Action::SaveAll),
                         (4, "Open Workspace…", Action::OpenWorkspace),
@@ -2569,6 +2756,34 @@ mod tests {
             .run_ui(raw, |ui| app.shortcuts(ui.ctx()))
             .textures_delta
             .clear();
+    }
+
+    #[test]
+    fn updates_the_native_window_title_only_when_the_worksheet_name_changes() {
+        let context = Context::default();
+        let mut app = App::initialize(&context, None, Vec::new());
+        let titles = |app: &mut App| {
+            let mut output = context.run_ui(egui::RawInput::default(), |ui| app.desktop(ui));
+            output.textures_delta.clear();
+            std::mem::take(
+                &mut output
+                    .viewport_output
+                    .get_mut(&egui::ViewportId::ROOT)
+                    .unwrap()
+                    .commands,
+            )
+            .into_iter()
+            .filter_map(|command| match command {
+                ViewportCommand::Title(title) => Some(title),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(titles(&mut app), ["SQLTools — Untitled"]);
+        assert!(titles(&mut app).is_empty());
+        app.new_document(String::new(), Some("Named worksheet".into()));
+        assert_eq!(titles(&mut app), ["SQLTools — Named worksheet"]);
+        assert!(titles(&mut app).is_empty());
     }
 
     #[test]

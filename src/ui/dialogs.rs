@@ -88,6 +88,7 @@ impl App {
         }
         self.confirm_dialog(context);
         self.settings_dialog(context);
+        self.file_settings_dialog(context);
         self.format_settings_dialog(context);
         self.extraction_settings(context);
         self.show_print_dialog(context);
@@ -348,37 +349,61 @@ impl App {
 
     fn import_profiles(&mut self) {
         let Some(path) = rfd::FileDialog::new()
-            .add_filter("SQLTools connections", &["xml"])
+            .add_filter("SQLTools connections", &["json", "xml"])
             .pick_file()
         else {
             return;
         };
-        match crate::legacy::read_profiles(&path) {
-            Ok(profiles) => {
-                let count = profiles.len();
-                for mut profile in profiles {
-                    let base = profile.name.clone();
-                    let mut duplicate = 1;
-                    while self
-                        .preferences
-                        .profiles
-                        .iter()
-                        .any(|existing| existing.name == profile.name)
-                    {
-                        duplicate += 1;
-                        profile.name = format!("{base} ({duplicate})");
-                    }
-                    self.preferences.profiles.push(profile);
-                }
-                self.preferences
-                    .profiles
-                    .sort_by(|left, right| left.name.cmp(&right.name));
-                self.persist_preferences();
-                self.notice(format!(
-                    "Imported {count} profile(s). Enter the passwords when connecting."
-                ));
+        let result = if path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("xml"))
+        {
+            crate::legacy::read_profiles(&path)
+        } else {
+            connection::transfer::read(&path)
+        };
+        let incoming = match result {
+            Ok(profiles) => profiles,
+            Err(error) => {
+                self.notice(format!("Could not import connections: {error}"));
+                return;
             }
-            Err(error) => self.notice(format!("Could not import profiles: {error}")),
+        };
+        let count = incoming.len();
+        let mut profiles = self.preferences.profiles.clone();
+        let imported = connection::transfer::merge(&mut profiles, incoming);
+        if imported > 0 {
+            let previous = std::mem::replace(&mut self.preferences.profiles, profiles);
+            if let Err(error) = self.write_preferences() {
+                self.preferences.profiles = previous;
+                self.notice(format!("Could not save imported connections: {error}"));
+                return;
+            }
+        }
+        self.notice(format!(
+            "Connections imported: {imported}. Duplicates skipped: {}.",
+            count - imported
+        ));
+    }
+
+    fn export_profiles(&mut self) {
+        let profiles = &self.preferences.profiles;
+        if profiles.is_empty() {
+            return;
+        }
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("SQLTools connections", &["json"])
+            .set_file_name("sqltools-connections.json")
+            .save_file()
+        else {
+            return;
+        };
+        match connection::transfer::write(&path, profiles) {
+            Ok(()) => self.notice(format!(
+                "Exported {} connections. Passwords stay in the system keychain.",
+                profiles.len()
+            )),
+            Err(error) => self.notice(format!("Could not export connections: {error}")),
         }
     }
 
@@ -487,6 +512,50 @@ impl App {
             Confirm::ClearWorkspace => self.clear_workspace(),
             Confirm::Reload => self.reload(),
         }
+    }
+
+    fn file_settings_dialog(&mut self, context: &Context) {
+        if !self.file_settings_open {
+            return;
+        }
+        let title = format!("File Settings — {}", self.document().name());
+        self.file_settings_open = dialog_window(
+            context,
+            egui::Id::unique("file-settings"),
+            &title,
+            410.0,
+            250.0,
+            |ui| {
+                let sheet = &self.document().sheet;
+                let location = sheet.path.as_deref().map(|path| path.to_string_lossy());
+                ui.label(location.as_deref().unwrap_or("Unsaved worksheet"));
+                ui.separator();
+                let (encoding, line_ending) = (sheet.encoding, sheet.line_ending);
+                let encoding_name = editor::FILE_ENCODINGS
+                    .iter()
+                    .find(|(value, _)| *value == encoding)
+                    .map_or("", |(_, name)| *name);
+                egui::Grid::new("worksheet-file-properties")
+                    .spacing([16.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.label("Encoding");
+                        egui::ComboBox::from_id_salt("file-settings-encoding")
+                            .selected_text(encoding_name)
+                            .show_ui(ui, |ui| self.encoding_choices(ui));
+                        ui.end_row();
+                        ui.label("Line endings");
+                        let selection = egui::ComboBox::from_id_salt("file-settings-line-ending")
+                            .selected_text(line_ending.label())
+                            .show_ui(ui, |ui| {
+                                super::open_files::line_ending_choices(ui, line_ending)
+                            });
+                        if let Some(Some(action)) = selection.inner {
+                            self.action(action, context);
+                        }
+                        ui.end_row();
+                    });
+            },
+        );
     }
 
     fn settings_dialog(&mut self, context: &Context) {
@@ -907,8 +976,9 @@ pub(super) mod focus_tests {
     #[test]
     fn tab_stays_with_the_active_dialog_and_returns_to_the_worksheet() {
         type DialogCheck = (&'static str, usize, fn(&mut App));
-        let dialogs: [DialogCheck; 13] = [
+        let dialogs: [DialogCheck; 14] = [
             ("sqltools-settings", 12, |app| app.settings_open = true),
+            ("file-settings", 3, |app| app.file_settings_open = true),
             ("find-window", 7, |app| app.find.open = true),
             ("find-in-files", 6, |app| app.find.files_open = true),
             ("go-to-line", 3, |app| app.jump = Some(12)),

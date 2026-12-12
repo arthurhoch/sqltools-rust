@@ -24,6 +24,11 @@ impl OutlineCache {
         outline
     }
 
+    pub(super) fn set_expansion(&mut self, document: &Document, expansion: Expansion) {
+        self.update(document.id, &document.sheet.text)
+            .set_expansion(expansion);
+    }
+
     pub(super) fn show(&mut self, ui: &mut Ui, document: &mut Document) {
         let outline = self.update(document.id, &document.sheet.text);
         outline.follow_caret(document.editor.caret);
@@ -90,7 +95,7 @@ enum Action {
 }
 
 #[derive(Clone, Copy)]
-enum Expansion {
+pub(super) enum Expansion {
     TopLevel,
     All,
     Collapsed,

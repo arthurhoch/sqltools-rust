@@ -2,7 +2,7 @@ use std::{fs, path::PathBuf, sync::Arc};
 
 use eframe::egui::{
     self, Color32, ColorImage, Context, FontData, FontDefinitions, FontFamily, FontId, IconData,
-    Pos2, Rect, TextureHandle, TextureOptions, Ui, vec2,
+    Pos2, Rect, Stroke, TextureHandle, TextureOptions, Ui, vec2,
 };
 use image::ImageFormat;
 
@@ -120,6 +120,82 @@ pub(super) enum Toolbar {
     Results,
 }
 
+pub(super) const NEW_FILE_ICON: usize = 0;
+pub(super) const OPEN_FOLDER_ICON: usize = 1;
+
+pub(super) enum SmallIcon {
+    ParentFolder,
+    Maximize,
+}
+
+impl SmallIcon {
+    pub(super) fn button(self, ui: &mut Ui, enabled: bool) -> bool {
+        let label = match self {
+            Self::ParentFolder => "Parent folder",
+            Self::Maximize => "Maximize",
+        };
+        let response = ui
+            .add_enabled(
+                enabled,
+                egui::Button::new(()).small().min_size(vec2(21.0, 16.0)),
+            )
+            .on_hover_text(label)
+            .on_disabled_hover_text(label);
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
+        let center = response.rect.center();
+        let color = if enabled && ui.is_enabled() {
+            ui.style().interact(&response).text_color()
+        } else {
+            ui.visuals().weak_text_color()
+        };
+        let stroke = Stroke::new(1.0, color);
+        match self {
+            Self::ParentFolder => {
+                ui.painter()
+                    .line_segment([center + vec2(0.0, 4.0), center - vec2(0.0, 4.0)], stroke);
+                ui.painter().add(egui::Shape::line(
+                    vec![
+                        center + vec2(-3.5, -0.5),
+                        center - vec2(0.0, 4.0),
+                        center + vec2(3.5, -0.5),
+                    ],
+                    stroke,
+                ));
+            }
+            Self::Maximize => {
+                let frame = Rect::from_center_size(center, vec2(9.0, 8.0));
+                ui.painter()
+                    .rect_stroke(frame, 0.0, stroke, egui::StrokeKind::Inside);
+                ui.painter().line_segment(
+                    [
+                        frame.left_top() + vec2(0.5, 1.5),
+                        frame.right_top() + vec2(-0.5, 1.5),
+                    ],
+                    stroke,
+                );
+            }
+        }
+        response.clicked()
+    }
+}
+
+pub(super) fn paint_sort_indicator(
+    painter: &egui::Painter,
+    center: Pos2,
+    descending: bool,
+    color: Color32,
+) {
+    let tip = if descending { 2.0 } else { -2.0 };
+    painter.add(egui::Shape::line(
+        vec![
+            center + vec2(-3.0, -tip),
+            center + vec2(0.0, tip),
+            center + vec2(3.0, -tip),
+        ],
+        Stroke::new(1.0, color),
+    ));
+}
+
 pub(super) struct Icons {
     file: Option<Strip>,
     connection: Option<Strip>,
@@ -130,6 +206,7 @@ pub(super) struct Icons {
 
 struct Strip {
     texture: TextureHandle,
+    dark_texture: TextureHandle,
     count: usize,
     size: f32,
     uv_step: f32,
@@ -184,7 +261,7 @@ impl Icons {
         hint: &str,
         enabled: bool,
     ) -> bool {
-        let button = if let Some(icon) = self.image(toolbar, index) {
+        let button = if let Some(icon) = self.image(toolbar, index, ui.visuals().dark_mode) {
             egui::Button::image(icon)
                 .frame(false)
                 .min_size(vec2(23.0, 22.0))
@@ -207,7 +284,12 @@ impl Icons {
         response.clicked()
     }
 
-    pub(super) fn image(&self, toolbar: Toolbar, index: usize) -> Option<egui::Image<'static>> {
+    pub(super) fn image(
+        &self,
+        toolbar: Toolbar,
+        index: usize,
+        dark: bool,
+    ) -> Option<egui::Image<'static>> {
         let strip = match toolbar {
             Toolbar::File => &self.file,
             Toolbar::Connection => &self.connection,
@@ -215,10 +297,10 @@ impl Icons {
             Toolbar::Results => &self.results,
         }
         .as_ref()?;
-        strip.image(index)
+        strip.image(index, dark)
     }
 
-    pub(super) fn object(&self, kind: &str) -> Option<egui::Image<'static>> {
+    pub(super) fn object(&self, kind: &str, dark: bool) -> Option<egui::Image<'static>> {
         let index = match kind {
             "FUNCTION" => 0,
             "PROCEDURE" => 1,
@@ -243,12 +325,12 @@ impl Icons {
             "JAVA SOURCE" | "JAVA CLASS" | "JAVA RESOURCE" => 23,
             _ => return None,
         };
-        self.objects.as_ref()?.image(index)
+        self.objects.as_ref()?.image(index, dark)
     }
 }
 
 impl Strip {
-    fn image(&self, index: usize) -> Option<egui::Image<'static>> {
+    fn image(&self, index: usize, dark: bool) -> Option<egui::Image<'static>> {
         if index >= self.count {
             return None;
         }
@@ -256,7 +338,12 @@ impl Strip {
             Pos2::new(index as f32 * self.uv_step, 0.0),
             Pos2::new((index + 1) as f32 * self.uv_step, 1.0),
         );
-        Some(egui::Image::new((self.texture.id(), vec2(self.size, self.size))).uv(uv))
+        let texture = if dark {
+            &self.dark_texture
+        } else {
+            &self.texture
+        };
+        Some(egui::Image::new((texture.id(), vec2(self.size, self.size))).uv(uv))
     }
 }
 
@@ -278,10 +365,27 @@ fn strip(
             pixel.0[3] = 0;
         }
     }
-    let image = ColorImage::from_rgba_unmultiplied([width, height], image.as_raw());
-    let texture = context.load_texture(name, image, TextureOptions::NEAREST);
+    let texture = context.load_texture(
+        name,
+        ColorImage::from_rgba_unmultiplied([width, height], image.as_raw()),
+        TextureOptions::NEAREST,
+    );
+    for pixel in image.pixels_mut().filter(|pixel| pixel[3] > 0) {
+        let [red, green, blue, _] = pixel.0.map(u32::from);
+        let brightness = (2126 * red + 7152 * green + 722 * blue) / 10000;
+        let lift = 138_u32.saturating_sub(brightness);
+        for channel in &mut pixel.0[..3] {
+            *channel = (u32::from(*channel) + lift).min(255) as u8;
+        }
+    }
+    let dark_texture = context.load_texture(
+        format!("{name}-dark"),
+        ColorImage::from_rgba_unmultiplied([width, height], image.as_raw()),
+        TextureOptions::NEAREST,
+    );
     Some(Strip {
         texture,
+        dark_texture,
         count: width / size,
         size: size as f32,
         uv_step: size as f32 / width as f32,

@@ -39,7 +39,8 @@ pub(super) fn show(ui: &mut Ui, icons: &Icons, details: &ObjectDetails) -> Optio
                                 };
                                 ui.push_id(index, |ui| {
                                     let detail = fields.definition(row);
-                                    if leaf(ui, icons.object("TABLE"), name, &detail, true) {
+                                    let icon = icons.object("TABLE", ui.visuals().dark_mode);
+                                    if leaf(ui, icon, name, &detail, true) {
                                         action = Some(TreeAction::Insert(sql_identifier(name)));
                                     }
                                 });

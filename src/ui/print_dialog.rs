@@ -19,13 +19,13 @@ use super::{Action, App, Document};
 const PREVIEW_EDGE: u16 = 1200;
 const PREVIEW_HEIGHT: f32 = 580.0;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum PrintTarget {
     Worksheet,
     Grid,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum PrintMode {
     Setup,
     Preview,
@@ -300,7 +300,7 @@ impl PrintDialog {
                 (available.x - 60.0).clamp(160.0, 900.0),
                 (available.y - 200.0).clamp(140.0, PREVIEW_HEIGHT),
             );
-            let size = preview.size_vec2();
+            let size = preview.resolution_vec2();
             let scale = (max_size.x / size.x).min(max_size.y / size.y);
             ui.image((preview.id(), size * scale));
         }

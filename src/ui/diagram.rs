@@ -308,6 +308,7 @@ struct Model {
 }
 
 enum Action {
+    Fit,
     Select(Selection),
     Expand(usize),
     Inspect(usize, bool),
@@ -382,18 +383,12 @@ impl Model {
             .size_range(170.0..=330.0)
             .frame(Frame::new().fill(ui.visuals().panel_fill).inner_margin(10))
             .show(ui, |ui| {
-                let (changed, locate) = self.table_picker(ui);
+                let (changed, action) = self.table_picker(ui);
                 if changed {
                     self.reflow(self.details.map(|details| details.table));
                 }
-                if let Some(table) = locate {
-                    self.focus(
-                        Selection {
-                            table,
-                            column: None,
-                        },
-                        true,
-                    );
+                if let Some(action) = action {
+                    self.apply(action);
                 }
             });
         self.inspector(ui);
@@ -489,6 +484,7 @@ impl Model {
             column: None,
         };
         match action {
+            Action::Fit => self.camera.fit(),
             Action::Select(selection) => self.focus(selection, false),
             Action::Expand(table) => {
                 self.column_overrides[table] = Some(Columns::All);
@@ -637,17 +633,23 @@ impl Model {
                     };
                     let response = Frame::new()
                         .fill(fill)
-                        .inner_margin(6)
+                        .inner_margin(egui::Margin::symmetric(6, 3))
                         .show(ui, |ui| {
-                            ui.strong(&column.name);
                             let key = column.key_label();
                             ui.horizontal_wrapped(|ui| {
-                                ui.label(&column.data_type);
+                                ui.strong(&column.name);
+                                ui.weak(&column.data_type);
                                 if !key.is_empty() {
                                     ui.strong(key);
                                 }
                             });
-                            show_comment(ui, column.comment.as_deref());
+                            if let Some(comment) = column
+                                .comment
+                                .as_deref()
+                                .filter(|text| !text.trim().is_empty())
+                            {
+                                ui.add(egui::Label::new(comment).wrap().selectable(true));
+                            }
                         })
                         .response;
                     if active && jump {
@@ -779,7 +781,7 @@ impl Model {
         action
     }
 
-    fn table_picker(&mut self, ui: &mut Ui) -> (bool, Option<usize>) {
+    fn table_picker(&mut self, ui: &mut Ui) -> (bool, Option<Action>) {
         let shown = self.selected.iter().filter(|&&selected| selected).count();
         ui.label(
             RichText::new(format!(
@@ -806,6 +808,7 @@ impl Model {
             .collect();
         let mut changed = false;
         let mut locate = None;
+        let mut action = None;
         if filter.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
             locate = visible.first().copied();
         }
@@ -828,7 +831,7 @@ impl Model {
                 changed = true;
             }
             if ui
-                .add_enabled(shown > 0, egui::Button::new("Clear"))
+                .add_enabled(shown > 0, egui::Button::new("Clear").truncate())
                 .clicked()
             {
                 self.selected.fill(false);
@@ -864,10 +867,32 @@ impl Model {
                                     egui::TextStyle::Body,
                                 );
                                 ui.with_layout(UiLayout::left_to_right(Align::Center), |ui| {
-                                    changed |= ui
+                                    let row = ui
                                         .checkbox(&mut self.selected[index], label)
-                                        .on_hover_text(name)
-                                        .changed();
+                                        .on_hover_text(name);
+                                    changed |= row.changed();
+                                    row.context_menu(|menu| {
+                                        if self.selected[index] {
+                                            let related = self.incident[index]
+                                                .iter()
+                                                .map(|&id| {
+                                                    self.catalog.relationships[id]
+                                                        .other_table(index)
+                                                })
+                                                .filter(|&other| other != index)
+                                                .map(|other| self.selected[other]);
+                                            action = table_menu(
+                                                menu,
+                                                index,
+                                                name,
+                                                self.column_overrides[index],
+                                                related,
+                                            );
+                                        } else if menu.button("Show and locate table").clicked() {
+                                            locate = Some(index);
+                                            menu.close();
+                                        }
+                                    });
                                 });
                             });
                         });
@@ -878,8 +903,9 @@ impl Model {
         if let Some(table) = locate {
             changed |= !self.selected[table];
             self.selected[table] = true;
+            action = Some(Action::Locate(table));
         }
-        (changed, locate)
+        (changed, action)
     }
 }
 

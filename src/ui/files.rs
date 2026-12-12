@@ -35,29 +35,38 @@ fn remember(paths: &mut Vec<PathBuf>, path: PathBuf) {
     paths.truncate(15);
 }
 
-fn reveal(path: &Path) -> std::io::Result<()> {
+pub(super) fn show_file_manager(path: &Path, select: bool) -> std::io::Result<()> {
     use std::process::{Command, Stdio};
 
     #[cfg(target_os = "macos")]
     let mut command = {
         let mut command = Command::new("/usr/bin/open");
-        command.arg("-R").arg(path);
+        if select {
+            command.arg("-R");
+        }
+        command.arg(path);
         command
     };
     #[cfg(target_os = "windows")]
     let mut command = {
         let mut command = Command::new("explorer.exe");
-        let mut selection = std::ffi::OsString::from("/select,");
-        selection.push(path.as_os_str());
-        command.arg(selection);
+        let mut argument = std::ffi::OsString::new();
+        if select {
+            argument.push("/select,");
+        }
+        argument.push(path.as_os_str());
+        command.arg(argument);
         command
     };
     #[cfg(target_os = "linux")]
     let mut command = {
         let mut command = Command::new("xdg-open");
-        let directory = path
-            .parent()
-            .ok_or_else(|| std::io::Error::other("The file has no containing folder."))?;
+        let directory = if select {
+            path.parent()
+                .ok_or_else(|| std::io::Error::other("The file has no containing folder."))?
+        } else {
+            path
+        };
         command.arg(directory);
         command
     };
@@ -129,8 +138,20 @@ impl App {
         let Some(path) = self.document().sheet.path.as_deref() else {
             return;
         };
-        if let Err(error) = reveal(path) {
+        if let Err(error) = show_file_manager(path, true) {
             self.notice(format!("Could not show the file location. {error}"));
+        }
+    }
+
+    pub(super) fn open_settings_folder(&mut self) {
+        let Some(directory) = crate::workspace::config_directory() else {
+            self.notice("No settings folder is available.");
+            return;
+        };
+        if let Err(error) =
+            std::fs::create_dir_all(&directory).and_then(|()| show_file_manager(&directory, false))
+        {
+            self.notice(format!("Could not open the settings folder. {error}"));
         }
     }
 

@@ -35,8 +35,7 @@ impl Columns {
 }
 
 pub(super) struct CardRows {
-    regular: Vec<usize>,
-    preview: Vec<usize>,
+    columns: Vec<usize>,
     total: usize,
 }
 
@@ -56,7 +55,7 @@ impl CardRows {
     fn new(table: &Table, columns: Columns) -> Self {
         let total = table.columns.len();
         let is_key = |index: usize| !table.columns[index].key_label().is_empty();
-        let regular: Vec<_> = match columns {
+        let columns = match columns {
             Columns::Names => Vec::new(),
             Columns::Keys => (0..total).filter(|&index| is_key(index)).collect(),
             Columns::All => (0..total).collect(),
@@ -71,38 +70,18 @@ impl CardRows {
             }
             Columns::Auto => (0..total).collect(),
         };
-        let mut preview: Vec<_> = regular
-            .iter()
-            .copied()
-            .filter(|&index| is_key(index))
-            .take(3)
-            .collect();
-        if preview.is_empty() {
-            preview.extend(regular.iter().copied().take(2));
-        }
-        Self {
-            regular,
-            preview,
-            total,
-        }
+        Self { columns, total }
     }
 
-    pub fn visible(&self, zoom: f32) -> VisibleRows<'_> {
-        let columns = if zoom >= 0.70 {
-            self.regular.as_slice()
-        } else if zoom >= 0.39 {
-            self.preview.as_slice()
-        } else {
-            &[]
-        };
+    pub fn visible(&self) -> VisibleRows<'_> {
         VisibleRows {
-            columns,
-            hidden: self.total - columns.len(),
+            columns: &self.columns,
+            hidden: self.total - self.columns.len(),
         }
     }
 
     fn height(&self) -> f32 {
-        self.visible(1.0).height().max(self.visible(0.6).height())
+        self.visible().height()
     }
 }
 
@@ -330,7 +309,7 @@ mod tests {
     }
 
     #[test]
-    fn previews_key_columns_at_low_zoom_and_expands_in_schema_order() {
+    fn selects_columns_in_schema_order_for_each_display_mode() {
         let table = Table {
             name: "ORDERS".into(),
             comment: None,
@@ -343,17 +322,16 @@ mod tests {
                 .collect(),
         };
         let automatic = CardRows::new(&table, Columns::Auto);
-        assert_eq!(automatic.visible(1.0).columns, [0, 1, 2, 3, 4, 8, 9]);
-        assert_eq!(automatic.visible(0.55).columns, [8, 9]);
-        assert_eq!(automatic.visible(0.55).hidden, 8);
-        assert_eq!(automatic.visible(0.30).hidden, 10);
+        assert_eq!(automatic.visible().columns, [0, 1, 2, 3, 4, 8, 9]);
+        assert_eq!(automatic.visible().hidden, 3);
+        assert_eq!(CardRows::new(&table, Columns::Names).visible().hidden, 10);
         assert_eq!(
-            CardRows::new(&table, Columns::Names).visible(1.0).hidden,
-            10
+            CardRows::new(&table, Columns::All).visible().columns,
+            (0..10).collect::<Vec<_>>()
         );
         assert_eq!(
-            CardRows::new(&table, Columns::All).visible(1.0).columns,
-            (0..10).collect::<Vec<_>>()
+            CardRows::new(&table, Columns::Keys).visible().columns,
+            [8, 9]
         );
     }
 

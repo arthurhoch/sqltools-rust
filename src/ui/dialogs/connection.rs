@@ -1,4 +1,5 @@
 mod layout;
+pub(super) mod transfer;
 
 use std::{
     sync::mpsc::{self, Receiver, TryRecvError},
@@ -11,7 +12,9 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::oracle::{Credentials, Profile, Target, Task};
 
 use super::super::{App, Confirm};
-use layout::{DialogLayout, form, password_id, profile_table, text_field};
+use layout::{
+    DialogLayout, ProfileList, form, password_id, profile_actions, profile_table, text_field,
+};
 
 const PASSWORD_SERVICE: &str = "net.sqltools.sqltools-rust.oracle";
 
@@ -24,6 +27,7 @@ pub(in crate::ui) struct ConnectDialog {
     reconnect_profile: Option<String>,
     reconnecting_profile: bool,
     selected: Option<String>,
+    profiles: ProfileList,
     profile: Profile,
     password: Zeroizing<String>,
     revealed: Option<Zeroizing<String>>,
@@ -50,6 +54,7 @@ impl Default for ConnectDialog {
             reconnect_profile: None,
             reconnecting_profile: false,
             selected: None,
+            profiles: ProfileList::default(),
             port: profile.port.to_string(),
             direct_database: profile.database.clone(),
             profile,
@@ -157,6 +162,8 @@ enum Click {
     Close,
     New,
     Import,
+    Export,
+    Filters,
     Reveal,
     CopyPassword,
     CopySqlPlus,
@@ -384,11 +391,12 @@ impl App {
                         ui.add_enabled_ui(!busy, |ui| {
                             chosen = profile_table(
                                 ui,
-                                body,
-                                layout,
+                                layout.profile_area(body),
                                 &self.preferences.profiles,
                                 &self.preferences.profile_activity,
                                 self.connect.selected.as_deref(),
+                                self.job.is_none(),
+                                &mut self.connect.profiles,
                             );
                             action = form(
                                 ui,
@@ -399,6 +407,19 @@ impl App {
                                 self.job.is_none(),
                                 allow_busy_login,
                             );
+                            action = profile_actions(
+                                ui,
+                                body,
+                                layout,
+                                self.connect.selected.is_some()
+                                    && self
+                                        .connect
+                                        .candidate()
+                                        .is_some_and(|profile| !profile.name.is_empty()),
+                                !self.preferences.profiles.is_empty(),
+                                self.connect.profiles.show_filters,
+                            )
+                            .or(action);
                         });
                         if ui.rect_contains_pointer(layout.profile_area(body)) {
                             ui.set_cursor_icon(egui::CursorIcon::Default);
@@ -437,9 +458,9 @@ impl App {
             self.cancel_script_connection();
             return;
         }
-        if let Some((index, connect)) = chosen {
+        if let Some((index, row_action)) = chosen {
             let profile = &self.preferences.profiles[index];
-            if connect || self.connect.selected.as_deref() != Some(&profile.name) {
+            if row_action.is_some() || self.connect.selected.as_deref() != Some(&profile.name) {
                 self.connect.select(
                     profile,
                     self.preferences
@@ -447,8 +468,10 @@ impl App {
                         .contains_key(&profile.name),
                 );
             }
-            if connect && (self.job.is_none() || allow_busy_login) {
-                action = Some(Click::Connect);
+            match row_action {
+                Some(Click::Connect) if self.job.is_some() && !allow_busy_login => {}
+                Some(click) => action = Some(click),
+                None => {}
             }
         }
         match action {
@@ -460,6 +483,10 @@ impl App {
                 .connect
                 .new_profile(self.preferences.settings.remember_connection_passwords),
             Some(Click::Import) => self.import_profiles(),
+            Some(Click::Export) => self.export_profiles(),
+            Some(Click::Filters) => {
+                self.connect.profiles.show_filters = !self.connect.profiles.show_filters
+            }
             Some(Click::Delete) => {
                 self.connect.nested_return_focus = context.memory(|memory| memory.focused());
                 self.connect.delete = true;
@@ -1242,6 +1269,13 @@ mod tests {
             for (left, right) in [(0, 1), (1, 2), (3, 4), (4, 5)] {
                 assert!(expected[left].right() < expected[right].left());
             }
+            let profile_actions = ["New", "Import…", "Save As…", "Export…"]
+                .map(|label| label_position(&direct, label));
+            assert!(
+                profile_actions
+                    .windows(2)
+                    .all(|pair| pair[0].right() < pair[1].left())
+            );
             app.connect.profile.target = Target::Tns;
             let tns = paint(&mut app);
             label_position(&tns, "TNS alias:");

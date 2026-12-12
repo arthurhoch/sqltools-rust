@@ -4,7 +4,7 @@ use eframe::egui::{
     self, Align, Color32, Context, Frame, Layout, Rect, Sense, Stroke, Ui, UiBuilder, pos2, vec2,
 };
 
-use super::{App, Document, bar_frame};
+use super::{App, Document, bar_frame, theme::SmallIcon};
 use crate::workspace::Settings;
 
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
@@ -16,7 +16,7 @@ pub(super) enum WindowLayout {
     Vertical,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum WindowSwitch {
     Last,
     Next,
@@ -249,7 +249,7 @@ fn worksheet_window(
                     if ui.small_button("−").on_hover_text("Minimize").clicked() {
                         response.command = Some(WindowCommand::Minimize);
                     }
-                    if ui.small_button("□").on_hover_text("Maximize").clicked() {
+                    if SmallIcon::Maximize.button(ui, true) {
                         response.command = Some(WindowCommand::Maximize);
                     }
                     if ui

@@ -14,14 +14,16 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  security:
+    uses: ./.github/workflows/security.yml
+
   build:
+    needs: security
     uses: ./.github/workflows/build.yml
 
   oracle:
+    needs: security
     uses: ./.github/workflows/oracle.yml
-
-  security:
-    uses: ./.github/workflows/security.yml
 
   passed:
     name: CI passed
@@ -30,7 +32,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - env:
+      - name: Verify checks for ${{ github.sha }}
+        env:
           BUILD: ${{ needs.build.result }}
           ORACLE: ${{ needs.oracle.result }}
           SECURITY: ${{ needs.security.result }}

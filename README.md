@@ -30,6 +30,8 @@ The **Oracle connection deadline** in **Tools → Settings** covers DNS, login, 
 
 Before the first statement of a run, the worksheet checks a session that has been idle for five seconds without an open transaction or an unconfirmed write. If the connection no longer answers, it opens a new session with the last login, confirms the current schema, and runs the pending statements once. The **idle session check timeout** in **Tools → Settings** bounds that check. It defaults to 750 ms and applies to the next run. Raise it on a high-latency network so that a healthy session is not replaced.
 
+In **Connect**, use **Export…** to save your connection profiles as JSON. Use **Import…** to read that file or a classic SQLTools connections XML file. An identical connection is skipped. If the tag matches a connection with different settings, SQLTools adds a numbered suffix to the imported tag. Passwords stay in the system credential store. Any TNS or wallet paths must exist on the destination computer.
+
 | Shortcut | Action |
 | --- | --- |
 | **F10** or **Ctrl+Enter** | Execute the statement at the cursor |
@@ -48,7 +50,13 @@ A text or column selection limits what is executed. Put a slash on its own line 
 
 Use **File → Workspace** to open or save classic `.oe-workspace` files. **Snapshot → Quick Save** writes a dated `.oe-snapshot` with the current tabs and edits. Use the **Grid** menu to copy or export query data. The object browser shows metadata, dependencies, source, and compiler errors, and can open Oracle-generated DDL in a new worksheet.
 
-**View → Open Files** (**Alt+9**) lists worksheets by name. Its context menu can save, close, or copy the location of each worksheet. Use **Window** to cascade or tile worksheets and **Ctrl+Tab** to return to the previous worksheet. In a focused query result, **Ctrl+F** (**Cmd+F** on macOS) searches loaded rows, and **F3** and **Shift+F3** move between matches. Open a column heading's menu to sort the result.
+While Oracle generates object DDL, SQLTools gives the metadata request at least 90 seconds. It restores the connection's configured call timeout before reading the returned CLOB.
+
+**View → Open Files** (**Alt+9**) shows worksheet names, modification marks, and their locations. Its context menu can save or close worksheets, show a file in the system file manager, or copy its location. Double-click a side panel's heading or choose **Floating** to open it in a separate window. Use **Dock** to bring it back. A floating panel's View command or shortcut shows or hides its window. Use **Window** to cascade or tile worksheets and **Ctrl+Tab** to return to the previous worksheet. In a focused query result, **Ctrl+F** (**Cmd+F** on macOS) searches loaded rows, and **F3** and **Shift+F3** move between matches. Open a column heading's menu to sort the result.
+
+Use the close button on the active worksheet tab or middle-click any worksheet tab. Right-click a tab for file commands and **File Settings**, including the encoding and line endings used when saving. **Ctrl** and right-click a tab to list the open worksheets.
+
+Right-click a side panel's tab or heading for **Floating**, **Docking**, **Auto Hide**, **Hide**, and commands specific to that panel. An auto-hidden panel opens from its tab on the left edge and collapses when you click elsewhere. Reopen a hidden panel from **View** or the **Panels** submenu.
 
 Use **Copy As…** in the Query pane (**Ctrl+Shift+C**, or **Cmd+Shift+C** on macOS) to copy selected cells or all fetched rows when there is no selection. Choose JSON, CSV, tab-delimited text, HTML, XML, or SQL and select which metadata to include. SQLTools suggests the table name for a query against a single named source. The table name is editable. JSON includes metadata and rows in separate fields. CSV and tab-delimited output put optional table and query information in leading records.
 
@@ -58,7 +66,7 @@ Double-click an object in Object List to open its dictionary properties, or use 
 
 Use **Tools → Schema Diagram** to view tables and their foreign-key relationships for the schema selected in **Object List**. Select tables in the diagram sidebar to rearrange the view automatically. Drag the canvas to pan, scroll to zoom, or use **Fit** to frame the selection. Use **Locate** to center a table and read its comments and column details. Click a table or column in the diagram to open the same details. The diagram uses a separate read-only connection to load metadata and keeps the selection and layout in memory until you close the window.
 
-Use the toolbar to choose automatic column previews, all columns, key columns, or table names. At lower zoom levels, cards condense to a key preview and a count of hidden columns. Right-click a table to expand its columns, show or hide its direct neighbors, or focus the view on that table and its neighbors.
+Use the toolbar to choose automatic column previews, all columns, key columns, or table names. Zoom keeps the chosen set of columns. Double-click a table on the canvas to enlarge it and show all its columns. Right-click a table on the canvas or in the sidebar for its column, visibility, and relationship actions.
 
 Connectors follow foreign keys to their referenced columns and show cardinality at both ends. In dense diagrams, select or hover a table to see its incoming and outgoing links. The **Relationships** tab includes hidden neighbors. Select a neighbor to reveal and locate it, or select **FK** to read the constraint name and its column mappings.
 

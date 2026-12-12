@@ -9,8 +9,11 @@ updates:
       timezone: America/Sao_Paulo
     open-pull-requests-limit: 5
     groups:
+      egui:
+        patterns: ["eframe", "egui*", "epaint*", "ecolor", "emath"]
       rust-dependencies:
-        update-types: [minor, patch]
+        patterns: ["*"]
+        update-types: [patch]
     commit-message:
       prefix: deps
   - package-ecosystem: github-actions

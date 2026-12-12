@@ -15,13 +15,13 @@ use super::App;
 
 const MAX_OUTPUT_BYTES: u64 = 2 * 1024 * 1024;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Repository {
     Git,
     Svn,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Operation {
     Status,
     Diff,

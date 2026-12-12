@@ -31,6 +31,15 @@ pub(super) fn load_keymap(source: &str) -> Result<(Keymap, bool), super::keymap:
 }
 
 impl App {
+    pub(super) fn custom_shortcut_label(&self, action: Action) -> Option<&str> {
+        self.keymap
+            .as_ref()?
+            .entries()
+            .iter()
+            .find(|entry| entry.shortcut.is_some() && command(&entry.command) == Some(action))
+            .map(|entry| entry.shortcut_label.as_str())
+    }
+
     pub(super) fn keyboard_menu(&mut self, ui: &mut Ui) {
         ui.menu_button("Keyboard Shortcuts", |ui| {
             for (title, source) in [
@@ -198,16 +207,16 @@ fn command(name: &str) -> Option<Action> {
         "Edit.ColumnCenterJustify" => Editor(Edit::AlignColumnCenter),
         "Edit.ColumnRightJustify" => Editor(Edit::AlignColumnRight),
         "Edit.StreamSelection" => Editor(Edit::StreamMode),
-        "Edit.ColumnSelection" | "Edit.ToggleSelectionMode" => Editor(Edit::ToggleColumnMode),
+        "Edit.ColumnSelection" => Editor(Edit::ColumnMode),
+        "Edit.ToggleSelectionMode" => Editor(Edit::ToggleColumnMode),
         "Edit.LineNumbers" => Action::ToggleDisplay(DisplayOption::LineNumbers),
         "Edit.Ruler" => Action::ToggleDisplay(DisplayOption::Ruler),
         "Edit.ColumnMarkers" => Action::ToggleDisplay(DisplayOption::ColumnMarkers),
         "Edit.SyntaxGutter" => Action::ToggleDisplay(DisplayOption::SyntaxGutter),
         "Edit.IndentGuide" => Action::ToggleDisplay(DisplayOption::IndentGuides),
         "Edit.VisibleSpaces" => Action::ToggleDisplay(DisplayOption::VisibleSpaces),
-        "Edit.FileSettings" | "Edit.PermanentSettings" | "Tools.SessionDdlGridSettings" => {
-            Action::Settings
-        }
+        "Edit.FileSettings" => Action::FileSettings,
+        "Edit.PermanentSettings" | "Tools.SessionDdlGridSettings" => Action::Settings,
         "View.FilePanel" => Action::ShowSide(SideTab::Files),
         "View.ObjectTree" | "View.ObjectTreeSetFocus" => Action::ShowSide(SideTab::Viewer),
         "View.Properties" => Action::ShowSide(SideTab::Properties),

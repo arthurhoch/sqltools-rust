@@ -4,6 +4,7 @@ mod columns;
 mod folding;
 mod pairs;
 mod split_lines;
+mod tabs;
 mod text_ops;
 
 pub(super) use clipboard::ClipboardRing;
@@ -34,7 +35,15 @@ use text_ops::{
 
 pub(super) const TAB_WIDTH: usize = TAB_SIZE;
 
-#[derive(Clone, Copy)]
+pub(super) const FILE_ENCODINGS: &[(crate::workspace::Encoding, &str)] = &[
+    (crate::workspace::Encoding::Utf8, "UTF-8"),
+    (crate::workspace::Encoding::Utf8Bom, "UTF-8 with BOM"),
+    (crate::workspace::Encoding::Utf16Le, "UTF-16 LE with BOM"),
+    (crate::workspace::Encoding::Utf16Be, "UTF-16 BE with BOM"),
+    (crate::workspace::Encoding::Windows1252, "Windows-1252"),
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum DisplayOption {
     LineNumbers,
     Ruler,
@@ -66,7 +75,7 @@ impl DisplayOption {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum EditorCommand {
     SelectWord,
     SelectLine,
@@ -79,6 +88,7 @@ pub(super) enum EditorCommand {
     FindMatch,
     SelectMatch,
     StreamMode,
+    ColumnMode,
     ToggleColumnMode,
     Indent,
     Unindent,
@@ -499,7 +509,7 @@ impl Editor {
                     output.response.request_focus();
                     changed = true;
                 }
-                editor_context(output.response.response, ui);
+                editor_context(output.response.response, id, self.pane);
             });
         });
         self.scroll_offset = scroll.state.clamped_offset().y;
@@ -814,17 +824,40 @@ pub(super) fn consume_exact_key(
     input.events.len() != count
 }
 
-fn editor_context(response: Response, ui: &Ui) {
+fn editor_context(response: Response, document: u64, pane: Pane) {
     response.context_menu(|menu| {
-        for (title, command) in [
-            ("Cut", ViewportCommand::RequestCut),
-            ("Copy", ViewportCommand::RequestCopy),
-            ("Paste", ViewportCommand::RequestPaste),
-        ] {
-            if menu.button(title).clicked() {
-                response.request_focus();
-                ui.ctx().send_viewport_cmd(command);
-                menu.close();
+        for (group, entries) in [
+            &[("Undo", Action::Undo), ("Redo", Action::Redo)][..],
+            &[
+                ("Cut", Action::Cut),
+                ("Copy", Action::Copy),
+                ("Paste", Action::Paste),
+            ],
+            &[("Select All", Action::Editor(EditorCommand::SelectAll))],
+            &[
+                ("Find / Replace…", Action::Find),
+                ("Format SQL", Action::Format),
+                ("File Settings…", Action::FileSettings),
+            ],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if group > 0 {
+                menu.separator();
+            }
+            for &(title, action) in entries {
+                if menu.button(title).clicked() {
+                    response.request_focus();
+                    menu.ctx().data_mut(|data| {
+                        data.insert_temp(
+                            Id::unique("worksheet-context-action"),
+                            Some((document, pane, action)),
+                        );
+                    });
+                    menu.ctx().request_repaint();
+                    menu.close();
+                }
             }
         }
     });
@@ -909,11 +942,10 @@ fn highlight(text: &str, size: f32, dark: bool) -> LayoutJob {
         {
             previous.byte_range.end = ByteIndex(token.bytes.end);
         } else {
-            job.sections.push(LayoutSection {
-                leading_space: 0.0,
-                byte_range: ByteIndex(token.bytes.start)..ByteIndex(token.bytes.end),
+            job.sections.push(LayoutSection::new(
+                ByteIndex(token.bytes.start)..ByteIndex(token.bytes.end),
                 format,
-            });
+            ));
         }
     }
     if text.as_bytes().contains(&b'\t') {
@@ -942,11 +974,8 @@ fn layout_tabs(job: &mut LayoutJob) {
                     let next_column = next_tab_stop(column);
                     let mut format = section.format.clone();
                     format.font_id.family = tab_fonts()[next_column - column - 1].clone();
-                    job.sections.push(LayoutSection {
-                        byte_range: ByteIndex(at)..ByteIndex(at + 1),
-                        format,
-                        leading_space: 0.0,
-                    });
+                    job.sections
+                        .push(LayoutSection::new(ByteIndex(at)..ByteIndex(at + 1), format));
                     column = next_column;
                     start = at + 1;
                 }
@@ -963,86 +992,32 @@ fn layout_tabs(job: &mut LayoutJob) {
 }
 
 impl App {
+    pub(super) fn apply_editor_context(&mut self, context: &Context) {
+        let pending = context.data_mut(|data| {
+            data.remove_temp::<Option<(u64, Pane, Action)>>(Id::unique("worksheet-context-action"))
+                .flatten()
+        });
+        let Some((id, pane, action)) = pending else {
+            return;
+        };
+        let Some(index) = self.documents.iter().position(|document| document.id == id) else {
+            return;
+        };
+        self.activate_document(index);
+        let document = self.document_mut();
+        if document.editor.pane != pane {
+            let Some(split) = document.split_editor.as_mut() else {
+                return;
+            };
+            std::mem::swap(&mut document.editor, split);
+        }
+        document.focus_editor(context);
+        self.action(action, context);
+    }
+
     pub(super) fn editor_panel(&mut self, ui: &mut Ui) {
         let first_output = ui.ctx().output(|output| output.commands.len());
-        let mut close = None;
-        let mut file_action = None;
-        bar_frame(ui, 4, 3).show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            egui::ScrollArea::horizontal()
-                .id_salt("worksheet-tabs-scroll")
-                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let mut active = self.active;
-                        for (index, document) in self.documents.iter().enumerate() {
-                            let title = if document.sheet.modified {
-                                format!("{} *", document.name())
-                            } else {
-                                document.name().to_string()
-                            };
-                            ui.push_id(document.id, |ui| {
-                                let response = if ui.visuals().dark_mode {
-                                    ui.selectable_label(active == index, title)
-                                } else {
-                                    let fill = if active == index {
-                                        Color32::from_rgb(202, 218, 182)
-                                    } else {
-                                        Color32::from_rgb(220, 226, 237)
-                                    };
-                                    ui.add(
-                                        egui::Button::new(title)
-                                            .fill(fill)
-                                            .stroke(Stroke::new(1.0, Color32::from_gray(159))),
-                                    )
-                                };
-                                if response.clicked() || response.secondary_clicked() {
-                                    active = index;
-                                }
-                                if response.middle_clicked()
-                                    || ui
-                                        .small_button("×")
-                                        .on_hover_text("Close worksheet")
-                                        .clicked()
-                                {
-                                    close = Some(index);
-                                }
-                                response.context_menu(|ui| {
-                                    if let Some(action) = super::open_files::file_menu(
-                                        ui,
-                                        document,
-                                        self.documents.len() > 1,
-                                        &self.preferences.settings,
-                                    ) {
-                                        file_action = Some((index, action));
-                                    }
-                                });
-                                if let Some(path) = &document.sheet.path {
-                                    response.on_hover_text(path.display().to_string());
-                                }
-                            });
-                        }
-                        if self.active != active {
-                            self.activate_document(active);
-                            self.document().focus_editor(ui.ctx());
-                        }
-                        ui.separator();
-                        if ui
-                            .small_button("+")
-                            .on_hover_text("New worksheet")
-                            .clicked()
-                        {
-                            self.new_document(String::new(), None);
-                        }
-                    });
-                });
-        });
-        if let Some((index, action)) = file_action {
-            self.activate_document(index);
-            self.action(action, &ui.ctx().clone());
-        } else if let Some(index) = close {
-            self.ask_close(index);
-        }
+        self.worksheet_tabs(ui);
 
         let mut complete = None;
         let document = self.document();
@@ -1087,47 +1062,168 @@ impl App {
     }
 
     pub(super) fn edit_menu(&mut self, ui: &mut Ui, context: &Context) {
+        use EditorCommand as Command;
         self.menu_entries(
             ui,
             context,
-            &[
-                ("Undo", Action::Undo),
-                ("Redo", Action::Redo),
-                ("Cut", Action::Cut),
-                ("Copy", Action::Copy),
-                ("Paste", Action::Paste),
-                ("Paste from Clipboard Ring", Action::PasteRing),
-                ("Cut Bookmarked Lines", Action::CutBookmarks),
-                ("Copy Bookmarked Lines", Action::CopyBookmarks),
-                ("Delete Bookmarked Lines", Action::DeleteBookmarks),
-                ("Delete Line", Action::Editor(EditorCommand::DeleteLine)),
-                ("Select Word", Action::Editor(EditorCommand::SelectWord)),
-                ("Select Line", Action::Editor(EditorCommand::SelectLine)),
-                ("Select All", Action::Editor(EditorCommand::SelectAll)),
-                ("Scroll Up", Action::Editor(EditorCommand::ScrollUp)),
-                (
-                    "Scroll to Center",
-                    Action::Editor(EditorCommand::ScrollCenter),
-                ),
-                ("Scroll Down", Action::Editor(EditorCommand::ScrollDown)),
-                ("Open File Under Cursor", Action::OpenUnderCursor),
-                ("Duplicate Line or Selection", Action::Duplicate),
-                ("Find / Replace…", Action::Find),
-            ],
+            &[("Undo", Action::Undo), ("Redo", Action::Redo)],
         );
-    }
-
-    pub(super) fn text_format_menu(&mut self, ui: &mut Ui, context: &Context) {
-        use EditorCommand as Command;
-
         ui.separator();
         self.menu_entries(
             ui,
             context,
             &[
-                ("Sort Lines", Action::Editor(Command::SortLines)),
-                ("Indent", Action::Editor(Command::Indent)),
-                ("Unindent", Action::Editor(Command::Unindent)),
+                ("Cut", Action::Cut),
+                ("Copy", Action::Copy),
+                ("Paste", Action::Paste),
+            ],
+        );
+        ui.separator();
+        self.menu_entries(
+            ui,
+            context,
+            &[
+                ("Cut Bookmarked Lines", Action::CutBookmarks),
+                ("Copy Bookmarked Lines", Action::CopyBookmarks),
+                ("Duplicate Line or Selection", Action::Duplicate),
+                ("Paste from Clipboard Ring", Action::PasteRing),
+            ],
+        );
+        ui.separator();
+        self.menu_entries(
+            ui,
+            context,
+            &[
+                ("Delete Line", Action::Editor(Command::DeleteLine)),
+                ("Delete Bookmarked Lines", Action::DeleteBookmarks),
+            ],
+        );
+        ui.separator();
+        self.menu_entries(
+            ui,
+            context,
+            &[
+                ("Select Word", Action::Editor(Command::SelectWord)),
+                ("Select Line", Action::Editor(Command::SelectLine)),
+                ("Select All", Action::Editor(Command::SelectAll)),
+            ],
+        );
+        ui.separator();
+        self.menu_entries(
+            ui,
+            context,
+            &[
+                ("Scroll Up", Action::Editor(Command::ScrollUp)),
+                ("Scroll to Center", Action::Editor(Command::ScrollCenter)),
+                ("Scroll Down", Action::Editor(Command::ScrollDown)),
+                ("Find / Replace…", Action::Find),
+            ],
+        );
+    }
+
+    pub(super) fn text_menu(&mut self, ui: &mut Ui, context: &Context) {
+        use EditorCommand as Command;
+        self.menu_entries(
+            ui,
+            context,
+            &[
+                ("Stream Selection", Action::Editor(Command::StreamMode)),
+                ("Column Selection", Action::Editor(Command::ColumnMode)),
+                (
+                    "Toggle Selection Mode",
+                    Action::Editor(Command::ToggleColumnMode),
+                ),
+            ],
+        );
+        ui.separator();
+        self.menu_entries(
+            ui,
+            context,
+            &[
+                ("Indent Selection", Action::Editor(Command::Indent)),
+                ("Unindent Selection", Action::Editor(Command::Unindent)),
+            ],
+        );
+        ui.separator();
+        self.menu_entries(
+            ui,
+            context,
+            &[
+                ("Untabify Selection", Action::Editor(Command::Untabify)),
+                ("Tabify Selection (All)", Action::Editor(Command::TabifyAll)),
+                (
+                    "Tabify Selection (Leading)",
+                    Action::Editor(Command::TabifyLeading),
+                ),
+            ],
+        );
+        ui.separator();
+        self.menu_entries(
+            ui,
+            context,
+            &[
+                (
+                    "Normalize Keywords",
+                    Action::Editor(Command::NormalizeKeywords),
+                ),
+                ("Lowercase", Action::Lower),
+                ("Uppercase", Action::Upper),
+                ("Capitalize", Action::Editor(Command::Capitalize)),
+                ("Invert Case", Action::Editor(Command::InvertCase)),
+            ],
+        );
+        ui.separator();
+        self.menu_entries(
+            ui,
+            context,
+            &[
+                ("Comment / Uncomment", Action::Comment),
+                ("Expand Template", Action::Complete),
+                ("Datetime Stamp", Action::Editor(Command::InsertTimestamp)),
+                ("Open File Under Cursor", Action::OpenUnderCursor),
+            ],
+        );
+        self.template_menu(ui);
+        ui.separator();
+        for (option, label) in DisplayOption::ITEMS {
+            let checked = *option.setting(&mut self.preferences.settings);
+            self.menu_toggle(ui, context, label, Action::ToggleDisplay(option), checked);
+        }
+    }
+
+    pub(super) fn text_format_menu(&mut self, ui: &mut Ui, context: &Context) {
+        use EditorCommand as Command;
+        self.menu_entries(
+            ui,
+            context,
+            &[("Sort Lines", Action::Editor(Command::SortLines))],
+        );
+        ui.separator();
+        self.menu_entries(
+            ui,
+            context,
+            &[
+                ("Insert/Fill Columns…", Action::Editor(Command::FillColumn)),
+                ("Insert Number…", Action::Editor(Command::NumberColumn)),
+                (
+                    "Column Left Justify",
+                    Action::Editor(Command::AlignColumnLeft),
+                ),
+                (
+                    "Column Center Justify",
+                    Action::Editor(Command::AlignColumnCenter),
+                ),
+                (
+                    "Column Right Justify",
+                    Action::Editor(Command::AlignColumnRight),
+                ),
+            ],
+        );
+        ui.separator();
+        self.menu_entries(
+            ui,
+            context,
+            &[
                 ("Join Lines", Action::Editor(Command::JoinLines)),
                 ("Split Lines…", Action::Editor(Command::SplitLine)),
                 (
@@ -1138,6 +1234,13 @@ impl App {
                     "Remove Excessive Blank Lines",
                     Action::Editor(Command::RemoveExcessBlankLines),
                 ),
+            ],
+        );
+        ui.separator();
+        self.menu_entries(
+            ui,
+            context,
+            &[
                 ("Trim Leading Spaces", Action::Editor(Command::TrimLeading)),
                 ("Trim Excessive Spaces", Action::Editor(Command::TrimExcess)),
                 (
@@ -1145,62 +1248,6 @@ impl App {
                     Action::Editor(Command::TrimTrailing),
                 ),
             ],
-        );
-        ui.menu_button("Tabs", |ui| {
-            self.menu_entries(
-                ui,
-                context,
-                &[
-                    ("Untabify Selection", Action::Editor(Command::Untabify)),
-                    ("Tabify All Spaces", Action::Editor(Command::TabifyAll)),
-                    (
-                        "Tabify Leading Spaces",
-                        Action::Editor(Command::TabifyLeading),
-                    ),
-                ],
-            )
-        });
-        ui.menu_button("Case", |ui| {
-            self.menu_entries(
-                ui,
-                context,
-                &[
-                    ("Lowercase", Action::Lower),
-                    ("Uppercase", Action::Upper),
-                    ("Capitalize", Action::Editor(Command::Capitalize)),
-                    ("Invert Case", Action::Editor(Command::InvertCase)),
-                    (
-                        "Normalize Keywords",
-                        Action::Editor(Command::NormalizeKeywords),
-                    ),
-                ],
-            )
-        });
-        ui.menu_button("Column", |ui| {
-            self.menu_entries(
-                ui,
-                context,
-                &[
-                    (
-                        "Column Selection    Ctrl+Shift+F8",
-                        Action::Editor(Command::ToggleColumnMode),
-                    ),
-                    (
-                        "Stream Selection    F8",
-                        Action::Editor(Command::StreamMode),
-                    ),
-                    ("Insert/Fill Columns…", Action::Editor(Command::FillColumn)),
-                    ("Insert Number…", Action::Editor(Command::NumberColumn)),
-                    ("Left Justify", Action::Editor(Command::AlignColumnLeft)),
-                    ("Center Justify", Action::Editor(Command::AlignColumnCenter)),
-                    ("Right Justify", Action::Editor(Command::AlignColumnRight)),
-                ],
-            )
-        });
-        self.menu_entries(
-            ui,
-            context,
-            &[("Datetime Stamp", Action::Editor(Command::InsertTimestamp))],
         );
     }
 
@@ -1243,6 +1290,11 @@ impl App {
             Command::ExpandFolds => editor.folds.expand_all(),
             Command::StreamMode => {
                 editor.columns = None;
+            }
+            Command::ColumnMode => {
+                if editor.columns.is_none() {
+                    editor.start_columns(text);
+                }
             }
             Command::ToggleColumnMode => {
                 if editor.columns.take().is_none() {
@@ -1336,25 +1388,20 @@ impl App {
     }
 
     pub(super) fn encoding_menu(&mut self, ui: &mut Ui) {
-        use crate::workspace::Encoding;
-        ui.menu_button("File Encoding", |ui| {
-            for (label, encoding) in [
-                ("UTF-8", Encoding::Utf8),
-                ("UTF-8 with BOM", Encoding::Utf8Bom),
-                ("UTF-16 LE with BOM", Encoding::Utf16Le),
-                ("UTF-16 BE with BOM", Encoding::Utf16Be),
-                ("Windows-1252", Encoding::Windows1252),
-            ] {
-                if ui
-                    .selectable_value(&mut self.document_mut().sheet.encoding, encoding, label)
-                    .changed()
-                {
-                    self.document_mut().sheet.modified = true;
-                    self.dirty_snapshot = true;
-                    ui.close();
-                }
+        ui.menu_button("Convert to Encoding", |ui| self.encoding_choices(ui));
+    }
+
+    pub(super) fn encoding_choices(&mut self, ui: &mut Ui) {
+        for &(encoding, label) in FILE_ENCODINGS {
+            if ui
+                .selectable_value(&mut self.document_mut().sheet.encoding, encoding, label)
+                .changed()
+            {
+                self.document_mut().sheet.modified = true;
+                self.dirty_snapshot = true;
+                ui.close();
             }
-        });
+        }
     }
 
     pub(super) fn template_menu(&mut self, ui: &mut Ui) {

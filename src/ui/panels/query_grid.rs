@@ -11,6 +11,7 @@ use eframe::egui::{
 };
 
 use crate::oracle::{Cell, Grid, GridArea, GridFormat, GridOutput, GridView};
+use crate::ui::theme::paint_sort_indicator;
 
 use super::{GridDrop, grid_font};
 use rows::{SortColumn, SortedRows};
@@ -635,20 +636,27 @@ pub(super) fn show(
                     header_origin.y + HEADER_HEIGHT,
                 ),
             );
-            let mut name = view.header(column);
-            if !view.transposed {
-                annotate_sort(&mut name, state, column);
-            }
+            let name = view.header(column);
+            let descending = if view.transposed {
+                None
+            } else {
+                sort_descending(state, column)
+            };
             let selected_here = selected.columns.contains(&column)
                 && (!view.transposed || state.selection.includes_record(column));
-            paint_header(ui, rect, &name, false, selected_here);
+            paint_header(ui, rect, &name, false, selected_here, descending);
             let hit = ui.interact(
                 rect.shrink2(vec2(3.0, 0.0)),
                 id.with(("column", column)),
                 Sense::click_and_drag(),
             );
             hit.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::Role::ColumnHeader, true, name.as_ref())
+                let label = match descending {
+                    Some(false) => format!("{name}, sorted ascending").into(),
+                    Some(true) => format!("{name}, sorted descending").into(),
+                    None => name.clone(),
+                };
+                egui::WidgetInfo::labeled(egui::Role::ColumnHeader, true, label.as_ref())
             });
             let area = GridArea {
                 rows: 0..rows,
@@ -703,13 +711,15 @@ pub(super) fn show(
             let left = header_origin.x;
             let y = origin.y + HEADER_HEIGHT + row as f32 * ROW_HEIGHT;
             let rect = Rect::from_min_size(pos2(left, y), vec2(row_label_width, ROW_HEIGHT));
-            let mut name = view.row_label(row);
-            if view.transposed {
-                annotate_sort(&mut name, state, row);
-            }
+            let name = view.row_label(row);
+            let descending = if view.transposed {
+                sort_descending(state, row)
+            } else {
+                None
+            };
             let selected_here = selected.rows.contains(&row)
                 && (view.transposed || state.selection.includes_record(row));
-            paint_header(ui, rect, &name, !view.transposed, selected_here);
+            paint_header(ui, rect, &name, !view.transposed, selected_here, descending);
             let hit = ui.interact(rect, id.with(("row", row)), Sense::click_and_drag());
             let area = GridArea {
                 rows: row..row + 1,
@@ -742,6 +752,7 @@ pub(super) fn show(
             if view.transposed { "Column" } else { "" },
             false,
             false,
+            None,
         );
         let hit = ui
             .interact(corner, id.with("corner"), Sense::click_and_drag())
@@ -785,13 +796,12 @@ fn select_header(
     state.selection_explicit = true;
 }
 
-fn annotate_sort(name: &mut std::borrow::Cow<'_, str>, state: &GridState, column: usize) {
-    if let Some(rows) = &state.sorted_rows
-        && rows.sort.column == column
-    {
-        name.to_mut()
-            .push_str(if rows.sort.descending { " ▼" } else { " ▲" });
-    }
+fn sort_descending(state: &GridState, column: usize) -> Option<bool> {
+    state
+        .sorted_rows
+        .as_ref()
+        .filter(|rows| rows.sort.column == column)
+        .map(|rows| rows.sort.descending)
 }
 
 fn sort_menu(
@@ -876,7 +886,14 @@ fn paint_cell(
     painter.text(position, align, preview(cell), grid_font(), color);
 }
 
-fn paint_header(ui: &Ui, rect: Rect, text: &str, right_aligned: bool, selected: bool) {
+fn paint_header(
+    ui: &Ui,
+    rect: Rect,
+    text: &str,
+    right_aligned: bool,
+    selected: bool,
+    descending: Option<bool>,
+) {
     let visuals = ui.visuals();
     let stroke = Stroke::new(1.0, visuals.widgets.noninteractive.bg_stroke.color);
     let bg = if selected {
@@ -894,9 +911,19 @@ fn paint_header(ui: &Ui, rect: Rect, text: &str, right_aligned: bool, selected: 
     } else {
         (rect.left_center() + vec2(5.0, 0.0), Align2::LEFT_CENTER)
     };
-    ui.painter()
-        .with_clip_rect(rect.shrink2(vec2(3.0, 0.0)))
-        .text(pos, align, text, grid_font(), visuals.text_color());
+    let mut text_rect = rect.shrink2(vec2(3.0, 0.0));
+    if let Some(descending) = descending {
+        let center = rect.right_center() - vec2(10.0, 0.0);
+        paint_sort_indicator(ui.painter(), center, descending, visuals.text_color());
+        text_rect.max.x = center.x - 6.0;
+    }
+    ui.painter().with_clip_rect(text_rect).text(
+        pos,
+        align,
+        text,
+        grid_font(),
+        visuals.text_color(),
+    );
 }
 
 fn preview(cell: &Cell) -> &str {
@@ -1054,7 +1081,6 @@ fn handle_cell(
             state.open_search();
             ui.close();
         }
-        headers_menu(ui, view, || state.selected_headers(view));
     });
 }
 
@@ -1144,8 +1170,17 @@ pub(super) fn output_menu(
         request = Some(menu(ui, Transfer::Copy, Scope::Columns));
         ui.close();
     }
+    if ui
+        .add_enabled(has_data, egui::Button::new("Copy All"))
+        .clicked()
+    {
+        request = Some(menu(ui, Transfer::Copy, Scope::All));
+        ui.close();
+    }
+    ui.separator();
+    headers_menu(ui, view, || state.selected_headers(view));
+    ui.separator();
     for (label, operation, scope) in [
-        ("Copy All", Transfer::Copy, Scope::All),
         ("Open in Editor", Transfer::Open, Scope::Selection),
         ("Export…", Transfer::Export, Scope::Selection),
     ] {

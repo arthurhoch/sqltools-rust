@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 
 use eframe::egui::{self, Align, Rect, Ui, UiBuilder, pos2, vec2};
 
@@ -6,6 +6,8 @@ use crate::{
     oracle::{Profile, Role, Target},
     workspace::ProfileActivity,
 };
+
+use crate::ui::theme::paint_sort_indicator;
 
 use super::{Click, ConnectDialog};
 
@@ -46,22 +48,135 @@ impl DialogLayout {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProfileColumn {
+    Tag,
+    User,
+    Alias,
+    Count,
+    LastUsage,
+}
+
+impl ProfileColumn {
+    const ALL: [Self; 5] = [
+        Self::Tag,
+        Self::User,
+        Self::Alias,
+        Self::Count,
+        Self::LastUsage,
+    ];
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Tag => "Tag",
+            Self::User => "User",
+            Self::Alias => "Alias",
+            Self::Count => "Count",
+            Self::LastUsage => "Last usage",
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct ProfileList {
+    sort: Option<(ProfileColumn, bool)>,
+    filters: [String; 5],
+    pub(super) show_filters: bool,
+}
+
+struct ProfileRow<'a> {
+    index: usize,
+    fields: [Cow<'a, str>; 5],
+    visits: u64,
+}
+
+impl<'a> ProfileRow<'a> {
+    fn new(index: usize, profile: &'a Profile, activity: Option<&'a ProfileActivity>) -> Self {
+        let alias = match profile.target {
+            Target::Tns if profile.database.trim_start().starts_with('(') => {
+                "TNS descriptor".into()
+            }
+            Target::Tns => profile.database.as_str().into(),
+            _ if profile.port == 1521 => format!("{} @ {}", profile.database, profile.host).into(),
+            _ => format!("{} @ {}:{}", profile.database, profile.host, profile.port).into(),
+        };
+        let visits = activity.map_or(0, |usage| usage.count);
+        let last = activity.map_or("—", |usage| {
+            usage.last_used.get(..16).unwrap_or(&usage.last_used)
+        });
+        Self {
+            index,
+            fields: [
+                profile.name.as_str().into(),
+                profile.username.as_str().into(),
+                alias,
+                visits.to_string().into(),
+                last.into(),
+            ],
+            visits,
+        }
+    }
+}
+
+impl ProfileList {
+    fn rows<'a>(
+        &self,
+        profiles: &'a [Profile],
+        activity: &'a BTreeMap<String, ProfileActivity>,
+        columns: usize,
+    ) -> Vec<ProfileRow<'a>> {
+        let filters: Vec<_> = self.filters[..columns]
+            .iter()
+            .enumerate()
+            .filter(|(_, filter)| self.show_filters && !filter.trim().is_empty())
+            .map(|(column, filter)| (column, filter.trim().to_lowercase()))
+            .collect();
+        let mut rows: Vec<_> = profiles
+            .iter()
+            .enumerate()
+            .map(|(index, profile)| ProfileRow::new(index, profile, activity.get(&profile.name)))
+            .filter(|row| {
+                filters
+                    .iter()
+                    .all(|(column, filter)| row.fields[*column].to_lowercase().contains(filter))
+            })
+            .collect();
+        if let Some((column, descending)) =
+            self.sort.filter(|(column, _)| (*column as usize) < columns)
+        {
+            if column == ProfileColumn::Count {
+                rows.sort_by_key(|row| row.visits);
+            } else {
+                rows.sort_by_cached_key(|row| row.fields[column as usize].to_lowercase());
+            }
+            if descending {
+                rows.reverse();
+            }
+        }
+        rows
+    }
+}
+
 pub(super) fn profile_table(
     ui: &mut Ui,
-    body: Rect,
-    layout: DialogLayout,
+    area: Rect,
     profiles: &[Profile],
     activity: &BTreeMap<String, ProfileActivity>,
     selected: Option<&str>,
-) -> Option<(usize, bool)> {
+    ready: bool,
+    state: &mut ProfileList,
+) -> Option<(usize, Option<Click>)> {
     use egui_extras::{Column, TableBuilder};
     const HEADER_HEIGHT: f32 = 25.0;
     const ROW_HEIGHT: f32 = 26.0;
-    let area = layout.profile_area(body);
+    let table_area = area.shrink(1.0);
+    let details = table_area.width() >= 410.0;
+    let column_count = if details { ProfileColumn::ALL.len() } else { 3 };
+    let rows = state.rows(profiles, activity, column_count);
     let focus = ui.interact(
         area,
         ui.make_persistent_id("oracle-profile-table-focus"),
-        if profiles.is_empty() {
+        if rows.is_empty() {
             egui::Sense::hover()
         } else {
             egui::Sense::focusable_noninteractive()
@@ -77,7 +192,11 @@ pub(super) fn profile_table(
                 },
             );
         });
-        ui.input_mut(|input| profile_key(input, profiles, selected))
+        let current = rows
+            .iter()
+            .position(|row| Some(row.fields[0].as_ref()) == selected);
+        ui.input_mut(|input| profile_key(input, rows.len(), current))
+            .map(|(position, action)| (position, (rows[position].index, action)))
     } else {
         None
     };
@@ -88,7 +207,6 @@ pub(super) fn profile_table(
         ui.visuals().window_stroke,
         egui::StrokeKind::Inside,
     );
-    let table_area = area.shrink(1.0);
     let mut list = ui.new_child(
         UiBuilder::new()
             .id_salt("oracle-profile-list")
@@ -97,7 +215,6 @@ pub(super) fn profile_table(
     );
     list.set_clip_rect(ui.clip_rect().intersect(table_area));
     list.spacing_mut().item_spacing = vec2(0.0, 0.0);
-    let details = table_area.width() >= 410.0;
     let width = table_area.width() - list.spacing().scroll.allocated_width();
     let (count_width, last_width) = (45.0, 104.0);
     let primary_width = if details {
@@ -105,88 +222,140 @@ pub(super) fn profile_table(
     } else {
         width
     };
-    let header = Rect::from_min_size(table_area.min, vec2(table_area.width(), HEADER_HEIGHT));
+    let header_height = HEADER_HEIGHT + if state.show_filters { 18.0 } else { 0.0 };
+    let header = Rect::from_min_size(table_area.min, vec2(table_area.width(), header_height));
     list.painter()
         .rect_filled(header, 0.0, list.visuals().faint_bg_color);
     list.painter().line_segment(
         [header.left_bottom(), header.right_bottom()],
         list.visuals().window_stroke,
     );
-    let height = table_area.height() - HEADER_HEIGHT;
+    let height = table_area.height() - header_height;
     let mut table = TableBuilder::new(&mut list)
         .id_salt("saved-profiles")
         .sense(egui::Sense::CLICK)
         .striped(true)
         .cell_layout(egui::Layout::left_to_right(Align::Center))
+        .column(Column::exact(primary_width * 0.22))
         .column(Column::exact(primary_width * 0.27))
-        .column(Column::exact(primary_width * 0.27))
-        .column(Column::remainder().clip(true))
+        .column(Column::exact(primary_width * 0.51))
         .min_scrolled_height(height)
         .max_scroll_height(height);
-    let headings = ["Tag", "User", "Destination", "Count", "Last usage"];
-    let column_count = if details { headings.len() } else { 3 };
     if details {
         table = table
             .column(Column::exact(count_width))
             .column(Column::exact(last_width));
     }
-    if let Some((index, false)) = chosen {
-        table = table.scroll_to_row(index, None);
+    if let Some((position, (_, None))) = chosen {
+        table = table.scroll_to_row(position, None);
     }
+    let mut chosen = chosen.take().map(|(_, result)| result);
     table
-        .header(HEADER_HEIGHT, |mut header| {
-            for &column in &headings[..column_count] {
+        .header(header_height, |mut header| {
+            for &column in &ProfileColumn::ALL[..column_count] {
                 header.col(|ui| {
-                    ui.add_space(8.0);
-                    ui.add(
-                        egui::Label::new(egui::RichText::new(column).strong()).selectable(false),
-                    );
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.add_space(if column == ProfileColumn::Count {
+                                3.0
+                            } else {
+                                8.0
+                            });
+                            let title = egui::RichText::new(column.title()).strong();
+                            let response = ui
+                                .add(egui::Button::new(title).frame(false).truncate())
+                                .on_hover_text(format!("Sort by {}", column.title()));
+                            if response.clicked() {
+                                state.sort = Some((column, state.sort == Some((column, false))));
+                            }
+                            if let Some((sorted, descending)) = state.sort
+                                && sorted == column
+                            {
+                                let (area, _) =
+                                    ui.allocate_exact_size(vec2(7.0, 14.0), egui::Sense::hover());
+                                paint_sort_indicator(
+                                    ui.painter(),
+                                    area.center(),
+                                    descending,
+                                    ui.visuals().text_color(),
+                                );
+                            }
+                        });
+                        if state.show_filters {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut state.filters[column as usize])
+                                    .desired_width(f32::INFINITY),
+                            )
+                            .on_hover_text(format!("Filter by {}", column.title()));
+                        }
+                    });
                 });
             }
         })
         .body(|body| {
-            body.rows(ROW_HEIGHT, profiles.len(), |mut row| {
-                let index = row.index();
+            body.rows(ROW_HEIGHT, rows.len(), |mut row| {
+                let visible = &rows[row.index()];
+                let index = visible.index;
                 let profile = &profiles[index];
-                let destination = match profile.target {
-                    Target::Tns if profile.database.trim_start().starts_with('(') => {
-                        "TNS descriptor".into()
-                    }
-                    Target::Tns => profile.database.clone(),
-                    _ if profile.port == 1521 => format!("{} @ {}", profile.database, profile.host),
-                    _ => format!("{} @ {}:{}", profile.database, profile.host, profile.port),
-                };
-                let usage = activity.get(&profile.name);
-                let count = usage.map_or_else(|| "0".into(), |usage| usage.count.to_string());
-                let last = usage.map_or("—", |usage| {
-                    usage.last_used.get(..16).unwrap_or(&usage.last_used)
-                });
                 row.set_selected(selected == Some(&profile.name));
-                let fields = [
-                    profile.name.as_str(),
-                    &profile.username,
-                    &destination,
-                    &count,
-                    last,
-                ];
-                for field in &fields[..column_count] {
+                for field in &visible.fields[..column_count] {
                     row.col(|ui| {
                         ui.add_space(8.0);
-                        ui.add(egui::Label::new(*field).truncate().selectable(false));
+                        ui.add(
+                            egui::Label::new(field.as_ref())
+                                .truncate()
+                                .selectable(false),
+                        );
                     });
                 }
                 let response = row.response();
                 if response.clicked() || response.double_clicked() {
                     focus.request_focus();
-                    chosen = Some((index, response.double_clicked()));
+                    chosen = Some((index, response.double_clicked().then_some(Click::Connect)));
                 }
+                response.context_menu(|menu| {
+                    for (group, entries) in [
+                        &[
+                            ("Connect", Some(Click::Connect), ready),
+                            ("Test", Some(Click::Test), ready),
+                            ("Delete…", Some(Click::Delete), true),
+                        ][..],
+                        &[
+                            ("Edit Connection", None, true),
+                            ("Settings…", Some(Click::Settings), true),
+                        ],
+                        &[("Copy SQL*Plus Command", Some(Click::CopySqlPlus), true)],
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        if group != 0 {
+                            menu.separator();
+                        }
+                        for &(title, action, enabled) in entries {
+                            if menu
+                                .add_enabled(enabled, egui::Button::new(title))
+                                .clicked()
+                            {
+                                focus.request_focus();
+                                chosen = Some((index, action));
+                                menu.close();
+                            }
+                        }
+                    }
+                });
             });
         });
-    if profiles.is_empty() {
+    if rows.is_empty() {
+        let message = if profiles.is_empty() {
+            "No saved connections. Use New or Import… to add one."
+        } else {
+            "No connections match the filters."
+        };
         let empty = Rect::from_min_max(pos2(area.left() + 9.0, header.bottom() + 8.0), area.max);
         ui.put(
             empty,
-            egui::Label::new("No saved connections. Select New to add one.")
+            egui::Label::new(egui::RichText::new(message).weak())
                 .selectable(false)
                 .wrap(),
         );
@@ -204,13 +373,10 @@ pub(super) fn profile_table(
 
 fn profile_key(
     input: &mut egui::InputState,
-    profiles: &[Profile],
-    selected: Option<&str>,
-) -> Option<(usize, bool)> {
-    let last = profiles.len().checked_sub(1)?;
-    let current = profiles
-        .iter()
-        .position(|profile| Some(profile.name.as_str()) == selected);
+    count: usize,
+    current: Option<usize>,
+) -> Option<(usize, Option<Click>)> {
+    let last = count.checked_sub(1)?;
     for key in [
         egui::Key::ArrowDown,
         egui::Key::ArrowUp,
@@ -220,17 +386,63 @@ fn profile_key(
     ] {
         if input.consume_key(egui::Modifiers::NONE, key) {
             return Some(match key {
-                egui::Key::ArrowDown => (current.map_or(0, |index| (index + 1).min(last)), false),
-                egui::Key::ArrowUp => {
-                    (current.map_or(last, |index| index.saturating_sub(1)), false)
-                }
-                egui::Key::Home => (0, false),
-                egui::Key::End => (last, false),
-                _ => (current?, true),
+                egui::Key::ArrowDown => (current.map_or(0, |index| (index + 1).min(last)), None),
+                egui::Key::ArrowUp => (current.map_or(last, |index| index.saturating_sub(1)), None),
+                egui::Key::Home => (0, None),
+                egui::Key::End => (last, None),
+                _ => (current?, Some(Click::Connect)),
             });
         }
     }
     None
+}
+
+pub(super) fn profile_actions(
+    ui: &mut Ui,
+    body: Rect,
+    layout: DialogLayout,
+    can_copy: bool,
+    can_export: bool,
+    filters_open: bool,
+) -> Option<Click> {
+    let area = layout.profile_area(body);
+    let mut action = None;
+    let width = ((area.width() - 24.0) / 5.0).min(75.0);
+    let y = layout.rect(body, 7.0, 226.0, 50.0, 14.0);
+    for (index, (title, click, enabled)) in [
+        ("New", Click::New, true),
+        ("Import…", Click::Import, true),
+        ("Save As…", Click::SaveAs, can_copy),
+        ("Export…", Click::Export, can_export),
+        ("Filters", Click::Filters, can_export),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let x = area.left() + index as f32 * (width + 6.0);
+        let rect = Rect::from_min_size(pos2(x, y.top()), vec2(width, y.height()));
+        ui.add_enabled_ui(enabled, |ui| {
+            let response = ui.put(
+                rect,
+                egui::Button::new(title)
+                    .truncate()
+                    .selected(matches!(click, Click::Filters) && filters_open),
+            );
+            let response = match click {
+                Click::Import => {
+                    response.on_hover_text("Import a SQLTools connections JSON or classic XML file")
+                }
+                Click::Export => {
+                    response.on_hover_text("Export all saved connections without passwords")
+                }
+                _ => response,
+            };
+            if response.clicked() {
+                action = Some(click);
+            }
+        });
+    }
+    action
 }
 
 pub(super) fn form(
@@ -405,15 +617,6 @@ pub(super) fn form(
         (428.0, 210.0, "Close", Click::Close, true),
         (322.0, 226.0, "Test", Click::Test, valid && ready),
         (375.0, 226.0, "Delete", Click::Delete, updating),
-        (7.0, 226.0, "New", Click::New, true),
-        (61.0, 226.0, "Import…", Click::Import, true),
-        (
-            115.0,
-            226.0,
-            "Save As…",
-            Click::SaveAs,
-            can_save && updating,
-        ),
     ] {
         ui.add_enabled_ui(enabled, |ui| {
             if ui
@@ -501,5 +704,56 @@ fn target_label(target: Target) -> &'static str {
         Target::Tns => "TNS alias",
         Target::Service => "Service name",
         Target::Sid => "SID",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filters_compose_and_usage_sorts_numerically_without_changing_profile_indices() {
+        let profiles = [
+            ("Lab A", "Reader", "DB1"),
+            ("Lab B", "Reader", "DB2"),
+            ("Lab C", "Admin", "DB1"),
+        ]
+        .map(|(name, username, database)| Profile {
+            name: name.into(),
+            username: username.into(),
+            database: database.into(),
+            ..Profile::default()
+        });
+        let activity = [("Lab A", 10), ("Lab B", 2), ("Lab C", 25)]
+            .into_iter()
+            .map(|(name, count)| {
+                (
+                    name.into(),
+                    ProfileActivity {
+                        count,
+                        ..ProfileActivity::default()
+                    },
+                )
+            })
+            .collect();
+        let mut state = ProfileList {
+            sort: Some((ProfileColumn::Count, false)),
+            ..ProfileList::default()
+        };
+        let indices = |state: &ProfileList| {
+            state
+                .rows(&profiles, &activity, 5)
+                .into_iter()
+                .map(|row| row.index)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(indices(&state), [1, 0, 2]);
+        state.show_filters = true;
+        state.filters[ProfileColumn::User as usize] = "reader".into();
+        assert_eq!(indices(&state), [1, 0]);
+        state.filters[ProfileColumn::Alias as usize] = "db1".into();
+        assert_eq!(indices(&state), [0]);
+        state.show_filters = false;
+        assert_eq!(indices(&state), [1, 0, 2]);
     }
 }

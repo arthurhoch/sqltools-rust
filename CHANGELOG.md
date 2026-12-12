@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.4.9
+
+- Export saved connections as JSON and import them alongside classic XML files. Passwords stay in the system credential store. Imports skip identical profiles and keep profiles with conflicting tags under distinct names.
+- Open actions from the saved connections list, worksheet editor, and diagram sidebar. The original toolbar icons are easier to see in dark mode.
+- Open Object List and the other side panels in separate windows and dock them again. Open Files shows worksheet names and locations. The Connect list shows aliases and supports sorting and filtering by column.
+- Right-click side panel tabs and headings to float, dock, auto-hide or hide individual panels and access their commands. Files entries offer open, reveal, copy location and refresh actions.
+- Use classic folder and document artwork in the Files panel. Draw the parent-folder arrow, sort indicators, and worksheet maximize icon independently of system fonts.
+- Match the build 41 worksheet tab layout and group supported menu commands in the classic order. Show shortcuts from the current keymap and open per-file encoding and line-ending settings from the worksheet tab.
+- Keep the chosen columns visible when zooming out of a schema diagram. Double-click a table to enlarge it and show all columns in a compact inspector.
+- Reduce idle window redraws on macOS and render the diagram's background grid with a single repeating texture.
+- Give Oracle's DDL generation more time for complex objects such as CLOB storage and nested tables. Worksheet statements continue to use the configured call timeout.
+- Update the egui family and Parley together, and upgrade `serde_json` to address two RustSec advisories.
+
 ## 0.4.8
 
 - **Tools → Settings** has an **idle session check timeout** for the check that precedes SQL on an idle worksheet session. It defaults to 750 ms and accepts 100 ms to 30 s. Raise it on a high-latency network so that a healthy session is not replaced.

@@ -2,9 +2,9 @@ pub(super) mod administration;
 pub(super) mod extraction;
 mod resolve;
 
-use std::{collections::BTreeSet, io::Read, sync::atomic::AtomicBool};
+use std::{collections::BTreeSet, io::Read, sync::atomic::AtomicBool, time::Duration};
 
-use oracledb::{Connection, ToDbValue};
+use oracledb::{Connection, Cursor, Row, ToDbValue};
 
 use super::{Cell, Error, Grid, Result, check_cancel, grid::Fetch, qualified_name};
 
@@ -690,17 +690,8 @@ pub(super) fn ddl(
         }
         other => other.replace(' ', "_"),
     };
-    let query = "SELECT SYS.DBMS_METADATA.GET_DDL(:1, :2, :3) FROM SYS.DUAL";
-    // The metadata CLOB requires a fresh cursor that stays open while it is read.
-    let mut rows = connection
-        .statement(query)?
-        .fetch_lobs()
-        .exclude_from_cache()
-        .build()?
-        .query(&[&kind, &object.name, &object.owner])?;
-    let mut row = rows
-        .next()
-        .ok_or(Error::Driver("Oracle did not return object DDL."))??;
+    let (rows, mut row) = ddl_cursor(connection, &[&kind, &object.name, &object.owner])?;
+    check_cancel(cancel)?;
     let mut ddl = String::new();
     const DDL_LIMIT: usize = 8 * 1024 * 1024;
     row.take::<oracledb::Lob>(0)?
@@ -714,6 +705,38 @@ pub(super) fn ddl(
         ));
     }
     Ok(format_ddl(&object.kind, &ddl))
+}
+
+fn ddl_cursor(connection: &Connection, args: &[&dyn ToDbValue]) -> Result<(Cursor, Row)> {
+    const METADATA_TIMEOUT: Duration = Duration::from_secs(90);
+    let original = connection.call_timeout()?;
+    let extend = original.is_some_and(|timeout| timeout < METADATA_TIMEOUT);
+    if extend {
+        // Cold dictionary queries inside DBMS_METADATA can outlast an interactive call.
+        connection.set_call_timeout(Some(METADATA_TIMEOUT))?;
+    }
+
+    let result = (|| {
+        let query = "SELECT SYS.DBMS_METADATA.GET_DDL(:1, :2, :3) FROM SYS.DUAL";
+        // Keep the fresh cursor alive while the caller reads the metadata CLOB.
+        let mut rows = connection
+            .statement(query)?
+            .fetch_lobs()
+            .exclude_from_cache()
+            .build()?
+            .query(args)?;
+        let row = rows
+            .next()
+            .ok_or(Error::Driver("Oracle did not return object DDL."))??;
+        Ok((rows, row))
+    })();
+    if extend {
+        let restored = connection.set_call_timeout(original);
+        let metadata = result?;
+        restored?;
+        return Ok(metadata);
+    }
+    result
 }
 
 fn format_ddl(kind: &str, ddl: &str) -> String {

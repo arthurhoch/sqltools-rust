@@ -2,6 +2,8 @@
 
 CI runs formatting, Clippy, tests, package builds, a dependency audit, and a disposable Oracle integration test. It builds on branch pushes and pull requests.
 
+Dependabot groups egui crates so they stay on the same API version. Routine Rust patch PRs merge automatically after CI succeeds on the current `main` and only when the PR changes Cargo metadata. GitHub Actions and egui updates still go through review. CI checks the dependency audit and workflow syntax before starting the desktop and Oracle builds.
+
 The release workflow accepts an existing `vX.Y.Z` or SemVer prerelease tag. The tag must match the Cargo package version. Packaging always uses the commit resolved from that tag.
 
 1. Check open Dependabot alerts and compare the [vendored Oracle driver](../vendor/oracledb/SQLTOOLS.md) with the version used by DB MCP and the [published crate](https://crates.io/crates/oracledb). Dependabot checks registry dependencies, but upgrading the local driver also requires carrying forward the SQLTools changes and running the Oracle integration suite.

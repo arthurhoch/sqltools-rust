@@ -40,7 +40,7 @@ pub enum Role {
     Sysoper,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Profile {
     pub name: String,

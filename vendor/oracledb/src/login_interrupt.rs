@@ -63,7 +63,9 @@ impl LoginInterrupt {
         let mut state = self.0.state.lock().unwrap();
         state.cancelled = true;
         if let Some(socket) = state.socket.take() {
-            let _ = socket.shutdown(Shutdown::Both);
+            // Send the FIN before interrupting the blocking receive on Windows.
+            let _ = socket.shutdown(Shutdown::Write);
+            let _ = socket.shutdown(Shutdown::Read);
         }
         self.0.changed.notify_all();
     }
