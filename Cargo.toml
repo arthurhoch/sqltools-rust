@@ -37,7 +37,7 @@ read-fonts = "=0.47.0"
 unicode-segmentation = "=1.13.3"
 unicode-width = "=0.2.3"
 uuid = { version = "1", features = ["v4"] }
-walkdir = "2"
+walkdir = "3"
 zeroize = "1"
 
 [target.'cfg(windows)'.dependencies]
