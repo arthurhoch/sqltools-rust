@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.11
+
+- Choose **View → Classic Layout (SQLTools 2.0)** to keep files and objects on the left and object details on the right. Expand folders in place or use **Locate Active Worksheet** to find the current file.
+- Rotate the result grid without losing your selection. Shift-click headers to select a range, drag near an edge to keep scrolling, or double-click a header divider to fit a column.
+- Open the **Value** panel to inspect the active cell. Switch between text and tree views in **Explain Plan**. Use the HTML and CSV buttons to open results in the default viewer.
+- Use **Grid Settings** to customize column formats, multiline cells, fonts, colors, export options and history. CSV copies and files preserve literal escape characters when you choose a custom escape.
+- **Parse Binds** adds missing bind variables from the current statement while preserving existing types and values. Login commands stay out of worksheet history.
+- Large histories now draw only visible entries. Grid previews limit the text processed per cell. Side tabs and the cursor position fit more reliably with Linux fonts.
+- Cancelling a pending Oracle login on Windows now interrupts the socket used by the blocked read.
+
 ## 0.4.10
 
 - **Save password** is selected by default for new connections and profiles without a saved password. Existing preferences are respected. Turn the default off in **Connect → Settings…**, or clear the checkbox for the current connection.
