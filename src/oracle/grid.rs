@@ -1,6 +1,9 @@
 mod file_export;
+mod options;
 mod output;
 pub use file_export::GridFileExport;
+pub(crate) use options::LobOptions;
+pub use options::{ExportOptions, FieldCase};
 
 pub(crate) use output::GridOutput;
 pub use output::{GridArea, GridFormat, GridView};
@@ -23,7 +26,6 @@ use super::{Result, check_cancel};
 
 const CELL_LIMIT: usize = 128 * 1024;
 const PAGE_LIMIT: usize = 4 * 1024 * 1024;
-const LAZY_LOB_SIZE: usize = 16 * 1024;
 const RETAINED_LOBS: usize = 2_048;
 const EXPIRED_LOB: &str = "This LOB preview expired. Run the query again to load its value.";
 static NEXT_LOB: AtomicU64 = AtomicU64::new(1);
@@ -330,12 +332,14 @@ pub(super) struct LobPreviews<T = oracledb::Lob> {
     locators: BTreeMap<u64, T>,
     release: mpsc::Sender<u64>,
     released: mpsc::Receiver<u64>,
+    pub(super) options: LobOptions,
 }
 
 impl<T> Default for LobPreviews<T> {
     fn default() -> Self {
         let (release, released) = mpsc::channel();
         Self {
+            options: LobOptions::default(),
             locators: BTreeMap::new(),
             release,
             released,
@@ -367,8 +371,13 @@ impl LobPreviews {
         let Some(mut lob) = row.take::<Option<oracledb::Lob>>(index)? else {
             return Ok(Cell::Null);
         };
+        if self.options.skip {
+            return Ok(Cell::Unsupported("[LOB skipped]".into()));
+        }
         self.reclaim();
-        if self.locators.len() < RETAINED_LOBS && lob.get_size()? > LAZY_LOB_SIZE {
+        if self.locators.len() < RETAINED_LOBS
+            && lob.get_size()? > self.options.eager_limit.clamp(255, 1_048_576)
+        {
             Ok(self.track(lob))
         } else {
             read_lob(&mut lob, LobRead::Complete, cancel)

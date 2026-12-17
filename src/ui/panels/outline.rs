@@ -267,7 +267,7 @@ impl WorksheetOutline {
 
     fn show(&mut self, ui: &mut Ui, document: u64) -> Option<Action> {
         if self.items.is_empty() {
-            ui.label("No statements or declarations in this outline.");
+            super::empty(ui, "No statements or declarations in this outline.");
             return None;
         }
         if self.stale() {
@@ -279,11 +279,11 @@ impl WorksheetOutline {
                 action = expansion_menu(ui).map(Action::SetExpansion);
             });
         }
-        let button_height =
-            ui.text_style_height(&egui::TextStyle::Button) + 2.0 * ui.spacing().button_padding.y;
-        let row_height = ui.spacing().interact_size.y.max(button_height.ceil());
+        ui.spacing_mut().item_spacing.y = 1.0;
+        ui.spacing_mut().button_padding = egui::vec2(3.0, 1.0);
+        let row_height = super::list_row_height(ui);
         let row_stride = row_height + ui.spacing().item_spacing.y;
-        let mut scroll = egui::ScrollArea::vertical();
+        let mut scroll = egui::ScrollArea::vertical().auto_shrink([false; 2]);
         if std::mem::take(&mut self.scroll_to_highlight)
             && let Some(index) = self.highlighted
             && let Ok(row) = self.visible.binary_search(&index)
@@ -345,13 +345,12 @@ impl WorksheetOutline {
                     ui.add_space(16.0);
                     false
                 };
-                let response = ui.add(
-                    egui::Button::selectable(
-                        self.highlighted == Some(index),
-                        format!("{:>4}  {}", item.line, item.label),
-                    )
-                    .min_size(egui::vec2(0.0, row_height))
-                    .truncate(),
+                let response = crate::ui::theme::list_button(
+                    ui,
+                    None,
+                    &format!("{:>4}  {}", item.line, item.label),
+                    self.highlighted == Some(index),
+                    egui::vec2(0.0, row_height),
                 );
                 let pointer_click = response.clicked_by(egui::PointerButton::Primary);
                 if pointer_click || self.keyboard_target == Some(index) {

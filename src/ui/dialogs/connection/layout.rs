@@ -215,6 +215,10 @@ pub(super) fn profile_table(
     );
     list.set_clip_rect(ui.clip_rect().intersect(table_area));
     list.spacing_mut().item_spacing = vec2(0.0, 0.0);
+    let (selected_fill, selected_ink) = crate::ui::theme::list_selection(focus.has_focus());
+    if !list.visuals().dark_mode {
+        list.visuals_mut().selection.bg_fill = selected_fill;
+    }
     let width = table_area.width() - list.spacing().scroll.allocated_width();
     let (count_width, last_width) = (45.0, 104.0);
     let primary_width = if details {
@@ -237,8 +241,8 @@ pub(super) fn profile_table(
         .striped(true)
         .cell_layout(egui::Layout::left_to_right(Align::Center))
         .column(Column::exact(primary_width * 0.22))
-        .column(Column::exact(primary_width * 0.27))
-        .column(Column::exact(primary_width * 0.51))
+        .column(Column::exact(primary_width * 0.30))
+        .column(Column::exact(primary_width * 0.48))
         .min_scrolled_height(height)
         .max_scroll_height(height);
     if details {
@@ -297,9 +301,13 @@ pub(super) fn profile_table(
                 let visible = &rows[row.index()];
                 let index = visible.index;
                 let profile = &profiles[index];
-                row.set_selected(selected == Some(&profile.name));
+                let is_selected = selected == Some(&profile.name);
+                row.set_selected(is_selected);
                 for field in &visible.fields[..column_count] {
                     row.col(|ui| {
+                        if is_selected && !ui.visuals().dark_mode {
+                            ui.visuals_mut().override_text_color = Some(selected_ink);
+                        }
                         ui.add_space(8.0);
                         ui.add(
                             egui::Label::new(field.as_ref())

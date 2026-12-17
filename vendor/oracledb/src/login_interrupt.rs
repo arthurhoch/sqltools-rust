@@ -2,14 +2,14 @@
 use std::{
     fmt, io,
     net::{Shutdown, TcpStream},
-    sync::{Arc, Condvar, Mutex},
+    sync::{Arc, Condvar, Mutex, Weak},
     time::Duration,
 };
 
 #[derive(Default)]
 struct State {
     cancelled: bool,
-    socket: Option<TcpStream>,
+    socket: Weak<TcpStream>,
 }
 
 #[derive(Default)]
@@ -23,13 +23,15 @@ struct PendingLogin {
 pub struct LoginInterrupt(Arc<PendingLogin>);
 
 impl LoginInterrupt {
-    pub(crate) fn track(&self, socket: &TcpStream) -> io::Result<()> {
+    pub(crate) fn track(&self, socket: &Arc<TcpStream>) -> io::Result<()> {
         let mut state = self.0.state.lock().unwrap();
         if state.cancelled {
             let _ = socket.shutdown(Shutdown::Both);
             return Err(io::ErrorKind::ConnectionAborted.into());
         }
-        state.socket = Some(socket.try_clone()?);
+        // A duplicate socket handle can report WSAENOTCONN on Windows while
+        // the original is still reading. Interrupt the exact handle in use.
+        state.socket = Arc::downgrade(socket);
         Ok(())
     }
 
@@ -62,7 +64,7 @@ impl LoginInterrupt {
     pub fn cancel(&self) {
         let mut state = self.0.state.lock().unwrap();
         state.cancelled = true;
-        if let Some(socket) = state.socket.take() {
+        if let Some(socket) = std::mem::take(&mut state.socket).upgrade() {
             // Send the FIN before interrupting the blocking receive on Windows.
             let _ = socket.shutdown(Shutdown::Write);
             let _ = socket.shutdown(Shutdown::Read);
@@ -70,9 +72,9 @@ impl LoginInterrupt {
         self.0.changed.notify_all();
     }
 
-    /// Releases the login-only socket handle after initialization succeeds.
+    /// Disarms cancellation of the socket after initialization succeeds.
     pub fn finish(&self) {
-        self.0.state.lock().unwrap().socket.take();
+        self.0.state.lock().unwrap().socket = Weak::new();
     }
 }
 

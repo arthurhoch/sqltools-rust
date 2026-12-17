@@ -1,7 +1,13 @@
+mod drag;
+pub(super) mod format;
+use super::grid_style::color;
+use crate::workspace::grid::{Appearance, GridSettings};
+mod navigation;
 mod printing;
 mod rows;
 mod search;
 mod selection;
+mod value_panel;
 
 use std::{collections::HashMap, io, ops::Range, sync::Arc};
 
@@ -13,13 +19,16 @@ use eframe::egui::{
 use crate::oracle::{Cell, Grid, GridArea, GridFormat, GridOutput, GridView};
 use crate::ui::theme::paint_sort_indicator;
 
-use super::{GridDrop, grid_font};
+use super::GridDrop;
+#[cfg(test)]
+use super::grid_font;
+use navigation::Page;
+pub(super) use navigation::RecordMove;
 use rows::{SortColumn, SortedRows};
 use search::{Direction, Search};
 use selection::{CellMask, Point, Selection};
 
-const HEADER_HEIGHT: f32 = 20.0;
-const ROW_HEIGHT: f32 = 19.0;
+const ROW_HEIGHT: f32 = 16.0;
 const MIN_COLUMN: f32 = 40.0;
 const MAX_COLUMN: f32 = 1200.0;
 const DRAG_PREVIEW_BYTES: usize = 512;
@@ -30,6 +39,8 @@ pub(super) enum Transfer {
     Copy,
     Open,
     Export,
+    ExportAndOpen,
+    Preview,
 }
 
 impl Transfer {
@@ -38,11 +49,14 @@ impl Transfer {
             Self::Copy => "Copy",
             Self::Open => "Open in Editor",
             Self::Export => "Export",
+            Self::ExportAndOpen => "Export and Shell Open",
+            Self::Preview => "Open in Default Viewer",
         }
     }
 }
 
 pub(super) struct OutputRequest {
+    pub(super) options: crate::oracle::ExportOptions,
     pub(super) path: Option<std::path::PathBuf>,
     pub operation: Transfer,
     pub format: GridFormat,
@@ -72,6 +86,7 @@ impl OutputRequest {
                 || self.area.rows.len() != 1
                 || self.area.columns.len() != 1);
         crate::oracle::GridFileExport {
+            options: self.options,
             path,
             grid,
             headers,
@@ -124,6 +139,7 @@ impl OutputRequest {
             .with_order(self.order.as_deref())
             .with_lob_values(&self.lob_values);
         let render = |view: GridView<'_>| {
+            let view = view.configured(&self.options);
             if self.explicit_options {
                 view.export_with(
                     &self.area,
@@ -147,6 +163,8 @@ impl OutputRequest {
 }
 
 pub(super) enum GridEvent {
+    FormatOptions,
+    InsertColumn(String),
     Output(Box<OutputRequest>),
     Cell(String, String),
     DeferredCell(String, u64),
@@ -155,12 +173,39 @@ pub(super) enum GridEvent {
 
 #[derive(Default)]
 struct Columns {
+    fit_data: Option<bool>,
+    font: Appearance,
+    pivot_label: Option<(f32, f32)>,
     edges: Vec<f32>,
     widths: Vec<f32>,
     resize: Option<(usize, f32)>,
 }
 
 impl Columns {
+    fn row_label_width(&mut self, ui: &Ui, view: GridView<'_>) -> f32 {
+        if !view.transposed {
+            let rows = view.size().0;
+            return if rows < 100_000 && self.font.pixels() <= 11.0 {
+                45.0
+            } else {
+                (font_width(ui, self.font, &"8".repeat(rows.to_string().len())) + 12.0).max(45.0)
+            };
+        }
+        // Column metadata is stable until reset_orientation, including during Fetch More.
+        let scale = ui.ctx().pixels_per_point();
+        if self.pivot_label.is_none_or(|(dpi, _)| dpi != scale) {
+            let width = view
+                .grid
+                .columns
+                .iter()
+                .map(|column| font_width(ui, self.font, &column.name) + 22.0)
+                .fold(font_width(ui, self.font, "Column") + 10.0, f32::max);
+            self.pivot_label = Some((scale, width.ceil()));
+        }
+        self.pivot_label
+            .map_or(0.0, |(_, width)| width.min(ui.available_width() / 3.0))
+    }
+
     fn layout(&mut self, view: GridView<'_>) {
         let count = view.size().1;
         if self.widths.len() != count || self.edges.is_empty() {
@@ -205,10 +250,18 @@ impl Columns {
 
 #[derive(Default)]
 pub(super) struct GridState {
+    settings: crate::workspace::grid::GridSettings,
+    widths: HashMap<String, f32>,
+    pub(super) show_value: bool,
+    value_panel: value_panel::ValuePanel,
     selection: Selection,
-    selecting: bool,
+    selecting: Option<drag::Drag>,
+    drag_offset: Option<Vec2>,
+    drag_press: Option<Pos2>,
     selection_explicit: bool,
     reset_scroll: bool,
+    reveal_focus: bool,
+    record_page: Page,
     columns: Columns,
     sorted_rows: Option<SortedRows>,
     search: Search,
@@ -223,11 +276,16 @@ impl GridState {
     }
 
     pub(super) fn reset_orientation(&mut self) {
+        self.value_panel.reset_scroll();
         self.selection = Selection::default();
         self.columns = Columns::default();
-        self.selecting = false;
+        self.selecting = None;
+        self.drag_offset = None;
+        self.drag_press = None;
         self.selection_explicit = false;
         self.reset_scroll = true;
+        self.reveal_focus = false;
+        self.record_page = Page::default();
         self.focus_id = None;
         self.search.data_changed();
     }
@@ -239,6 +297,7 @@ impl GridState {
     }
 
     fn set_sort(&mut self, view: GridView<'_>, sort: Option<SortColumn>) {
+        self.value_panel.reset_scroll();
         let before = self.order();
         self.sorted_rows = sort.map(|sort| SortedRows::new(view.grid, sort));
         if self.selection_explicit {
@@ -400,6 +459,7 @@ impl GridState {
             None
         };
         OutputRequest {
+            options: self.settings.export.clone(),
             path: None,
             operation,
             format: options.format,
@@ -426,27 +486,94 @@ impl GridState {
         view.column_list(&self.selection.area(view))
     }
 
-    pub(super) fn fit_columns(&mut self, ui: &Ui, view: GridView<'_>, include_data: bool) {
-        let order = self.order();
-        let view = view.with_order(order.as_deref());
+    pub(super) fn fit_data(&self) -> Option<bool> {
+        self.columns.fit_data
+    }
+
+    fn fitted_width(&self, ui: &Ui, view: GridView<'_>, col: usize, rows: usize) -> f32 {
+        let indicator = if !view.transposed && sort_descending(self, col).is_some() {
+            14.0
+        } else {
+            0.0
+        };
+        let face = self.settings.appearance[0];
+        let mut widest = if self.settings.narrow && rows != 0 {
+            0.0
+        } else {
+            font_width(ui, face, &view.header(col)) + indicator
+        };
+        for row in 0..rows {
+            if widest >= MAX_COLUMN {
+                break;
+            }
+            if let Some(cell) = view.cell(row, col) {
+                let text =
+                    format::display(&self.settings, cell, &view.metadata(row, col).data_type);
+                widest = widest.max(font_width(ui, face, &text));
+            }
+        }
+        let max = (self.settings.max_column.clamp(1, 255) as f32 * face.pixels() * 0.65 + 14.0)
+            .clamp(MIN_COLUMN, MAX_COLUMN);
+        (widest.ceil() + 14.0).clamp(MIN_COLUMN, if rows > 0 { max } else { MAX_COLUMN })
+    }
+
+    pub(super) fn configure(&mut self, settings: &GridSettings) {
+        if self.settings != *settings {
+            if self.settings.appearance[0] != settings.appearance[0]
+                || self.settings.lines != settings.lines
+                || self.settings.max_column != settings.max_column
+                || self.settings.narrow != settings.narrow
+                || self.settings.masks != settings.masks
+                || self.settings.export.lowercase != settings.export.lowercase
+            {
+                self.columns = Columns::default();
+                self.reveal_focus = true;
+            }
+            if !settings.remember_width {
+                self.widths.clear();
+            }
+            self.settings.clone_from(settings);
+        }
+    }
+
+    fn layout_columns(&mut self, ui: &Ui, view: GridView<'_>) {
+        self.columns.font = self.settings.appearance[0];
+        let initial = self.columns.edges.is_empty();
         self.columns.layout(view);
         let (rows, columns) = view.size();
-        for col in 0..columns {
-            let header = view.header(col);
-            let mut widest = font_width(ui, &header);
-            if include_data && widest < MAX_COLUMN {
-                for row in 0..rows {
-                    if let Some(cell) = view.cell(row, col) {
-                        widest = widest.max(font_width(ui, preview(cell)));
-                        if widest >= MAX_COLUMN {
-                            break;
-                        }
-                    }
+        // Bound first paint even when a rotated result contains thousands of records.
+        if initial && !view.transposed && columns > 0 {
+            let sample = rows.min(16).min(1024 / columns);
+            for col in 0..columns {
+                if let Some(width) = self.widths.get(&view.grid.columns[col].name) {
+                    self.columns.widths[col] = *width;
+                } else if columns <= 512 && !view.grid.columns[col].name.ends_with("OUTPUT") {
+                    self.columns.widths[col] = self.fitted_width(ui, view, col, sample).min(420.0);
                 }
             }
-            self.columns.widths[col] = (widest + 14.0).clamp(MIN_COLUMN, MAX_COLUMN);
+            self.columns.update_edges();
+        }
+    }
+
+    pub(super) fn fit_columns(&mut self, ui: &Ui, view: GridView<'_>, include_data: bool) {
+        let order = self.order();
+        let view = view
+            .with_order(order.as_deref())
+            .configured(&self.settings.export);
+        self.columns.layout(view);
+        let (rows, columns) = view.size();
+        if !view.transposed {
+            for field in &view.grid.columns {
+                self.widths.remove(&field.name);
+            }
+        }
+        self.columns.fit_data = Some(include_data);
+        for col in 0..columns {
+            self.columns.widths[col] =
+                self.fitted_width(ui, view, col, if include_data { rows } else { 0 });
         }
         self.columns.update_edges();
+        self.reveal_focus = true;
     }
 }
 
@@ -482,10 +609,25 @@ pub(super) fn show(
         state.selection_explicit = true;
     }
     let (rows, columns) = view.size();
-    state.columns.layout(view);
+    state.layout_columns(ui, view);
+    let focus = state.selection.focus;
+    let value_event = if state.show_value {
+        state.value_panel.show(ui, id, view, focus)
+    } else {
+        None
+    };
     let height = ui.available_height();
-    let row_label_width = if view.transposed { 134.0 } else { 45.0 };
-    let body_height = rows as f32 * ROW_HEIGHT;
+    let row_label_width = state.columns.row_label_width(ui, view);
+    let appearance = state.settings.appearance[0];
+    let font_height = ui
+        .fonts_mut(|fonts| fonts.row_height(&appearance.font()))
+        .ceil();
+    let line_height = ROW_HEIGHT
+        .max(appearance.pixels() + 5.0)
+        .max(font_height + 2.0);
+    let header_height = line_height;
+    let row_height = line_height * state.settings.lines.clamp(1, 16) as f32;
+    let body_height = rows as f32 * row_height;
     let body_width = state.columns.edges.last().copied().unwrap_or_default();
     let mut event = None;
     let mut resize_to = None;
@@ -495,6 +637,17 @@ pub(super) fn show(
         .auto_shrink([false, false])
         .max_height(height)
         .content_margin(0);
+    if !ui.input(|i| i.focused && (i.pointer.primary_down() || i.pointer.primary_released())) {
+        state.selecting = None;
+        state.drag_offset = None;
+        state.drag_press = None;
+    }
+    if !ui.input(|i| i.pointer.primary_down()) {
+        state.drag_offset = None;
+    }
+    if let Some(offset) = state.drag_offset.take() {
+        scroll = scroll.scroll_offset(offset);
+    }
     if std::mem::take(&mut state.reset_scroll) {
         scroll = scroll.scroll_offset(Vec2::ZERO);
     }
@@ -502,7 +655,7 @@ pub(super) fn show(
         let origin = ui.cursor().min;
         ui.set_min_size(vec2(
             row_label_width + body_width,
-            HEADER_HEIGHT + body_height,
+            header_height + body_height,
         ));
         let grid_response = ui.interact(
             Rect::from_min_size(origin, Vec2::ZERO),
@@ -511,11 +664,11 @@ pub(super) fn show(
         );
         let header_origin = origin + viewport.min.to_vec2();
         let body_clip = Rect::from_min_max(
-            header_origin + vec2(row_label_width, HEADER_HEIGHT),
+            header_origin + vec2(row_label_width, header_height),
             origin + viewport.max.to_vec2(),
         );
-        let body_rows_start = (viewport.top() / ROW_HEIGHT).floor() as usize;
-        let body_rows_end = ((viewport.bottom() - HEADER_HEIGHT) / ROW_HEIGHT)
+        let body_rows_start = (viewport.top() / row_height).floor() as usize;
+        let body_rows_end = ((viewport.bottom() - header_height) / row_height)
             .ceil()
             .max(0.0) as usize;
         let visible_rows = body_rows_start..body_rows_end.min(rows);
@@ -523,51 +676,41 @@ pub(super) fn show(
             .columns
             .visible(viewport.left()..viewport.right() - row_label_width);
 
-        let keyboard_event = keyboard(ui, id, view, state, options, visible_rows.len().max(1));
-        if let Some(point) = match_point.or(keyboard_event.scroll_to) {
-            let rect = cell_rect(origin, row_label_width, &state.columns.edges, point);
-            ui.scroll_to_rect(
-                Rect::from_min_max(rect.min - vec2(row_label_width, HEADER_HEIGHT), rect.max),
+        let page = Page::rows(viewport, row_height, header_height);
+        state.record_page = if view.transposed {
+            Page::columns(viewport, row_label_width, &state.columns)
+        } else {
+            page
+        };
+        let reveal = std::mem::take(&mut state.reveal_focus) && rows > 0 && columns > 0;
+        if reveal {
+            grid_response.request_focus();
+        }
+        let keyboard_event = keyboard(ui, id, view, state, options, page);
+        if let Some(point) = match_point
+            .or(keyboard_event.scroll_to)
+            .or(reveal.then_some(focus))
+        {
+            let rect = cell_rect(
+                origin,
+                row_label_width,
+                &state.columns.edges,
+                point,
+                row_height,
+                header_height,
+            );
+            ui.scroll_to_rect_animation(
+                Rect::from_min_max(rect.min - vec2(row_label_width, header_height), rect.max),
                 None,
+                egui::style::ScrollAnimation::none(),
             );
         }
         event = keyboard_event.event;
 
-        if !ui.input(|input| input.pointer.primary_down()) {
-            state.selecting = false;
-        }
-        if state.selecting
-            && rows > 0
-            && columns > 0
-            && let Some(pointer) = ui.input(|input| input.pointer.interact_pos())
-        {
-            let hover = Pos2::new(
-                pointer
-                    .x
-                    .clamp(body_clip.left(), body_clip.right().max(body_clip.left())),
-                pointer
-                    .y
-                    .clamp(body_clip.top(), body_clip.bottom().max(body_clip.top())),
-            );
-            let row = ((hover.y - origin.y - HEADER_HEIGHT) / ROW_HEIGHT) as usize;
-            let x = hover.x - origin.x - row_label_width;
-            let column = state
-                .columns
-                .edges
-                .partition_point(|&edge| edge <= x)
-                .saturating_sub(1);
-            state.selection.select(
-                Point {
-                    row: row.min(rows - 1),
-                    column: column.min(columns - 1),
-                },
-                true,
-            );
-            let outside = pointer - hover;
-            if outside != Vec2::ZERO {
-                ui.scroll_with_delta(-outside.clamp(vec2(-22.0, -22.0), vec2(22.0, 22.0)));
-                ui.ctx().request_repaint();
-            }
+        state.capture_press(ui, Rect::from_min_max(header_origin, body_clip.max));
+        // On release, finish_drag also handles a press and release in one paint.
+        if ui.input(|i| i.pointer.primary_down()) {
+            state.extend_drag(ui, view, body_clip, viewport.min.to_vec2(), row_height);
         }
         let selected = state.selection.area(view);
         grid_response.widget_info(|| {
@@ -587,22 +730,48 @@ pub(super) fn show(
 
         let previous_clip = ui.clip_rect();
         ui.set_clip_rect(previous_clip.intersect(body_clip));
+        // A single backing rectangle shows through the one-pixel gaps, even
+        // across a blue selection. Only visible cells need to be painted.
+        let gap = if let Some(ink) = grid_lines(appearance, ui.visuals().dark_mode) {
+            let data = Rect::from_min_size(
+                origin + vec2(row_label_width, header_height),
+                vec2(body_width, body_height),
+            );
+            if data.intersects(body_clip) {
+                ui.painter()
+                    .rect_filled(data.intersect(body_clip), 0.0, ink);
+            }
+            Vec2::splat(1.0 / ui.ctx().pixels_per_point())
+        } else {
+            Vec2::ZERO
+        };
         for row in visible_rows.clone() {
             for column in visible_columns.clone() {
                 let point = Point { row, column };
-                let rect = cell_rect(origin, row_label_width, &state.columns.edges, point);
+                let rect = cell_rect(
+                    origin,
+                    row_label_width,
+                    &state.columns.edges,
+                    point,
+                    row_height,
+                    header_height,
+                );
                 let Some(cell) = view.cell(row, column) else {
                     continue;
                 };
                 let selected_here = state.selection.includes_cell(view, point);
                 paint_cell(
                     ui,
-                    rect,
+                    Rect::from_min_max(rect.min, rect.max - gap),
                     cell,
-                    row,
-                    selected_here,
-                    state.selection.focus == point && selected_here,
-                    state.search.matches(cell),
+                    if view.transposed { column } else { row },
+                    (
+                        selected_here,
+                        state.selection.focus == point && selected_here,
+                        state.search.matches(cell),
+                    ),
+                    &state.settings,
+                    &view.metadata(row, column).data_type,
                 );
                 let response =
                     ui.interact(rect, id.with((row, column)), Sense::CLICK | Sense::DRAG);
@@ -622,7 +791,7 @@ pub(super) fn show(
 
         let column_clip = Rect::from_min_max(
             header_origin + vec2(row_label_width, 0.0),
-            pos2(body_clip.right(), header_origin.y + HEADER_HEIGHT),
+            pos2(body_clip.right(), header_origin.y + header_height),
         );
         ui.set_clip_rect(previous_clip.intersect(column_clip));
         for column in visible_columns {
@@ -633,10 +802,14 @@ pub(super) fn show(
                 ),
                 pos2(
                     origin.x + row_label_width + state.columns.edges[column + 1],
-                    header_origin.y + HEADER_HEIGHT,
+                    header_origin.y + header_height,
                 ),
             );
-            let name = view.header(column);
+            let name = if state.settings.export.lowercase {
+                std::borrow::Cow::Owned(view.header(column).to_lowercase())
+            } else {
+                view.header(column)
+            };
             let descending = if view.transposed {
                 None
             } else {
@@ -644,7 +817,15 @@ pub(super) fn show(
             };
             let selected_here = selected.columns.contains(&column)
                 && (!view.transposed || state.selection.includes_record(column));
-            paint_header(ui, rect, &name, false, selected_here, descending);
+            paint_header(
+                ui,
+                rect,
+                &name,
+                false,
+                selected_here,
+                descending,
+                appearance,
+            );
             let hit = ui.interact(
                 rect.shrink2(vec2(3.0, 0.0)),
                 id.with(("column", column)),
@@ -668,22 +849,34 @@ pub(super) fn show(
             }
             if hit.drag_started() {
                 if view.transposed {
-                    drag_grid(ui, view, &area, options, &mut event);
+                    if state.start_record_drag(ui, view, column) {
+                        grid_response.request_focus();
+                    } else {
+                        drag_grid(ui, view, &area, options, &mut event);
+                    }
                 } else {
                     DragAndDrop::set_payload(ui.ctx(), GridDrop(view.column_list(&area)));
                 }
             }
-            if !view.transposed {
-                hit.context_menu(|ui| {
-                    headers_menu(ui, view, || view.column_list(&area));
-                    sort_menu(ui, state, column, &mut sort);
-                });
-                hit.on_hover_text(&view.grid.columns[column].data_type);
+            if !view.transposed && field_header(hit, view, &area, state, column, &mut sort) {
+                event = Some(GridEvent::InsertColumn(view.header(column).into_owned()));
             }
-            let handle = Rect::from_min_max(pos2(rect.right() - 3.0, rect.top()), rect.max);
+            let handle = Rect::from_min_max(
+                pos2(rect.right() - 3.0, rect.top()),
+                pos2(rect.right() + 3.0, rect.bottom()),
+            );
             let resize = ui
-                .interact(handle, id.with(("resize", column)), Sense::drag())
-                .on_hover_cursor(CursorIcon::ResizeHorizontal);
+                .interact(handle, id.with(("resize", column)), Sense::click_and_drag())
+                .on_hover_cursor(CursorIcon::ResizeHorizontal)
+                .on_hover_text("Double-click to fit this column");
+            if resize.double_clicked() {
+                let sample = if state.fit_data() == Some(false) {
+                    0
+                } else {
+                    rows
+                };
+                resize_to = Some((column, state.fitted_width(ui, view, column, sample)));
+            }
             if resize.drag_started() {
                 state.columns.resize = Some((column, state.columns.widths[column]));
             }
@@ -703,15 +896,19 @@ pub(super) fn show(
         ui.set_clip_rect(previous_clip);
 
         let row_clip = Rect::from_min_max(
-            header_origin + vec2(0.0, HEADER_HEIGHT),
+            header_origin + vec2(0.0, header_height),
             pos2(header_origin.x + row_label_width, body_clip.bottom()),
         );
         ui.set_clip_rect(previous_clip.intersect(row_clip));
         for row in visible_rows {
             let left = header_origin.x;
-            let y = origin.y + HEADER_HEIGHT + row as f32 * ROW_HEIGHT;
-            let rect = Rect::from_min_size(pos2(left, y), vec2(row_label_width, ROW_HEIGHT));
-            let name = view.row_label(row);
+            let y = origin.y + header_height + row as f32 * row_height;
+            let rect = Rect::from_min_size(pos2(left, y), vec2(row_label_width, row_height));
+            let name = if state.settings.export.lowercase {
+                std::borrow::Cow::Owned(view.row_label(row).to_lowercase())
+            } else {
+                view.row_label(row)
+            };
             let descending = if view.transposed {
                 sort_descending(state, row)
             } else {
@@ -719,7 +916,15 @@ pub(super) fn show(
             };
             let selected_here = selected.rows.contains(&row)
                 && (view.transposed || state.selection.includes_record(row));
-            paint_header(ui, rect, &name, !view.transposed, selected_here, descending);
+            paint_header(
+                ui,
+                rect,
+                &name,
+                !view.transposed,
+                selected_here,
+                descending,
+                appearance,
+            );
             let hit = ui.interact(rect, id.with(("row", row)), Sense::click_and_drag());
             let area = GridArea {
                 rows: row..row + 1,
@@ -729,23 +934,22 @@ pub(super) fn show(
                 ui.memory_mut(|memory| memory.request_focus(id));
                 select_header(ui, view, state, &area, (!view.transposed).then_some(row));
             }
-            if view.transposed {
-                hit.context_menu(|ui| {
-                    headers_menu(ui, view, || view.column_list(&area));
-                    sort_menu(ui, state, row, &mut sort);
-                });
-            }
             if hit.drag_started() {
                 if view.transposed {
                     DragAndDrop::set_payload(ui.ctx(), GridDrop(view.column_list(&area)));
+                } else if state.start_record_drag(ui, view, row) {
+                    grid_response.request_focus();
                 } else {
                     drag_grid(ui, view, &area, options, &mut event);
                 }
             }
+            if view.transposed && field_header(hit, view, &area, state, row, &mut sort) {
+                event = Some(GridEvent::InsertColumn(view.row_label(row).into_owned()));
+            }
         }
         ui.set_clip_rect(previous_clip);
 
-        let corner = Rect::from_min_size(header_origin, vec2(row_label_width, HEADER_HEIGHT));
+        let corner = Rect::from_min_size(header_origin, vec2(row_label_width, header_height));
         paint_header(
             ui,
             corner,
@@ -753,6 +957,7 @@ pub(super) fn show(
             false,
             false,
             None,
+            appearance,
         );
         let hit = ui
             .interact(corner, id.with("corner"), Sense::click_and_drag())
@@ -764,17 +969,38 @@ pub(super) fn show(
         if hit.drag_started() {
             DragAndDrop::set_payload(ui.ctx(), GridDrop(view.column_list(&view.area())));
         }
+        if ui.input(|i| i.pointer.primary_released()) {
+            if state.finish_drag(ui, view, body_clip, viewport.min.to_vec2(), row_height) {
+                grid_response.request_focus();
+                ui.ctx().request_repaint();
+            }
+            state.selecting = None;
+            state.drag_offset = None;
+            state.drag_press = None;
+        }
     });
     if let Some((column, width)) = resize_to {
+        if state.settings.remember_width && !view.transposed {
+            if state.widths.len() >= 1024 {
+                state.widths.clear();
+            }
+            state
+                .widths
+                .insert(view.grid.columns[column].name.clone(), width);
+        }
         state.columns.widths[column] = width;
         state.columns.update_edges();
+        ui.ctx().request_repaint();
     }
     if let Some(change) = sort {
         state.set_sort(view, change);
         ui.ctx().request_repaint();
     }
     show_drag_preview(ui, id);
-    event
+    if state.show_value && focus != state.selection.focus {
+        ui.ctx().request_repaint();
+    }
+    event.or(value_event)
 }
 
 fn select_header(
@@ -790,6 +1016,9 @@ fn select_header(
         state
             .selection
             .toggle_record(view, record, state.selection_explicit);
+    } else if ui.input(|input| input.modifiers.shift) {
+        let row_header = record.is_some() != view.transposed;
+        state.selection.extend_header(area, row_header);
     } else {
         state.selection.set(area);
     }
@@ -834,12 +1063,33 @@ fn sort_menu(
     }
 }
 
-fn cell_rect(origin: Pos2, gutter: f32, edges: &[f32], point: Point) -> Rect {
-    let y = origin.y + HEADER_HEIGHT + point.row as f32 * ROW_HEIGHT;
+fn cell_rect(
+    origin: Pos2,
+    gutter: f32,
+    edges: &[f32],
+    point: Point,
+    row_height: f32,
+    header_height: f32,
+) -> Rect {
+    let y = origin.y + header_height + point.row as f32 * row_height;
     Rect::from_min_max(
         pos2(origin.x + gutter + edges[point.column], y),
-        pos2(origin.x + gutter + edges[point.column + 1], y + ROW_HEIGHT),
+        pos2(origin.x + gutter + edges[point.column + 1], y + row_height),
     )
+}
+
+fn grid_lines(style: Appearance, dark: bool) -> Option<Color32> {
+    match style.lines {
+        Some([r, g, b]) => Some(Color32::from_rgb(r, g, b)),
+        None if !dark
+            && style.background.is_none()
+            && style.alternate.is_none()
+            && style.selected.is_none() =>
+        {
+            Some(crate::ui::theme::CONTROL)
+        }
+        None => None,
+    }
 }
 
 fn paint_cell(
@@ -847,13 +1097,17 @@ fn paint_cell(
     rect: Rect,
     cell: &Cell,
     row: usize,
-    selected: bool,
-    focused: bool,
-    found: bool,
+    (selected, focused, found): (bool, bool, bool),
+    prefs: &GridSettings,
+    kind: &str,
 ) {
+    let style = prefs.appearance[0];
     let visuals = ui.visuals();
     let painter = ui.painter().with_clip_rect(rect.shrink2(vec2(2.0, 0.0)));
-    let background = if selected {
+    let classic_selection = selected && !visuals.dark_mode;
+    let background = if classic_selection {
+        crate::ui::theme::HIGHLIGHT
+    } else if selected {
         visuals.selection.bg_fill
     } else if found && visuals.dark_mode {
         Color32::from_rgb(90, 73, 20)
@@ -863,6 +1117,15 @@ fn paint_cell(
         visuals.extreme_bg_color
     } else {
         visuals.faint_bg_color
+    };
+    let background = if selected {
+        color(style.selected, background)
+    } else if found {
+        background
+    } else if row.is_multiple_of(2) {
+        color(style.background, background)
+    } else {
+        color(style.alternate.or(style.background), background)
     };
     ui.painter().rect_filled(rect, 0.0, background);
     if focused {
@@ -878,12 +1141,37 @@ fn paint_cell(
     } else {
         (rect.left_center() + vec2(4.0, 0.0), Align2::LEFT_CENTER)
     };
-    let color = match cell {
+    let ink = match cell {
+        _ if classic_selection => Color32::WHITE,
         Cell::Null => visuals.weak_text_color(),
         Cell::Unsupported(_) => Color32::from_rgb(171, 88, 41),
         _ => visuals.text_color(),
     };
-    painter.text(position, align, preview(cell), grid_font(), color);
+    let ink = if selected {
+        color(style.selected_text, ink)
+    } else if matches!(cell, Cell::Null) {
+        color(style.null, ink)
+    } else if found {
+        if visuals.dark_mode {
+            Color32::WHITE
+        } else {
+            Color32::BLACK
+        }
+    } else {
+        color(style.foreground, ink)
+    };
+    let value = format::display(prefs, cell, kind);
+    if style.italic || style.underline {
+        let galley = egui::WidgetText::from(style.text(&value, ink)).into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::TextStyle::Body,
+        );
+        painter.galley(align.anchor_size(position, galley.size()).min, galley, ink);
+    } else {
+        painter.text(position, align, value.as_ref(), style.font(), ink);
+    }
 }
 
 fn paint_header(
@@ -893,21 +1181,40 @@ fn paint_header(
     right_aligned: bool,
     selected: bool,
     descending: Option<bool>,
+    style: Appearance,
 ) {
     let visuals = ui.visuals();
-    let stroke = Stroke::new(1.0, visuals.widgets.noninteractive.bg_stroke.color);
-    let bg = if selected {
-        visuals.selection.bg_fill
+    let ink = color(style.header_text, visuals.text_color());
+    let painter = ui.painter();
+    if !visuals.dark_mode && style.header.is_none() {
+        // OpenGrid's fixed cells keep the button face and invert their bevel
+        // on selection. Reserve the blue highlight for the data itself.
+        let light = Stroke::new(1.0, Color32::WHITE);
+        let shadow = Stroke::new(1.0, Color32::from_gray(160));
+        let (top, bottom) = if selected {
+            (shadow, light)
+        } else {
+            (light, shadow)
+        };
+        painter.rect_filled(rect, 0.0, crate::ui::theme::CONTROL);
+        let edge = rect.shrink(0.5);
+        painter.hline(edge.x_range(), edge.top(), top);
+        painter.vline(edge.left(), edge.y_range(), top);
+        painter.hline(edge.x_range(), edge.bottom(), bottom);
+        painter.vline(edge.right(), edge.y_range(), bottom);
     } else {
-        visuals.widgets.inactive.bg_fill
-    };
-    ui.painter().rect_filled(rect, 0.0, bg);
-    ui.painter()
-        .line_segment([rect.right_top(), rect.right_bottom()], stroke);
-    ui.painter()
-        .line_segment([rect.left_bottom(), rect.right_bottom()], stroke);
+        let bg = if selected {
+            visuals.selection.bg_fill
+        } else {
+            color(style.header, visuals.widgets.inactive.bg_fill)
+        };
+        let stroke = Stroke::new(1.0, visuals.widgets.noninteractive.bg_stroke.color);
+        painter.rect_filled(rect, 0.0, bg);
+        painter.vline(rect.right(), rect.y_range(), stroke);
+        painter.hline(rect.x_range(), rect.bottom(), stroke);
+    }
     let (pos, align) = if right_aligned {
-        (rect.right_center() - vec2(6.0, 0.0), Align2::RIGHT_CENTER)
+        (rect.right_center() - vec2(4.0, 0.0), Align2::RIGHT_CENTER)
     } else {
         (rect.left_center() + vec2(5.0, 0.0), Align2::LEFT_CENTER)
     };
@@ -917,27 +1224,21 @@ fn paint_header(
         paint_sort_indicator(ui.painter(), center, descending, visuals.text_color());
         text_rect.max.x = center.x - 6.0;
     }
-    ui.painter().with_clip_rect(text_rect).text(
-        pos,
-        align,
-        text,
-        grid_font(),
-        visuals.text_color(),
+    let galley = egui::WidgetText::from(style.text(text, ink)).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        (text_rect.width() - 4.0).max(1.0),
+        egui::TextStyle::Body,
     );
-}
-
-fn preview(cell: &Cell) -> &str {
-    if *cell == Cell::Null {
-        return "<null>";
-    }
-    let text = cell.text();
-    let last = text.floor_char_boundary(text.len().min(300));
-    text[..last].lines().next().unwrap_or_default()
-}
-
-fn font_width(ui: &Ui, value: &str) -> f32 {
+    let start = align.anchor_size(pos, galley.size()).min;
     ui.painter()
-        .layout_no_wrap(value.to_owned(), grid_font(), Color32::WHITE)
+        .with_clip_rect(text_rect)
+        .galley(start, galley, visuals.text_color());
+}
+
+fn font_width(ui: &Ui, face: Appearance, value: &str) -> f32 {
+    ui.painter()
+        .layout_no_wrap(value.to_owned(), face.font(), Color32::WHITE)
         .size()
         .x
 }
@@ -1048,7 +1349,9 @@ fn handle_cell(
     }
     if hit.drag_started() {
         ui.memory_mut(|memory| memory.request_focus(id));
-        if inside && state.selection_explicit {
+        let area = state.selection.area(view);
+        let multiple = area.rows.len() > 1 || area.columns.len() > 1;
+        if inside && state.selection_explicit && (multiple || modifiers.alt) && !modifiers.shift {
             let request = state.request(
                 view,
                 Transfer::Copy,
@@ -1061,7 +1364,8 @@ fn handle_cell(
         } else {
             state.selection.select(point, modifiers.shift);
             state.selection_explicit = true;
-            state.selecting = true;
+            state.selecting = Some(drag::Drag::Cells);
+            ui.ctx().request_repaint();
         }
     }
     hit.context_menu(|ui| {
@@ -1072,6 +1376,10 @@ fn handle_cell(
         ui.separator();
         if let Some(request) = output_menu(ui, view, state, options) {
             *event = Some(GridEvent::Output(Box::new(request)));
+        }
+        if ui.button("Copy/Export Options…").clicked() {
+            *event = Some(GridEvent::FormatOptions);
+            ui.close();
         }
         if ui.button("Select All").clicked() {
             state.select_all(view);
@@ -1084,12 +1392,41 @@ fn handle_cell(
     });
 }
 
+fn field_header(
+    hit: Response,
+    view: GridView<'_>,
+    area: &GridArea,
+    state: &GridState,
+    field: usize,
+    sort: &mut Option<Option<SortColumn>>,
+) -> bool {
+    let mut insert = hit.double_clicked() && hit.ctx.input(|input| input.modifiers.ctrl);
+    hit.context_menu(|ui| {
+        if ui
+            .button("Insert at Cursor")
+            .on_hover_text("Ctrl+double-click a field name")
+            .clicked()
+        {
+            insert = true;
+            ui.close();
+        }
+        headers_menu(ui, view, || view.column_list(area));
+        sort_menu(ui, state, field, sort);
+    });
+    hit.on_hover_ui(|ui| {
+        let column = &view.grid.columns[field];
+        ui.strong(&column.name);
+        ui.label(&column.data_type);
+    });
+    insert
+}
+
 fn headers_menu(ui: &mut Ui, view: GridView<'_>, selected: impl FnOnce() -> String) {
-    if ui.button("Copy Headers").clicked() {
+    if ui.button("Copy Column Header").clicked() {
         ui.ctx().copy_text(selected());
         ui.close();
     }
-    if ui.button("Copy All Headers").clicked() {
+    if ui.button("Copy All Column Headers").clicked() {
         ui.ctx().copy_text(view.column_list(&view.area()));
         ui.close();
     }
@@ -1124,7 +1461,8 @@ pub(super) fn output_menu(
     let selected = state.selection.area(view);
     let has_data = !selected.rows.is_empty() && !selected.columns.is_empty();
     let menu = |ui: &mut Ui, operation: Transfer, scope| {
-        let choose_format = ui.input(|input| input.modifiers.shift);
+        let choose_format =
+            matches!(operation, Transfer::ExportAndOpen) || ui.input(|input| input.modifiers.shift);
         state.request_scope(view, operation, options, scope, choose_format)
     };
     if ui
@@ -1134,6 +1472,7 @@ pub(super) fn output_menu(
         request = Some(menu(ui, Transfer::Copy, Scope::Selection));
         ui.close();
     }
+    headers_menu(ui, view, || state.selected_headers(view));
     ui.add_enabled_ui(has_data, |ui| {
         ui.menu_button("Copy As", |ui| {
             if ui.button("Copy with Options…").clicked() {
@@ -1178,11 +1517,14 @@ pub(super) fn output_menu(
         ui.close();
     }
     ui.separator();
-    headers_menu(ui, view, || state.selected_headers(view));
-    ui.separator();
     for (label, operation, scope) in [
         ("Open in Editor", Transfer::Open, Scope::Selection),
         ("Export…", Transfer::Export, Scope::Selection),
+        (
+            "Export and Shell Open…",
+            Transfer::ExportAndOpen,
+            Scope::Selection,
+        ),
     ] {
         if ui.add_enabled(has_data, egui::Button::new(label)).clicked() {
             request = Some(menu(ui, operation, scope));
@@ -1204,7 +1546,7 @@ fn keyboard(
     view: GridView<'_>,
     state: &mut GridState,
     options: OutputOptions,
-    page: usize,
+    page: Page,
 ) -> KeyboardEvent {
     let (rows, columns) = view.size();
     if rows == 0 || columns == 0 || !ui.memory(|memory| memory.has_focus(id)) {
@@ -1271,20 +1613,34 @@ fn keyboard(
             match key {
                 Key::ArrowUp => point.row = point.row.saturating_sub(1),
                 Key::ArrowDown => point.row = (point.row + 1).min(rows - 1),
+                Key::ArrowLeft if state.settings.wrap && point.column == 0 && point.row > 0 => {
+                    point.row -= 1;
+                    point.column = columns - 1;
+                }
+                Key::ArrowRight
+                    if state.settings.wrap
+                        && point.column + 1 == columns
+                        && point.row + 1 < rows =>
+                {
+                    point.row += 1;
+                    point.column = 0;
+                }
                 Key::ArrowLeft => point.column = point.column.saturating_sub(1),
                 Key::ArrowRight => point.column = (point.column + 1).min(columns - 1),
-                Key::PageUp => point.row = point.row.saturating_sub(page),
-                Key::PageDown => point.row = (point.row + page).min(rows - 1),
+                Key::PageUp => point.row = page.target(RecordMove::PageUp, point.row, rows),
+                Key::PageDown => point.row = page.target(RecordMove::PageDown, point.row, rows),
                 Key::Home => {
-                    point.column = 0;
                     if modifiers.command || modifiers.ctrl {
                         point.row = 0;
+                    } else {
+                        point.column = 0;
                     }
                 }
                 Key::End => {
-                    point.column = columns - 1;
                     if modifiers.command || modifiers.ctrl {
                         point.row = rows - 1;
+                    } else {
+                        point.column = columns - 1;
                     }
                 }
                 _ => {}

@@ -766,6 +766,34 @@ fn progressive_query_delivers_the_same_rows_and_loads_large_values_on_demand()
             .any(|event| matches!(event, Event::LobPreviews(values)
         if values.iter().any(|(key, value)| *key == id && value.text() == "x".repeat(20_000))))
     );
+
+    // A CLOB of exactly 64 KiB used to disappear in the original worksheet.
+    let prefix = [lob; 16].join(" || ");
+    for length in [65_535, 65_536, 65_537] {
+        let query = format!(
+            "SELECT {prefix} || TO_CLOB(RPAD('y', {}, 'y')) AS BODY FROM SYS.DUAL",
+            length - 64_000
+        );
+        let result = invoke(&worker, progressive(&query, 1))?;
+        let Cell::DeferredLob(handle) = &grid(&result)?.rows[0][0] else {
+            return Err("Expected a deferred CLOB at the 64 KiB boundary".into());
+        };
+        let id = handle.id();
+        let expected = format!("{}{}", "x".repeat(64_000), "y".repeat(length - 64_000));
+        for task in [
+            Task::ReadLobPreviews(vec![id]),
+            Task::ReadLobValues(vec![id]),
+        ] {
+            let events = invoke(&worker, task)?;
+            assert!(
+                events
+                    .iter()
+                    .any(|event| matches!(event, Event::LobPreviews(values)
+                if values.iter().any(|(key, value)| *key == id && value.text() == expected))),
+                "CLOB mismatch at {length} bytes"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -836,6 +864,7 @@ fn large_lob_export_reads_the_entire_value_after_preview() -> Result<(), Box<dyn
             let source = std::sync::Arc::new(grid(&result)?.clone());
             let path = folder.path().join(format.extension());
             let export = sqltools_rust::oracle::GridFileExport {
+                options: Default::default(),
                 path: path.clone(),
                 area: sqltools_rust::oracle::GridView::new(&source, false).area(),
                 grid: source,

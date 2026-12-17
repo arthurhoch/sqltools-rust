@@ -133,6 +133,7 @@ pub struct GridView<'a> {
     pub transposed: bool,
     order: Option<&'a [usize]>,
     included: Option<&'a dyn Fn(usize, usize) -> bool>,
+    export_options: Option<&'a super::ExportOptions>,
     lob_values: Option<&'a HashMap<u64, Cell>>,
 }
 
@@ -143,7 +144,15 @@ impl<'a> GridView<'a> {
             transposed,
             order: None,
             included: None,
+            export_options: None,
             lob_values: None,
+        }
+    }
+
+    pub(crate) fn configured(self, options: &'a super::ExportOptions) -> Self {
+        Self {
+            export_options: Some(options),
+            ..self
         }
     }
 
@@ -213,12 +222,18 @@ impl<'a> GridView<'a> {
         if self.transposed {
             Cow::Owned((column + 1).to_string())
         } else {
+            if self.export_options.is_some_and(|o| o.lowercase) {
+                return Cow::Owned(self.grid.columns[column].name.to_lowercase());
+            }
             Cow::Borrowed(&self.grid.columns[column].name)
         }
     }
 
     pub fn row_label(self, row: usize) -> Cow<'a, str> {
         if self.transposed {
+            if self.export_options.is_some_and(|o| o.lowercase) {
+                return Cow::Owned(self.grid.columns[row].name.to_lowercase());
+            }
             Cow::Borrowed(&self.grid.columns[row].name)
         } else {
             Cow::Owned((row + 1).to_string())
@@ -393,31 +408,54 @@ impl<'a> GridView<'a> {
         options: GridOutput<'_>,
         delimiter: u8,
     ) -> io::Result<String> {
-        let mut writer = csv::WriterBuilder::new()
-            .delimiter(delimiter)
+        let standard = super::ExportOptions::default();
+        let dialect = if delimiter == b',' {
+            self.export_options.unwrap_or(&standard)
+        } else {
+            &standard
+        };
+        dialect.validate().map_err(io::Error::other)?;
+        let mut writer = dialect
+            .writer()
+            .delimiter(if delimiter == b',' {
+                dialect.delimiter as u8
+            } else {
+                delimiter
+            })
             .flexible(options.table.is_some() || options.query.is_some())
             .from_writer(Vec::new());
         if let Some(table) = options.table {
-            writer.write_record(["Table", table])?;
+            writer.write_record(["Table", &dialect.csv_text(table)])?;
         }
         if let Some(query) = options.query {
-            writer.write_record(["Query", query])?;
+            writer.write_record(["Query", &dialect.csv_text(query)])?;
         }
         if options.headers && !self.transposed {
             writer.write_record(
                 area.columns
                     .clone()
-                    .map(|column| &self.grid.columns[column].name),
+                    .map(|column| dialect.csv_text(&self.header(column)).into_owned()),
             )?;
         }
         for row in area.rows.clone() {
             let label = (options.headers && self.transposed).then(|| self.row_label(row));
-            writer.write_record(
-                label
-                    .as_deref()
-                    .into_iter()
-                    .chain(area.columns.clone().map(|column| self.value(row, column))),
-            )?;
+            if let Some(label) = label {
+                writer.write_field(dialect.csv_text(&label).as_bytes())?;
+            }
+            for col in area.columns.clone() {
+                let value = self.value(row, col);
+                if !dialect.prefix.is_empty() && matches!(self.cell(row, col), Some(Cell::Text(_)))
+                {
+                    writer.write_field(
+                        dialect
+                            .csv_text(&format!("{}{value}", dialect.prefix))
+                            .as_bytes(),
+                    )?;
+                } else {
+                    writer.write_field(dialect.csv_text(value).as_bytes())?;
+                }
+            }
+            writer.write_record(None::<&[u8]>)?;
         }
         let mut bytes = writer.into_inner().map_err(|error| error.into_error())?;
         if delimiter == b'\t' && bytes.last() == Some(&b'\n') {
@@ -523,7 +561,14 @@ impl<'a> GridView<'a> {
     }
 
     fn xml(self, area: &GridArea, attributes: bool, options: GridOutput<'_>) -> String {
-        let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<data>\n");
+        let default = super::ExportOptions::default();
+        let dialect = self
+            .export_options
+            .filter(|o| o.validate().is_ok())
+            .unwrap_or(&default);
+        let root = &dialect.xml_root;
+        let record = &dialect.xml_record;
+        let mut out = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<{root}>\n");
         for (tag, content) in [("table-name", options.table), ("query", options.query)] {
             if let Some(content) = content {
                 let _ = write!(out, "  <{tag}>");
@@ -541,6 +586,11 @@ impl<'a> GridView<'a> {
                 } else {
                     xml_name(&self.header(column))
                 };
+                let name = match dialect.field_case {
+                    super::FieldCase::Lower => name.to_lowercase(),
+                    super::FieldCase::Upper => name.to_uppercase(),
+                    super::FieldCase::Header => name,
+                };
                 let mut unique = name.clone();
                 let mut suffix = 2;
                 while !used.insert(unique.clone()) {
@@ -552,9 +602,9 @@ impl<'a> GridView<'a> {
             .collect();
         for row in area.rows.clone() {
             if attributes {
-                out.push_str("  <record");
+                let _ = write!(out, "  <{record}");
             } else {
-                out.push_str("  <record>\n");
+                let _ = writeln!(out, "  <{record}>");
             }
             for (col, name) in area.columns.clone().zip(&names) {
                 if matches!(self.cell(row, col), None | Some(Cell::Null)) {
@@ -571,9 +621,13 @@ impl<'a> GridView<'a> {
                     let _ = writeln!(out, "</{name}>");
                 }
             }
-            out.push_str(if attributes { "/>\n" } else { "  </record>\n" });
+            if attributes {
+                out.push_str("/>\n");
+            } else {
+                let _ = writeln!(out, "  </{record}>");
+            }
         }
-        out.push_str("</data>\n");
+        let _ = writeln!(out, "</{root}>");
         out
     }
 

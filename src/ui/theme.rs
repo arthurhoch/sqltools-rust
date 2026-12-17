@@ -6,6 +6,139 @@ use eframe::egui::{
 };
 use image::ImageFormat;
 
+// SQLTools 2.0 uses separate palettes for Windows lists, checked toolbar
+// buttons and the worksheet. These are the light Windows system colours.
+pub(super) const HIGHLIGHT: Color32 = Color32::from_rgb(0, 120, 215);
+pub(super) const CONTROL: Color32 = Color32::from_gray(240);
+pub(super) const CHECKED: Color32 = Color32::from_rgb(204, 232, 255);
+pub(super) const STRIPE: Color32 = Color32::from_gray(247);
+pub(super) const SQL_BOLD: &str = "SQLTools Bold Monospace";
+pub(super) const TAB_BOLD: &str = "SQLTools Active Tab";
+
+pub(super) fn list_selection(focused: bool) -> (Color32, Color32) {
+    if focused {
+        (HIGHLIGHT, Color32::WHITE)
+    } else {
+        (CONTROL, Color32::BLACK)
+    }
+}
+
+pub(super) const LIST_ICON_SIZE: f32 = 16.0;
+
+pub(super) fn list_button(
+    ui: &mut Ui,
+    icon: Option<egui::Image<'static>>,
+    title: &str,
+    selected: bool,
+    size: egui::Vec2,
+) -> egui::Response {
+    let focused = ui.memory(|memory| memory.has_focus(ui.next_auto_id()));
+    let classic = selected && !ui.visuals().dark_mode;
+    let (fill, ink) = list_selection(focused);
+    let mut text = egui::RichText::new(title);
+    if classic {
+        text = text.color(ink);
+    }
+    // The file toolbar ships 19px images, while the object strip uses 16px.
+    // Both must fit the size reserved by the virtual list.
+    let icon = icon.map(|image| image.fit_to_exact_size(egui::Vec2::splat(LIST_ICON_SIZE)));
+    let mut button = egui::Button::opt_image_and_text(icon, Some(text.into()))
+        .right_text(())
+        .selected(selected)
+        .frame_when_inactive(selected)
+        .min_size(size)
+        .truncate();
+    if classic {
+        button = button.fill(fill).stroke(Stroke::NONE);
+    }
+    let response = ui.add(button);
+    if response.clicked() {
+        response.request_focus();
+    }
+    response
+}
+
+// Preserve the original Rust button style locally, independent of dock tabs.
+pub(super) fn result_bar_style(ui: &mut Ui) {
+    let style = ui.style_mut();
+    style
+        .text_styles
+        .insert(egui::TextStyle::Body, FontId::proportional(11.3));
+    style
+        .text_styles
+        .insert(egui::TextStyle::Button, FontId::proportional(11.3));
+    style
+        .text_styles
+        .insert(egui::TextStyle::Small, FontId::proportional(10.7));
+    let visuals = &mut style.visuals;
+    if !visuals.dark_mode {
+        visuals.selection.bg_fill = Color32::from_rgb(167, 209, 255);
+        visuals.selection.stroke = Stroke::new(2.0, Color32::from_rgb(0, 57, 122));
+        visuals.widgets.inactive.bg_stroke.color = Color32::from_rgb(94, 105, 118);
+        visuals.widgets.hovered.bg_stroke.color = Color32::from_rgb(36, 80, 134);
+        visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(230, 240, 253);
+        visuals.widgets.hovered.bg_fill = visuals.widgets.hovered.weak_bg_fill;
+        visuals.widgets.active.weak_bg_fill = Color32::from_rgb(205, 226, 252);
+        visuals.widgets.active.bg_fill = visuals.widgets.active.weak_bg_fill;
+        visuals.widgets.active.bg_stroke = visuals.selection.stroke;
+    }
+}
+
+pub(super) fn dock_tab(ui: &mut Ui, label: &str, selected: bool, width: f32) -> egui::Response {
+    let mut button = egui::Button::selectable(selected, label)
+        .min_size(vec2(width, 20.0))
+        .truncate();
+    if !ui.visuals().dark_mode && selected {
+        button = button.fill(CONTROL).stroke(Stroke::NONE);
+    }
+    let response = ui.add(button);
+    if !ui.visuals().dark_mode {
+        let rect = response.rect.shrink(0.5);
+        if selected {
+            let edge = if response.has_focus() {
+                ui.visuals().selection.stroke.color
+            } else {
+                Color32::from_gray(70)
+            };
+            ui.painter().add(egui::Shape::line(
+                vec![
+                    rect.left_top(),
+                    rect.left_bottom(),
+                    rect.right_bottom(),
+                    rect.right_top(),
+                ],
+                Stroke::new(1.0, edge),
+            ));
+        } else {
+            ui.painter()
+                .hline(rect.x_range(), rect.top(), ui.visuals().window_stroke);
+        }
+    }
+    response
+}
+
+pub(super) fn caption(ui: &Ui, rect: Rect, active: bool) {
+    let (top, bottom) = if active {
+        (
+            Color32::from_rgb(153, 180, 209),
+            Color32::from_rgb(185, 209, 234),
+        )
+    } else {
+        (
+            Color32::from_rgb(191, 205, 219),
+            Color32::from_rgb(215, 228, 242),
+        )
+    };
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(rect.left_top(), top);
+    mesh.colored_vertex(rect.right_top(), top);
+    mesh.colored_vertex(rect.left_bottom(), bottom);
+    mesh.colored_vertex(rect.right_bottom(), bottom);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(2, 1, 3);
+    ui.painter().add(mesh);
+}
+
 pub(crate) fn window_icon() -> Option<IconData> {
     let image = bitmap(
         include_bytes!("../../assets/SQLToolsMainFrame.ico"),
@@ -28,7 +161,66 @@ fn bitmap(data: &[u8], format: ImageFormat) -> Option<image::RgbaImage> {
 pub(super) const GRID_FONT: &str = "SQLTools Grid";
 
 pub(super) fn grid_font() -> FontId {
-    FontId::new(10.7, FontFamily::Name(GRID_FONT.into()))
+    FontId::new(11.0, FontFamily::Name(GRID_FONT.into()))
+}
+
+pub(super) fn sidebar_spacing(ui: &mut Ui) {
+    panel_scrollbars(ui);
+    let style = ui.style_mut();
+    let scroll = &mut style.spacing.scroll;
+    scroll.bar_width = 10.0;
+    scroll.bar_inner_margin = 5.0;
+    scroll.bar_outer_margin = 3.0;
+    if !style.visuals.dark_mode {
+        style.visuals.widgets.inactive.fg_stroke.color = Color32::from_gray(128);
+    }
+}
+
+pub(super) fn panel_scrollbars(ui: &mut Ui) {
+    // Reserve the hit target and a gap on both sides, even when hovering.
+    let style = ui.style_mut();
+    style.spacing.scroll = egui::style::ScrollStyle {
+        bar_width: 8.0,
+        bar_inner_margin: 4.0,
+        bar_outer_margin: 4.0,
+        handle_min_length: 24.0,
+        foreground_color: true,
+        ..egui::style::ScrollStyle::solid()
+    };
+    style.spacing.scroll.fade.strength = 0.0;
+    // egui uses the inactive foreground for the resting scroll handle.
+    style.visuals.widgets.inactive.fg_stroke.color = if style.visuals.dark_mode {
+        Color32::from_gray(185)
+    } else {
+        Color32::from_gray(105)
+    };
+}
+
+pub(super) fn paint_close_button(ui: &Ui, response: &egui::Response) {
+    let center = response.rect.center();
+    let rect = Rect::from_center_size(center, vec2(13.0, 13.0));
+    let fill = if response.is_pointer_button_down_on() {
+        Color32::from_rgb(147, 39, 47)
+    } else if response.hovered() {
+        Color32::from_rgb(218, 54, 64)
+    } else {
+        Color32::from_rgb(183, 66, 76)
+    };
+    ui.painter().rect_filled(rect, 0, fill);
+    for offset in [vec2(3.0, 3.0), vec2(3.0, -3.0)] {
+        ui.painter().line_segment(
+            [center - offset, center + offset],
+            Stroke::new(1.3, Color32::WHITE),
+        );
+    }
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            response.rect,
+            0,
+            ui.visuals().selection.stroke,
+            egui::StrokeKind::Inside,
+        );
+    }
 }
 
 pub(super) fn load_fonts(context: &Context) {
@@ -44,6 +236,20 @@ pub(super) fn load_fonts(context: &Context) {
         ],
     ) {
         install(&mut fonts, "SQLTools Courier", FontFamily::Monospace, data);
+    }
+    let bold = FontFamily::Name(SQL_BOLD.into());
+    fonts
+        .families
+        .insert(bold.clone(), fonts.families[&FontFamily::Monospace].clone());
+    if let Some(data) = load_font(
+        &dirs,
+        &[
+            "courbd.ttf",
+            "Courier New Bold.ttf",
+            "LiberationMono-Bold.ttf",
+        ],
+    ) {
+        install(&mut fonts, "SQLTools Courier Bold", bold, data);
     }
     if let Some(data) = load_font(
         &dirs,
@@ -61,6 +267,21 @@ pub(super) fn load_fonts(context: &Context) {
         .get(&FontFamily::Proportional)
         .cloned()
         .unwrap_or_default();
+    let tab_bold = FontFamily::Name(TAB_BOLD.into());
+    fonts
+        .families
+        .insert(tab_bold.clone(), proportional.clone());
+    if let Some(data) = load_font(
+        &dirs,
+        &[
+            "tahomabd.ttf",
+            "Tahoma Bold.ttf",
+            "segoeuib.ttf",
+            "LiberationSans-Bold.ttf",
+        ],
+    ) {
+        install(&mut fonts, "SQLTools Shell Bold", tab_bold, data);
+    }
     let grid = FontFamily::Name(GRID_FONT.into());
     fonts.families.insert(grid.clone(), proportional);
     if let Some(data) = load_font(
@@ -68,6 +289,27 @@ pub(super) fn load_fonts(context: &Context) {
         &["Verdana.ttf", "verdana.ttf", "LiberationSans-Regular.ttf"],
     ) {
         install(&mut fonts, "SQLTools Verdana", grid, data);
+    }
+    for (name, normal, bold) in [
+        ("Verdana", "verdana.ttf", "verdanab.ttf"),
+        ("Consolas", "consola.ttf", "consolab.ttf"),
+        ("Segoe UI", "segoeui.ttf", "segoeuib.ttf"),
+        ("Microsoft Sans Serif", "micross.ttf", "tahomabd.ttf"),
+    ] {
+        for (suffix, file) in [("", normal), (" Bold", bold)] {
+            if name == "Verdana" && suffix.is_empty() {
+                continue;
+            }
+            let face = format!("Grid {name}{suffix}");
+            let family = FontFamily::Name(face.clone().into());
+            fonts.families.insert(
+                family.clone(),
+                fonts.families[&FontFamily::Proportional].clone(),
+            );
+            if let Some(data) = load_font(&dirs, &[file]) {
+                install(&mut fonts, &face, family, data);
+            }
+        }
     }
     super::editor::install_tab_fonts(&mut fonts);
     context.set_fonts(fonts);
@@ -207,6 +449,7 @@ pub(super) struct Icons {
 struct Strip {
     texture: TextureHandle,
     dark_texture: TextureHandle,
+    disabled_texture: TextureHandle,
     count: usize,
     size: f32,
     uv_step: f32,
@@ -261,12 +504,15 @@ impl Icons {
         hint: &str,
         enabled: bool,
     ) -> bool {
-        let button = if let Some(icon) = self.image(toolbar, index, ui.visuals().dark_mode) {
-            egui::Button::image(icon)
-                .frame(false)
-                .min_size(vec2(23.0, 22.0))
+        let icon = self.toolbar(toolbar).and_then(|strip| {
+            strip.image(index, ui.visuals().dark_mode, enabled && ui.is_enabled())
+        });
+        let button = if let Some(icon) = icon {
+            egui::Button::new(icon)
+                .frame_when_inactive(false)
+                .min_size(vec2(26.0, 26.0))
         } else {
-            egui::Button::new(hint).frame(false)
+            egui::Button::new(hint).frame_when_inactive(false)
         };
         let response = ui
             .add_enabled(enabled, button)
@@ -284,20 +530,54 @@ impl Icons {
         response.clicked()
     }
 
+    pub(super) fn result_tool(
+        &self,
+        ui: &mut Ui,
+        index: usize,
+        hint: &str,
+        enabled: bool,
+        selected: bool,
+    ) -> bool {
+        let icon = self.results.as_ref().and_then(|strip| {
+            strip.image(index, ui.visuals().dark_mode, enabled && ui.is_enabled())
+        });
+        let button = match icon {
+            Some(icon) => egui::Button::new(icon),
+            None => egui::Button::new(hint),
+        };
+        let response = ui
+            .add_enabled(
+                enabled,
+                button
+                    .frame_when_inactive(selected)
+                    .selected(selected)
+                    .min_size(vec2(20.0, 20.0)),
+            )
+            .on_hover_text(hint)
+            .on_disabled_hover_text(hint);
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(egui::Role::Button, enabled, selected, hint)
+        });
+        response.clicked()
+    }
+
     pub(super) fn image(
         &self,
         toolbar: Toolbar,
         index: usize,
         dark: bool,
     ) -> Option<egui::Image<'static>> {
-        let strip = match toolbar {
+        self.toolbar(toolbar)?.image(index, dark, true)
+    }
+
+    fn toolbar(&self, toolbar: Toolbar) -> Option<&Strip> {
+        match toolbar {
             Toolbar::File => &self.file,
             Toolbar::Connection => &self.connection,
             Toolbar::Sql => &self.sql,
             Toolbar::Results => &self.results,
         }
-        .as_ref()?;
-        strip.image(index, dark)
+        .as_ref()
     }
 
     pub(super) fn object(&self, kind: &str, dark: bool) -> Option<egui::Image<'static>> {
@@ -325,12 +605,12 @@ impl Icons {
             "JAVA SOURCE" | "JAVA CLASS" | "JAVA RESOURCE" => 23,
             _ => return None,
         };
-        self.objects.as_ref()?.image(index, dark)
+        self.objects.as_ref()?.image(index, dark, true)
     }
 }
 
 impl Strip {
-    fn image(&self, index: usize, dark: bool) -> Option<egui::Image<'static>> {
+    fn image(&self, index: usize, dark: bool, enabled: bool) -> Option<egui::Image<'static>> {
         if index >= self.count {
             return None;
         }
@@ -340,6 +620,8 @@ impl Strip {
         );
         let texture = if dark {
             &self.dark_texture
+        } else if !enabled {
+            &self.disabled_texture
         } else {
             &self.texture
         };
@@ -370,9 +652,14 @@ fn strip(
         ColorImage::from_rgba_unmultiplied([width, height], image.as_raw()),
         TextureOptions::NEAREST,
     );
-    for pixel in image.pixels_mut().filter(|pixel| pixel[3] > 0) {
+    let mut disabled = image.clone();
+    for (pixel, muted) in image.pixels_mut().zip(disabled.pixels_mut()) {
+        if pixel[3] == 0 {
+            continue;
+        }
         let [red, green, blue, _] = pixel.0.map(u32::from);
         let brightness = (2126 * red + 7152 * green + 722 * blue) / 10000;
+        muted.0[..3].fill((60 + brightness / 2) as u8);
         let lift = 138_u32.saturating_sub(brightness);
         for channel in &mut pixel.0[..3] {
             *channel = (u32::from(*channel) + lift).min(255) as u8;
@@ -386,6 +673,11 @@ fn strip(
     Some(Strip {
         texture,
         dark_texture,
+        disabled_texture: context.load_texture(
+            format!("{name}-disabled"),
+            ColorImage::from_rgba_unmultiplied([width, height], disabled.as_raw()),
+            TextureOptions::NEAREST,
+        ),
         count: width / size,
         size: size as f32,
         uv_step: size as f32 / width as f32,
@@ -400,12 +692,18 @@ pub(super) fn apply_style(context: &Context, dark: bool) {
         egui::Visuals::light()
     };
     if !dark {
-        visuals.panel_fill = C::from_gray(240);
-        visuals.window_fill = C::from_gray(240);
+        // Keep small Courier and Tahoma strokes on physical pixels. Boost
+        // contrast in the glyph atlas once, without overpainting each line.
+        visuals.text_options.subpixel_binning = false;
+        visuals.text_options.color_transfer_function =
+            egui::epaint::FontColorTransferFunction::Gamma(0.68);
+        visuals.panel_fill = CONTROL;
+        visuals.window_fill = CONTROL;
         visuals.extreme_bg_color = C::WHITE;
-        visuals.faint_bg_color = C::from_gray(245);
+        visuals.faint_bg_color = STRIPE;
         visuals.override_text_color = Some(C::BLACK);
-        visuals.selection.bg_fill = C::from_rgb(167, 209, 255);
+        visuals.selection.bg_fill = CHECKED;
+        visuals.text_cursor.stroke = Stroke::new(1.0, C::BLACK);
         visuals.window_stroke.color = C::from_gray(160);
     }
     let (field, ink, hint, border, hover_border, focus, hover_fill, active_fill) = if dark {
@@ -424,11 +722,11 @@ pub(super) fn apply_style(context: &Context, dark: bool) {
             C::WHITE,
             C::from_gray(24),
             C::from_rgb(78, 86, 96),
-            C::from_rgb(94, 105, 118),
-            C::from_rgb(36, 80, 134),
-            C::from_rgb(0, 57, 122),
-            C::from_rgb(230, 240, 253),
-            C::from_rgb(205, 226, 252),
+            C::from_gray(118),
+            C::from_rgb(0, 102, 178),
+            C::from_rgb(0, 91, 158),
+            C::from_rgb(229, 243, 255),
+            CHECKED,
         )
     };
     visuals.text_edit_bg_color = Some(field);
@@ -478,13 +776,13 @@ pub(super) fn apply_style(context: &Context, dark: bool) {
         style.spacing.button_padding = egui::vec2(5.0, 2.0);
         style
             .text_styles
-            .insert(egui::TextStyle::Body, FontId::proportional(11.3));
+            .insert(egui::TextStyle::Body, FontId::proportional(12.0));
         style
             .text_styles
-            .insert(egui::TextStyle::Button, FontId::proportional(11.3));
+            .insert(egui::TextStyle::Button, FontId::proportional(12.0));
         style
             .text_styles
-            .insert(egui::TextStyle::Small, FontId::proportional(10.7));
+            .insert(egui::TextStyle::Small, FontId::proportional(11.0));
     });
 }
 
@@ -507,6 +805,38 @@ mod tests {
     fn contrast(left: Color32, right: Color32) -> f32 {
         let (left, right) = (luminance(left), luminance(right));
         (left.max(right) + 0.05) / (left.min(right) + 0.05)
+    }
+
+    #[test]
+    fn result_buttons_keep_their_own_selection_when_list_colours_change() {
+        let context = Context::default();
+        apply_style(&context, false);
+        let mut frame = context.run_ui(egui::RawInput::default(), |ui| {
+            let id = ui.next_auto_id();
+            ui.memory_mut(|memory| memory.request_focus(id));
+            let response = list_button(ui, None, "Orders", true, vec2(130.0, 18.0));
+            assert!(response.has_focus());
+            list_button(ui, None, "Inactive", true, vec2(130.0, 18.0));
+            ui.horizontal(|ui| {
+                result_bar_style(ui);
+                ui.add(egui::Button::selectable(true, "Results"));
+            });
+            assert_eq!(ui.visuals().selection.bg_fill, CHECKED);
+        });
+        frame.textures_delta.clear();
+        let painted = |fill| {
+            frame
+                .shapes
+                .iter()
+                .any(|shape| matches!(&shape.shape, egui::Shape::Rect(rect) if rect.fill == fill))
+        };
+        assert!(painted(Color32::from_rgb(0, 120, 215)));
+        assert!(painted(Color32::from_rgb(167, 209, 255)));
+        assert!(painted(Color32::from_gray(240)));
+        assert!(frame.shapes.iter().any(|shape| {
+            matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == "Orders"
+                && text.galley.job.sections[0].format.color == Color32::WHITE)
+        }));
     }
 
     #[test]

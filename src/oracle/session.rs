@@ -76,8 +76,25 @@ pub(super) struct Session {
     cursors: VecDeque<Fetch>,
     cursor_id: u64,
     lobs: LobPreviews,
+    pub(super) failed_history: bool,
     last_connection: SavedLogin,
     closing_session: Option<JoinHandle<()>>,
+}
+
+fn history_safe(sql: &str) -> bool {
+    let mut words = script::tokens(sql)
+        .filter(|token| token.kind == TokenKind::Word)
+        .map(|token| &sql[token.bytes]);
+    let Some(first) = words.next() else {
+        return true;
+    };
+    if ["CONNECT", "CONN", "PASSWORD", "IDENTIFIED"]
+        .iter()
+        .any(|word| first.eq_ignore_ascii_case(word))
+    {
+        return false;
+    }
+    !words.any(|word| word.eq_ignore_ascii_case("IDENTIFIED"))
 }
 
 impl Session {
@@ -92,6 +109,10 @@ impl Session {
             substitution: substitution.then_some(true),
             ..Self::default()
         }
+    }
+
+    pub(super) fn set_lob_options(&mut self, options: super::LobOptions) {
+        self.lobs.options = options;
     }
 
     pub(super) fn reclaim_lobs(&mut self) -> bool {
@@ -158,6 +179,7 @@ impl Session {
         ask_connection: &impl Fn(usize) -> Result<ConnectionReply>,
     ) -> Result<()> {
         check_cancel(cancel)?;
+        let for_viewer = matches!(&task, Task::ExportGridForViewer(_));
         match task {
             Task::Connect {
                 credentials,
@@ -269,11 +291,15 @@ impl Session {
             Task::ReadLobPreviews(ids) => {
                 self.read_lobs(&ids, LobRead::Preview, cancel, emit)?;
             }
-            Task::ExportGrid(export) => {
-                export.write(&mut self.lobs, cancel, |written, total| {
+            Task::ExportGrid(export) | Task::ExportGridForViewer(export) => {
+                export.write(&mut self.lobs, cancel, for_viewer, |written, total| {
                     emit(Event::ExportProgress { written, total })
                 })?;
-                emit(Event::ExportSaved(export.path));
+                emit(if for_viewer {
+                    Event::ExportReadyToOpen(export.path)
+                } else {
+                    Event::ExportSaved(export.path)
+                });
             }
             Task::ReadLobValues(ids) => {
                 self.read_lobs(&ids, LobRead::Complete, cancel, emit)?;
@@ -671,6 +697,19 @@ impl Session {
                     cancel,
                     emit,
                 );
+                // Never retain expanded substitutions or login commands in history.
+                if self.failed_history
+                    && run.worksheet
+                    && statement.command == Command::Sql
+                    && matches!(&result, Err(Error::Database { .. }))
+                    && history_safe(&expanded)
+                    && history_safe(source)
+                {
+                    emit(Event::History {
+                        sql: source.into(),
+                        summary: "Statement failed".into(),
+                    });
+                }
                 if sends_sql && self.connection.is_some() {
                     self.worksheet_connection = WorksheetConnection::Active(SystemTime::now());
                 }
@@ -1049,9 +1088,7 @@ impl Session {
         };
         let summary = format!("{summary} in {:.2}s", started.elapsed().as_secs_f64());
         emit(Event::Output(summary.clone()));
-        if !script::tokens(sql).any(|token| {
-            token.kind == TokenKind::Word && sql[token.bytes].eq_ignore_ascii_case("IDENTIFIED")
-        }) {
+        if history_safe(sql) && history_safe(source) {
             emit(Event::History {
                 sql: source.into(),
                 summary,
@@ -1533,6 +1570,17 @@ fn emit_skipped(source: &str, emit: &impl Fn(Event)) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn login_commands_stay_out_of_history_but_hierarchical_queries_remain() {
+        assert!(!super::history_safe(
+            "alter user sample identified by dummy"
+        ));
+        assert!(!super::history_safe("connect demo"));
+        assert!(super::history_safe(
+            "select level from dual connect by level < 3"
+        ));
+    }
+
     use super::*;
 
     #[test]

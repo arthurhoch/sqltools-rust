@@ -14,9 +14,37 @@ pub(super) fn focus(context: &Context) {
 }
 
 impl App {
-    pub(super) fn open_files_panel(&mut self, ui: &mut Ui) {
+    fn file_order(&self) -> Vec<usize> {
         let mut order: Vec<_> = (0..self.documents.len()).collect();
         order.sort_by_cached_key(|&index| self.documents[index].name().to_lowercase());
+        order
+    }
+
+    pub(super) fn worksheet_menu(&self, ui: &mut Ui) -> Option<usize> {
+        let order = self.file_order();
+        let height = ui.spacing().interact_size.y;
+        let screen = ui.ctx().content_rect();
+        ui.set_width((screen.width() - 32.0).clamp(120.0, 420.0));
+        let mut selected = None;
+        egui::ScrollArea::vertical()
+            .max_height((screen.height() * 0.55).min(360.0))
+            .show_rows(ui, height, order.len(), |ui, rows| {
+                for &index in &order[rows] {
+                    let doc = &self.documents[index];
+                    ui.push_id(doc.id, |ui| {
+                        if file_row(ui, doc, height, self.active == index).clicked() {
+                            selected = Some(index);
+                            ui.close();
+                        }
+                    });
+                }
+            });
+        selected
+    }
+
+    pub(super) fn open_files_panel(&mut self, ui: &mut Ui) {
+        ui.spacing_mut().item_spacing.y = 1.0;
+        let order = self.file_order();
         let current = order.iter().position(|&index| index == self.active);
         let context = ui.ctx().clone();
         let navigation =
@@ -26,8 +54,16 @@ impl App {
 
         let mut selection = navigation.map(|row| order[row]);
         let mut command = None;
-        file_columns(ui, row_height, true, false, "Name", "Location");
-        ui.separator();
+        let (mut header, _) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), row_height + 3.0),
+            Sense::hover(),
+        );
+        ui.painter().rect_filled(header, 0, ui.visuals().panel_fill);
+        ui.painter().hline(
+            header.x_range(),
+            header.bottom(),
+            ui.visuals().window_stroke,
+        );
         let scroll = egui::ScrollArea::vertical()
             .id_salt("open-files-scroll")
             .auto_shrink([false, false])
@@ -44,25 +80,7 @@ impl App {
                 for &index in &order[rows] {
                     let document = &self.documents[index];
                     ui.push_id(document.id, |ui| {
-                        let title = if document.sheet.modified {
-                            format!("{} *", document.name())
-                        } else {
-                            document.name().to_owned()
-                        };
-                        let location = document
-                            .sheet
-                            .path
-                            .as_deref()
-                            .and_then(Path::parent)
-                            .map(|parent| file_location(ui, parent));
-                        let response = file_columns(
-                            ui,
-                            row_height,
-                            false,
-                            active == index,
-                            &title,
-                            location.as_deref().unwrap_or(""),
-                        );
+                        let response = file_row(ui, document, row_height, active == index);
                         if response.clicked() || response.secondary_clicked() {
                             selection = Some(index);
                             focus(&context);
@@ -72,12 +90,20 @@ impl App {
                                 command = Some((index, action));
                             }
                         });
-                        if let Some(path) = &document.sheet.path {
-                            response.on_hover_text(path.display().to_string());
-                        }
                     });
                 }
             });
+        // Match the columns to the actual viewport, including while the bar appears.
+        header.max.x = scroll.inner_rect.right();
+        let mut heading = ui.new_child(egui::UiBuilder::new().max_rect(header));
+        file_columns(
+            &mut heading,
+            header.height(),
+            true,
+            false,
+            "Name",
+            "Location",
+        );
         ui.interact(
             scroll.inner_rect,
             list_id(),
@@ -92,6 +118,31 @@ impl App {
             self.activate_document(index);
             focus(&context);
         }
+    }
+}
+
+fn file_row(ui: &mut Ui, document: &Document, height: f32, active: bool) -> egui::Response {
+    let title = if document.sheet.modified {
+        format!("{} *", document.name())
+    } else {
+        document.name().to_owned()
+    };
+    let path = document.sheet.path.as_deref();
+    let location = path
+        .and_then(Path::parent)
+        .map(|parent| file_location(ui, parent));
+    let response = file_columns(
+        ui,
+        height,
+        false,
+        active,
+        &title,
+        location.as_deref().unwrap_or(""),
+    );
+    if let Some(path) = path {
+        response.on_hover_text(display_path(path).as_ref())
+    } else {
+        response
     }
 }
 
@@ -111,12 +162,23 @@ fn file_columns(
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), row_height), sense);
     let style = ui.style().interact_selectable(&response, highlighted);
-    if highlighted || response.hovered() {
-        ui.painter().rect_filled(rect, 0, style.weak_bg_fill);
+    let selected = highlighted && !header && !ui.visuals().dark_mode;
+    let (fill, name_color) = if selected {
+        let focused = ui.memory(|memory| memory.has_focus(list_id()))
+            || ui.layer_id().order == egui::Order::Foreground;
+        super::theme::list_selection(focused)
+    } else {
+        (style.weak_bg_fill, style.text_color())
+    };
+    if !header && (highlighted || response.hovered()) {
+        ui.painter().rect_filled(rect, 0, fill);
     }
-    let name_color = style.text_color();
     let columns = rect.shrink2(egui::vec2(8.0, 0.0));
     let split = columns.left() + columns.width() * NAME_FRACTION;
+    if header {
+        ui.painter()
+            .vline(split, rect.y_range(), ui.visuals().window_stroke);
+    }
     let name_area = egui::Rect::from_min_max(columns.min, egui::pos2(split, columns.bottom()));
     let location_area =
         egui::Rect::from_min_max(egui::pos2(split + 7.0, columns.top()), columns.max);
@@ -124,6 +186,8 @@ fn file_columns(
     let location_text = egui::RichText::new(location);
     let texts = if header {
         [name_text.strong(), location_text.strong()]
+    } else if selected {
+        [name_text, location_text.color(name_color)]
     } else {
         [name_text, location_text.weak()]
     };
@@ -151,8 +215,23 @@ fn file_columns(
 
 const NAME_FRACTION: f32 = 0.45;
 
+pub(super) fn display_path(path: &Path) -> Cow<'_, str> {
+    let full = path.to_string_lossy();
+    #[cfg(windows)]
+    if let Some(verbatim) = full.strip_prefix(r"\\?\") {
+        // Keep verbatim paths for file operations, but show familiar drive and share names.
+        if let Some(share) = verbatim.strip_prefix(r"UNC\") {
+            return Cow::Owned(format!(r"\\{share}"));
+        }
+        if matches!(verbatim.as_bytes(), [b'A'..=b'Z' | b'a'..=b'z', b':', ..]) {
+            return Cow::Owned(verbatim.to_owned());
+        }
+    }
+    full
+}
+
 fn file_location<'a>(ui: &Ui, parent: &'a Path) -> Cow<'a, str> {
-    let full = parent.to_string_lossy();
+    let full = display_path(parent);
     let width = (ui.available_width() - 16.0) * (1.0 - NAME_FRACTION) - 7.0;
     let font = egui::TextStyle::Body.resolve(ui.style());
     if ui
@@ -281,6 +360,19 @@ fn navigation_row(key: Key, current: usize, count: usize) -> Option<usize> {
 mod tests {
     use super::*;
     use crate::workspace::Worksheet;
+
+    #[cfg(windows)]
+    #[test]
+    fn location_labels_hide_only_drive_and_network_verbatim_prefixes() {
+        for (path, expected) in [
+            (r"\\?\F:\scripts", r"F:\scripts"),
+            (r"\\?\UNC\server\share", r"\\server\share"),
+            (r"\\?\Volume{123}\scripts", r"\\?\Volume{123}\scripts"),
+            (r"F:\scripts", r"F:\scripts"),
+        ] {
+            assert_eq!(display_path(Path::new(path)), expected);
+        }
+    }
 
     #[test]
     fn external_deletion_disables_disk_commands_without_discarding_the_draft() -> std::io::Result<()>

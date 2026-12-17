@@ -1,6 +1,265 @@
 use super::*;
 use crate::oracle::{Column, Grid};
 
+#[test]
+fn viewer_actions_use_the_full_grid_for_one_cell_and_preserve_a_rotated_selection() {
+    let grid = result(12);
+    let mut state = GridState::default();
+    let view = GridView::new(&grid, false);
+    state.selection.select(Point { row: 5, column: 0 }, false);
+    let quick = state.request(
+        view,
+        Transfer::Preview,
+        GridFormat::Html,
+        true,
+        false,
+        false,
+    );
+    assert_eq!(quick.area, view.area());
+    state.selection.select(Point { row: 7, column: 1 }, true);
+    state.rotate();
+    for operation in [Transfer::Preview, Transfer::ExportAndOpen] {
+        let request = state.request(
+            GridView::new(&grid, true),
+            operation,
+            GridFormat::Csv,
+            true,
+            false,
+            false,
+        );
+        assert_eq!(
+            request.render(&grid).unwrap(),
+            "ID,5,6,7\nNAME,row,row,row\n"
+        );
+    }
+}
+
+#[test]
+fn page_navigation_uses_fully_visible_records_on_both_axes() {
+    let viewport = Rect::from_min_size(pos2(5.0, 3.0), vec2(280.0, ROW_HEIGHT + ROW_HEIGHT * 5.0));
+    let page = Page::rows(viewport, ROW_HEIGHT, ROW_HEIGHT);
+    assert_eq!(page.target(RecordMove::PageDown, 2, 1000), 4);
+    assert_eq!(page.target(RecordMove::PageDown, 4, 1000), 8);
+    assert_eq!(page.target(RecordMove::PageUp, 3, 1000), 1);
+    assert_eq!(page.target(RecordMove::PageUp, 1, 1000), 0);
+    let mut columns = Columns {
+        widths: vec![60.0, 120.0, 40.0, 150.0],
+        ..Default::default()
+    };
+    columns.update_edges();
+    let rotated = Page::columns(viewport, 45.0, &columns);
+    assert_eq!(rotated.target(RecordMove::PageDown, 0, 4), 2);
+    assert_eq!(rotated.target(RecordMove::PageDown, 2, 4), 3);
+    assert_eq!(rotated.target(RecordMove::PageUp, 2, 4), 1);
+    assert_eq!(rotated.target(RecordMove::End, 0, 0), 0);
+}
+
+#[test]
+fn rotate_round_trip_preserves_disjoint_selection_and_focused_field() {
+    let grid = result(1000);
+    let mut state = GridState::default();
+    let view = GridView::new(&grid, false);
+    state.selection.select(
+        Point {
+            row: 400,
+            column: 1,
+        },
+        false,
+    );
+    state
+        .selection
+        .toggle_cell(view, Point { row: 98, column: 0 }, true);
+    state.selection_explicit = true;
+    let focus = state.selection.focus;
+    let copy = state.selected_headers(view);
+    state.rotate();
+    let rotated = GridView::new(&grid, true);
+    assert!(state.selection.includes_cell(
+        rotated,
+        Point {
+            row: 1,
+            column: 400
+        }
+    ));
+    assert!(
+        state
+            .selection
+            .includes_cell(rotated, Point { row: 0, column: 98 })
+    );
+    assert!(!state.selection.includes_cell(
+        rotated,
+        Point {
+            row: 0,
+            column: 400
+        }
+    ));
+    assert_eq!(state.current_record(true), focus.row);
+    state.rotate();
+    assert_eq!(state.selected_headers(view), copy);
+    assert!(state.selection.focus == focus && state.selection_explicit);
+    state.move_record(RecordMove::End, false, grid.rows.len());
+    assert_eq!(state.selection.focus.row, 999);
+    assert_eq!(state.selection.focus.column, focus.column);
+    state.rotate();
+    state.move_record(RecordMove::Home, true, grid.rows.len());
+    assert_eq!(state.selection.focus.column, 0);
+    assert_eq!(state.selection.focus.row, focus.column);
+}
+
+#[test]
+fn sizing_to_data_includes_preview_and_sizing_to_headers_can_shrink_it() {
+    let mut grid = result(10);
+    grid.rows[9][1] = Cell::Text("A long visible value that needs room".into());
+    let mut state = GridState::default();
+    let view = GridView::new(&grid, false);
+    let mut output = ui_test_context().run_ui(frame_input(), |ui| {
+        state.fit_columns(ui, view, true);
+        let data = state.columns.widths[1];
+        assert!(data >= font_width(ui, Default::default(), grid.rows[9][1].text()));
+        state.fit_columns(ui, view, false);
+        assert!(state.columns.widths[1] < data);
+        assert!(state.columns.widths[1] >= font_width(ui, Default::default(), "NAME"));
+        assert_eq!(
+            state.columns.edges[2],
+            state.columns.widths.iter().sum::<f32>()
+        );
+    });
+    output.textures_delta.clear();
+}
+
+#[test]
+fn header_divider_double_click_measures_values_beyond_the_first_paint_sample() {
+    let ctx = ui_test_context();
+    let mut grid = result(1000);
+    grid.rows[999][1] = Cell::Text("A late value that needs a substantially wider column".into());
+    let mut state = GridState::default();
+    let mut frame = |events| {
+        let mut handle = None;
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                events,
+                ..frame_input()
+            },
+            |ui| {
+                show(
+                    ui,
+                    "resize-grid",
+                    GridView::new(&grid, false),
+                    &mut state,
+                    OutputOptions {
+                        format: GridFormat::Tsv,
+                        headers: false,
+                    },
+                );
+                let id = ui
+                    .make_persistent_id("resize-grid")
+                    .with(("resize", 1usize));
+                handle = ctx.read_response(id).map(|r| r.rect.center());
+            },
+        );
+        output.textures_delta.clear();
+        (handle.unwrap(), state.columns.widths.clone())
+    };
+    let (pos, initial) = frame(Vec::new());
+    for pressed in [true, false, true, false] {
+        frame(vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+    }
+    let (_, resized) = frame(Vec::new());
+    assert_eq!(initial[0], resized[0]);
+    assert!(resized[1] > initial[1] + 100.0);
+}
+
+#[test]
+fn grid_home_end_and_paging_keep_the_other_axis_like_the_classic_grid() {
+    let ctx = ui_test_context();
+    let grid = result(1000);
+    let mut state = GridState::default();
+    let mut frame = |events| {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                events,
+                ..frame_input()
+            },
+            |ui| {
+                ui.memory_mut(|memory| memory.request_focus(ui.make_persistent_id("page-grid")));
+                show(
+                    ui,
+                    "page-grid",
+                    GridView::new(&grid, false),
+                    &mut state,
+                    OutputOptions {
+                        format: GridFormat::Tsv,
+                        headers: false,
+                    },
+                );
+            },
+        );
+        output.textures_delta.clear();
+        (state.selection.focus.row, state.selection.focus.column)
+    };
+    frame(Vec::new());
+    assert_eq!(frame(key_events(Key::End, Modifiers::NONE)), (0, 1));
+    let (page_end, field) = frame(key_events(Key::PageDown, Modifiers::NONE));
+    assert!(page_end > 0 && page_end < 20 && field == 1);
+    assert_eq!(frame(key_events(Key::PageUp, Modifiers::NONE)), (0, 1));
+    assert_eq!(frame(key_events(Key::End, Modifiers::CTRL)), (999, 1));
+    assert_eq!(frame(key_events(Key::Home, Modifiers::CTRL)), (0, 1));
+    assert_eq!(frame(key_events(Key::Home, Modifiers::NONE)), (0, 0));
+}
+
+#[test]
+fn classic_grid_lines_respect_the_theme_and_custom_colors() {
+    let mut style = Appearance::default();
+    assert_eq!(grid_lines(style, false), Some(crate::ui::theme::CONTROL));
+    assert_eq!(grid_lines(style, true), None);
+    style.background = Some([30, 35, 44]);
+    assert_eq!(grid_lines(style, false), None);
+    style.lines = Some([76, 81, 83]);
+    for dark in [false, true] {
+        assert_eq!(grid_lines(style, dark), Some(Color32::from_rgb(76, 81, 83)));
+    }
+}
+
+#[test]
+fn classic_grid_selection_remains_legible_on_null_and_search_hits() {
+    let context = ui_test_context();
+    crate::ui::theme::apply_style(&context, false);
+    let mut frame = context.run_ui(egui::RawInput::default(), |ui| {
+        for (row, cell) in [Cell::Null, Cell::Text("item".into())].iter().enumerate() {
+            let (rect, _) = ui.allocate_exact_size(vec2(110.0, ROW_HEIGHT), Sense::hover());
+            paint_cell(
+                ui,
+                rect,
+                cell,
+                row,
+                (true, false, true),
+                &Default::default(),
+                "VARCHAR2",
+            );
+        }
+    });
+    frame.textures_delta.clear();
+    let mut fills = 0;
+    let mut white_labels = 0;
+    for shape in &frame.shapes {
+        match &shape.shape {
+            egui::Shape::Rect(rect) if rect.fill == Color32::from_rgb(0, 120, 215) => fills += 1,
+            egui::Shape::Text(label) if label.fallback_color == Color32::WHITE => white_labels += 1,
+            _ => {}
+        }
+    }
+    assert_eq!(fills, 2);
+    assert_eq!(white_labels, 2);
+}
+
 fn result(rows: usize) -> Grid {
     let columns = ["ID", "NAME"]
         .map(|label| Column {
@@ -694,6 +953,195 @@ fn focused_grid_extends_range_with_shift_arrow_and_copies_visual_area() {
 }
 
 #[test]
+fn control_double_click_inserts_only_field_names_in_both_orientations() {
+    for transposed in [false, true] {
+        let context = ui_test_context();
+        let grid = result(3);
+        let mut state = GridState::default();
+        let mut frame = |events| {
+            let mut event = None;
+            let mut field = None;
+            let mut output = context.run_ui(
+                egui::RawInput {
+                    events,
+                    ..frame_input()
+                },
+                |ui| {
+                    event = show(
+                        ui,
+                        "fields",
+                        GridView::new(&grid, transposed),
+                        &mut state,
+                        OutputOptions {
+                            format: GridFormat::PlainText,
+                            headers: false,
+                        },
+                    );
+                    let id = ui.make_persistent_id("fields");
+                    let axis = if transposed { "row" } else { "column" };
+                    field = context.read_response(id.with((axis, 1_usize)));
+                },
+            );
+            output.textures_delta.clear();
+            (field.unwrap().rect.center(), event)
+        };
+        let pos = frame(Vec::new()).0;
+        for click in 1..=2 {
+            for pressed in [true, false] {
+                let (_, event) = frame(vec![
+                    egui::Event::ModifiersChanged(Modifiers::CTRL),
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::CTRL,
+                    },
+                ]);
+                if click == 2 && !pressed {
+                    assert!(matches!(event, Some(GridEvent::InsertColumn(name)) if name == "NAME"));
+                } else {
+                    assert!(event.is_none());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn value_panel_uses_the_sorted_cell_in_both_orientations() {
+    let context = ui_test_context();
+    let mut grid = result(4);
+    grid.rows[3][1] = Cell::Text("first line\nlast line".into());
+    let mut state = GridState::default();
+    assert!(!state.show_value);
+    state.show_value = true;
+    state.set_sort(
+        GridView::new(&grid, false),
+        Some(SortColumn {
+            column: 0,
+            descending: true,
+        }),
+    );
+    for transposed in [false, true] {
+        state.reset_orientation();
+        let focus = if transposed {
+            Point { row: 1, column: 0 }
+        } else {
+            Point { row: 0, column: 1 }
+        };
+        state.selection.select(focus, false);
+        let mut output = context.run_ui(frame_input(), |ui| {
+            let event = show(
+                ui,
+                "value-test",
+                GridView::new(&grid, transposed),
+                &mut state,
+                OutputOptions {
+                    format: GridFormat::PlainText,
+                    headers: false,
+                },
+            );
+            assert!(event.is_none());
+        });
+        output.textures_delta.clear();
+        for label in ["NAME · VARCHAR2", "first line\nlast line", "Copy value"] {
+            assert!(
+                output.shapes.iter().any(|s| matches!(&s.shape,
+                egui::Shape::Text(t) if t.galley.text() == label)),
+                "Missing {label}"
+            );
+        }
+    }
+}
+
+#[test]
+fn value_panel_only_loads_a_deferred_lob_on_explicit_request() {
+    let context = ui_test_context();
+    let mut grid = result(1);
+    let lob = crate::oracle::LobPreview::fixture(42);
+    grid.rows[0][0] = Cell::DeferredLob(lob.clone());
+    let mut state = GridState {
+        show_value: true,
+        ..Default::default()
+    };
+    let mut frame = |events| {
+        let mut event = None;
+        let mut output = context.run_ui(
+            egui::RawInput {
+                events,
+                ..frame_input()
+            },
+            |ui| {
+                event = show(
+                    ui,
+                    "lob-test",
+                    GridView::new(&grid, false),
+                    &mut state,
+                    OutputOptions {
+                        format: GridFormat::PlainText,
+                        headers: false,
+                    },
+                );
+            },
+        );
+        output.textures_delta.clear();
+        let mut load = None;
+        for shape in &output.shapes {
+            if let egui::Shape::Text(text) = &shape.shape {
+                assert_ne!(text.galley.text(), "Copy value");
+                if text.galley.text() == "Load preview…" {
+                    load = Some(text.pos + text.galley.size() / 2.0);
+                }
+            }
+        }
+        (event, load)
+    };
+    let (event, load) = frame(Vec::new());
+    assert!(event.is_none());
+    let pos = load.unwrap();
+    for pressed in [true, false] {
+        let (event, _) = frame(vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+        if pressed {
+            assert!(event.is_none());
+        } else {
+            assert!(matches!(event, Some(GridEvent::DeferredCell(_, 42))));
+        }
+    }
+    lob.cache_preview("partial…".into());
+    assert!(matches!(frame(Vec::new()), (None, None)));
+}
+
+#[test]
+fn pivot_labels_fit_rendered_names_and_shrink_with_the_viewport() {
+    let context = ui_test_context();
+    let mut grid = result(0);
+    let mut columns = Columns::default();
+    let mut output = context.run_ui(frame_input(), |ui| {
+        let short = columns.row_label_width(ui, GridView::new(&grid, true));
+        assert!(short < 134.0);
+        grid.columns[0].name = "LONG_COLUMN_NAME_".repeat(5);
+        columns = Columns::default();
+        let view = GridView::new(&grid, true);
+        assert_eq!(
+            columns.row_label_width(ui, view),
+            ui.available_width() / 3.0
+        );
+        ui.set_max_width(270.0);
+        assert_eq!(columns.row_label_width(ui, view), 90.0);
+    });
+    output.textures_delta.clear();
+}
+
+#[test]
 fn transposed_paint_cost_is_bounded_by_the_viewport() {
     let context = ui_test_context();
     let grid = result(25_000);
@@ -734,4 +1182,336 @@ fn visible_columns_skip_thousands_of_transposed_records() {
     columns.update_edges();
     assert_eq!(columns.visible(1_000_040.0..1_000_440.0), 10_000..10_005);
     assert_eq!(columns.visible(2_510_000.0..2_510_440.0), 25_000..25_000);
+}
+
+#[test]
+fn held_drag_scrolls_from_inside_the_edge_and_stops_on_release() {
+    exercise_held_drag(&result(1000));
+}
+
+#[test]
+fn held_drag_over_oracle_catalog() {
+    let tables = crate::ui::panels::sidebar_tests::catalog();
+    assert_eq!(tables.len(), 1000);
+    let mut grid = result(0);
+    grid.columns[0].name = "COLUNAS".into();
+    grid.columns[1].name = "TABLE_NAME".into();
+    grid.rows = tables
+        .into_iter()
+        .map(|table| {
+            vec![
+                Cell::Number(table.columns.len().to_string()),
+                Cell::Text(table.name),
+            ]
+        })
+        .collect();
+    exercise_held_drag(&grid);
+}
+
+fn exercise_held_drag(data: &Grid) {
+    for (pivot, header) in [(false, false), (false, true), (true, true), (true, false)] {
+        let ctx = ui_test_context();
+        let view = GridView::new(data, pivot);
+        let mut state = GridState::default();
+        let mut start = Pos2::ZERO;
+        let mut frame = |events: Vec<egui::Event>| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..frame_input()
+                },
+                |ui| {
+                    show(
+                        ui,
+                        "edge",
+                        view,
+                        &mut state,
+                        OutputOptions {
+                            format: GridFormat::Tsv,
+                            headers: false,
+                        },
+                    );
+                    let id = ui.make_persistent_id("edge");
+                    let key = if !header {
+                        id.with((0_usize, 0_usize))
+                    } else if pivot {
+                        id.with(("column", 0_usize))
+                    } else {
+                        id.with(("row", 0_usize))
+                    };
+                    if let Some(hit) = ctx.read_response(key) {
+                        start = hit.rect.center();
+                    }
+                },
+            );
+            output.textures_delta.clear();
+            (
+                start,
+                state.selection.area(view),
+                state.current_record(pivot),
+                state.drag_offset,
+            )
+        };
+        let (start, ..) = frame(vec![]);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame(vec![egui::Event::PointerMoved(start), button(start, true)]);
+        let edge = if pivot {
+            pos2(637.0, start.y)
+        } else {
+            pos2(start.x, 317.0)
+        };
+        frame(vec![egui::Event::PointerMoved(edge)]);
+        let first = frame(vec![]).2;
+        for _ in 0..60 {
+            frame(vec![]);
+        }
+        let (_, area, last, _) = frame(vec![]);
+        assert!(
+            last > first,
+            "pivot={pivot}, header={header}, first={first}, last={last}"
+        );
+        if pivot {
+            assert_eq!(area.columns, 0..last + 1);
+            assert_eq!(area.rows.len(), if header { 2 } else { 1 });
+        } else {
+            assert_eq!(area.rows, 0..last + 1);
+            assert_eq!(area.columns.len(), if header { 2 } else { 1 });
+        }
+        let near = if pivot {
+            pos2(47.0, start.y)
+        } else {
+            pos2(start.x, 22.0)
+        };
+        frame(vec![egui::Event::PointerMoved(near)]);
+        for _ in 0..15 {
+            frame(vec![]);
+        }
+        let (_, _, up, offset) = frame(vec![button(near, false)]);
+        assert!(up < last);
+        assert!(offset.is_none());
+        for _ in 0..5 {
+            assert_eq!(frame(vec![]).2, up);
+        }
+    }
+}
+
+#[test]
+fn quick_drag_between_paints_keeps_the_final_record() {
+    let ctx = ui_test_context();
+    let data = result(1000);
+    let view = GridView::new(&data, false);
+    for header in [true, false] {
+        let mut state = GridState::default();
+        let mut frame = |events| {
+            let mut points = [Pos2::ZERO; 2];
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..frame_input()
+                },
+                |ui| {
+                    show(
+                        ui,
+                        "quick",
+                        view,
+                        &mut state,
+                        OutputOptions {
+                            format: GridFormat::Csv,
+                            headers: true,
+                        },
+                    );
+                    let id = ui.make_persistent_id("quick");
+                    points = [1_usize, 7_usize].map(|r| {
+                        let key = if header {
+                            id.with(("row", r))
+                        } else {
+                            id.with((r, 0_usize))
+                        };
+                        ctx.read_response(key).unwrap().rect.center()
+                    });
+                },
+            );
+            out.textures_delta.clear();
+            points
+        };
+        let [start, end] = frame(vec![]);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame(vec![
+            egui::Event::PointerMoved(start),
+            button(start, true),
+            egui::Event::PointerMoved(end),
+            button(end, false),
+        ]);
+        let area = state.selection.area(view);
+        assert_eq!(area.rows, 1..8);
+        assert_eq!(area.columns.len(), if header { 2 } else { 1 });
+        assert!(state.selecting.is_none() && state.drag_offset.is_none());
+    }
+}
+
+#[test]
+fn fast_drag_past_an_edge_reveals_the_whole_record_without_cross_axis_scroll() {
+    let data = result(1000);
+    for pivot in [false, true] {
+        let view = GridView::new(&data, pivot);
+        let ctx = ui_test_context();
+        let mut state = GridState::default();
+        // Overflow both axes so a whole record must not reveal its last field.
+        state.settings.lines = if pivot { 6 } else { 2 };
+        let mut frame = |events| {
+            let mut selected = None;
+            let mut origin = None;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    screen_rect: Some(Rect::from_min_size(
+                        Pos2::ZERO,
+                        vec2(if pivot { 359.0 } else { 237.0 }, 179.0),
+                    )),
+                    ..frame_input()
+                },
+                |ui| {
+                    show(
+                        ui,
+                        "fast-edge",
+                        view,
+                        &mut state,
+                        OutputOptions {
+                            format: GridFormat::Csv,
+                            headers: false,
+                        },
+                    );
+                    let id = ui.make_persistent_id("fast-edge");
+                    let header = if pivot { "column" } else { "row" };
+                    selected = ctx.read_response(id.with((header, state.current_record(pivot))));
+                    origin = ctx
+                        .read_response(id.with((if pivot { "row" } else { "column" }, 0_usize)))
+                        .map(|h| h.rect.min);
+                },
+            );
+            out.textures_delta.clear();
+            (selected, origin, state.current_record(pivot))
+        };
+        let (header, origin, _) = frame(vec![]);
+        let start = header.unwrap().rect.center();
+        let end = if pivot {
+            pos2(390.0, start.y)
+        } else {
+            pos2(start.x, 196.0)
+        };
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let (_, _, last) = frame(vec![
+            egui::Event::PointerMoved(start),
+            button(start, true),
+            egui::Event::PointerMoved(end),
+            button(end, false),
+        ]);
+        assert!(last > 0);
+        for _ in 0..4 {
+            frame(vec![]);
+        }
+        let (header, after, current) = frame(vec![]);
+        let hit = header.expect("endpoint remains on screen");
+        assert_eq!(current, last);
+        assert_eq!(hit.rect, hit.interact_rect, "pivot={pivot}");
+        assert_eq!(origin.unwrap(), after.unwrap());
+        assert_eq!(hit.rect, frame(vec![]).0.unwrap().rect);
+    }
+}
+
+#[test]
+fn shift_header_keeps_the_anchor_when_extending_backwards_and_forwards() {
+    let data = result(1000);
+    for pivot in [false, true] {
+        let view = GridView::new(&data, pivot);
+        let mut selection = Selection::default();
+        let header = |n| {
+            if pivot {
+                GridArea {
+                    rows: 0..2,
+                    columns: n..n + 1,
+                }
+            } else {
+                GridArea {
+                    rows: n..n + 1,
+                    columns: 0..2,
+                }
+            }
+        };
+        selection.set(&header(4));
+        for (record, expected) in [(1, 1..5), (8, 4..9), (4, 4..5)] {
+            selection.extend_header(&header(record), !pivot);
+            let area = selection.area(view);
+            assert_eq!(selection.focus.record(pivot), record);
+            if pivot {
+                assert_eq!(area.columns, expected);
+                assert_eq!(area.rows, 0..2);
+            } else {
+                assert_eq!(area.rows, expected);
+                assert_eq!(area.columns, 0..2);
+            }
+        }
+    }
+}
+
+#[test]
+fn configured_font_and_widths_survive_query_refresh_and_wrap_at_row_end() {
+    let ctx = ui_test_context();
+    let grid = result(100);
+    let mut state = GridState::default();
+    let mut prefs = GridSettings {
+        wrap: true,
+        lines: 2,
+        ..Default::default()
+    };
+    prefs.appearance[0].size = 16;
+    state.configure(&prefs);
+    state.widths.insert("NAME".into(), 231.0);
+    state.reset_view();
+    state.selection.select(Point { row: 0, column: 1 }, false);
+    state.reveal_focus = true;
+    for events in [vec![], key_events(Key::ArrowRight, Modifiers::NONE)] {
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                events,
+                ..frame_input()
+            },
+            |ui| {
+                show(
+                    ui,
+                    "styled",
+                    GridView::new(&grid, false),
+                    &mut state,
+                    OutputOptions {
+                        headers: true,
+                        format: GridFormat::Tsv,
+                    },
+                );
+                let id = ui.make_persistent_id("styled");
+                let rect = ctx.read_response(id.with((0_usize, 1_usize))).unwrap().rect;
+                assert_eq!(rect.width(), 231.0);
+                assert!(rect.height() > 50.0);
+            },
+        );
+        out.textures_delta.clear();
+    }
+    assert_eq!(
+        (state.selection.focus.row, state.selection.focus.column),
+        (1, 0)
+    );
 }

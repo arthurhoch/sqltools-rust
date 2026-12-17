@@ -7,8 +7,9 @@ are in LICENSE.txt and NOTICE.txt.
 SQLTools adds an optional login interrupt to Config. The driver registers
 the current socket before TLS or Oracle negotiation, including on redirects.
 Cancelling shuts down that socket and wakes descriptor retry delays. Redirects
-also honor the configured TCP connection timeout. The application drops its
-duplicate socket handle when the fully initialized session is accepted.
+also honor the configured TCP connection timeout. The interrupt holds a weak
+reference to the transport's socket so cancellation targets the same Windows
+handle as the pending read. Accepting the session clears that reference.
 
 The cursor supports changing its fetch array size after the initial response.
 SQLTools uses this for scalar worksheet results after delivering the first

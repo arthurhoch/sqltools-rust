@@ -60,12 +60,39 @@ use crate::constants;
 use crate::error::Error;
 use crate::packet::Packet;
 
+// A login interrupt can borrow this socket without duplicating its OS handle.
+// Only the transport reads and writes, including when rustls owns the stream.
+struct SharedSocket(Arc<TcpStream>);
+
+impl Read for SharedSocket {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0.as_ref().read(buf)
+    }
+}
+
+impl Write for SharedSocket {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.as_ref().write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.as_ref().flush()
+    }
+}
+
 enum LowLevelTransport {
-    Tcp(TcpStream),
-    Tls(Box<TlsStream<TlsClientConnection, TcpStream>>),
+    Tcp(SharedSocket),
+    Tls(Box<TlsStream<TlsClientConnection, SharedSocket>>),
 }
 
 impl LowLevelTransport {
+    fn socket(&self) -> &TcpStream {
+        match self {
+            Self::Tcp(stream) => &stream.0,
+            Self::Tls(stream) => &stream.sock.0,
+        }
+    }
+
     /// Flushes all data to the low level transport.
     fn flush(&mut self) -> Result<(), Error> {
         match self {
@@ -76,10 +103,7 @@ impl LowLevelTransport {
 
     /// Returns the read timeout associated with the low level transport.
     pub(crate) fn get_read_timeout(&self) -> Result<Option<std::time::Duration>, Error> {
-        match self {
-            Self::Tcp(s) => Ok(s.read_timeout()?),
-            Self::Tls(s) => Ok(s.sock.read_timeout()?),
-        }
+        Ok(self.socket().read_timeout()?)
     }
 
     /// Neogtiate TLS
@@ -114,25 +138,18 @@ impl LowLevelTransport {
 
     /// Sets the read and write timeouts for the low level transport.
     pub(crate) fn set_timeout(&self, duration: Option<std::time::Duration>) -> Result<(), Error> {
-        let stream = match self {
-            Self::Tcp(s) => s,
-            Self::Tls(s) => &s.sock,
-        };
+        let stream = self.socket();
         stream.set_read_timeout(duration)?;
         Ok(stream.set_write_timeout(duration)?)
     }
 
     /// Shuts down the low-level transport.
     fn shutdown(&mut self) -> Result<(), Error> {
-        let stream = match self {
-            Self::Tcp(s) => s,
-            Self::Tls(s) => {
-                s.conn.send_close_notify();
-                s.flush()?;
-                &mut s.sock
-            }
-        };
-        let _ = stream.shutdown(std::net::Shutdown::Both);
+        if let Self::Tls(s) = self {
+            s.conn.send_close_notify();
+            s.flush()?;
+        }
+        let _ = self.socket().shutdown(std::net::Shutdown::Both);
         Ok(())
     }
 
@@ -342,6 +359,7 @@ impl Transport {
         address: &Address,
         config: &Config,
     ) -> Result<(), Error> {
+        let stream = Arc::new(stream);
         if let Some(handle) = &config.login_interrupt {
             handle.track(&stream)?;
         }
@@ -349,7 +367,7 @@ impl Transport {
         stream.set_read_timeout(None)?;
         stream.set_write_timeout(None)?;
         self.socket_num = get_socket_num(&stream);
-        self.low_level_transport = Some(LowLevelTransport::Tcp(stream));
+        self.low_level_transport = Some(LowLevelTransport::Tcp(SharedSocket(stream)));
         if address.protocol() == "tcps" {
             self.negotiate_tls(address.host(), config)?;
         }

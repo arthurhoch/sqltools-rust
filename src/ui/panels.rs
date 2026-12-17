@@ -1,9 +1,18 @@
+mod bind_variables;
+mod file_panel;
 mod floating;
+mod grid_settings;
+mod grid_style;
 mod grid_transfer;
+pub(super) use grid_settings::GridDialog;
 mod object_reference;
 mod object_tree;
 mod outline;
 mod query_grid;
+mod result_tools;
+#[cfg(test)]
+mod sidebar_tests;
+mod viewer;
 
 pub(super) struct GridDrop(pub String);
 pub(super) use grid_transfer::GridTransferJob;
@@ -23,11 +32,7 @@ use crate::oracle::{
     self, Bind, BindType, Cell, Grid, GridFormat, GridView, ObjectDetails, ObjectRef, Task,
 };
 
-use super::{
-    App, Toolbar, bar_frame,
-    print_dialog::PrintMode,
-    theme::{NEW_FILE_ICON, OPEN_FOLDER_ICON, SmallIcon, grid_font},
-};
+use super::{App, Toolbar, bar_frame, print_dialog::PrintMode, theme::grid_font};
 use floating::Placement;
 use grid_transfer::GridTransfer;
 use outline::OutlineCache;
@@ -59,7 +64,7 @@ impl SideTab {
             Self::Objects => "Object List",
             Self::Viewer => "Object Viewer",
             Self::Outline => "Code Outline",
-            Self::Files => "Files",
+            Self::Files => "File Panel",
             Self::OpenFiles => "Open Files",
             Self::Properties => "Properties",
         }
@@ -68,6 +73,8 @@ impl SideTab {
 
 pub(super) struct Browser {
     pub tab: SideTab,
+    left_tab: SideTab,
+    right_tab: SideTab,
     placement: BTreeMap<SideTab, Placement>,
     floating_focus: Option<SideTab>,
     auto_hide_open: Option<SideTab>,
@@ -76,21 +83,28 @@ pub(super) struct Browser {
     focus_object_filter: bool,
     pub kind: String,
     pub objects: Vec<ObjectRef>,
+    applied_filter: Option<String>,
+    visible_objects: Arc<[usize]>,
     pub schemas: Vec<String>,
     pub selected: BTreeSet<usize>,
+    focused_object: Option<(Id, usize)>,
     pub details: Option<ObjectDetails>,
+    column_order: Option<Vec<usize>>,
     pub description_destination: SideTab,
     pub details_tab: ObjectPage,
     pub(super) tab_focus: Option<Id>,
+    pub(super) viewer_focus: Option<Id>,
     pub(super) outline: OutlineCache,
     folder: Option<PathBuf>,
-    entries: Vec<PathBuf>,
+    files: file_panel::FileTree,
 }
 
 impl Default for Browser {
     fn default() -> Self {
         Self {
             tab: SideTab::Objects,
+            left_tab: SideTab::Files,
+            right_tab: SideTab::Viewer,
             placement: BTreeMap::new(),
             floating_focus: None,
             auto_hide_open: None,
@@ -99,26 +113,65 @@ impl Default for Browser {
             focus_object_filter: false,
             kind: "All".into(),
             objects: Vec::new(),
+            applied_filter: None,
+            visible_objects: Arc::default(),
             schemas: Vec::new(),
             selected: BTreeSet::new(),
+            focused_object: None,
             details: None,
+            column_order: None,
             description_destination: SideTab::Viewer,
             details_tab: ObjectPage::Tree,
             tab_focus: None,
+            viewer_focus: None,
             outline: OutlineCache::default(),
             folder: None,
-            entries: Vec::new(),
+            files: file_panel::FileTree::default(),
         }
     }
 }
 
 impl Browser {
-    pub(super) fn clear_connection(&mut self) {
-        self.objects.clear();
+    pub(super) fn set_details(&mut self, details: ObjectDetails) {
+        self.details_tab = ObjectPage::Tree;
+        self.column_order = None;
+        self.details = Some(details);
+    }
+
+    pub(super) fn replace_objects(&mut self, objects: Vec<ObjectRef>) {
+        self.objects = objects;
+        self.applied_filter = None;
+        self.visible_objects = Arc::default();
         self.selected.clear();
+        self.focused_object = None;
+    }
+
+    // Keep source indices stable for selection and context menus. Scrolling
+    // should only lay out visible rows, even for a filtered 10,000-object schema.
+    fn update_object_filter(&mut self) -> bool {
+        let filter = self.filter.trim();
+        if self.applied_filter.as_deref() == Some(filter) {
+            return false;
+        }
+        let needle = filter.to_uppercase();
+        self.visible_objects = self
+            .objects
+            .iter()
+            .enumerate()
+            .filter_map(|(index, object)| {
+                (needle.is_empty() || object.name.to_uppercase().contains(&needle)).then_some(index)
+            })
+            .collect();
+        self.applied_filter = Some(filter.to_owned());
+        true
+    }
+
+    pub(super) fn clear_connection(&mut self) {
+        self.replace_objects(Vec::new());
         self.schemas.clear();
         self.schema.clear();
         self.details = None;
+        self.column_order = None;
     }
 
     fn selected_objects(&self) -> impl Iterator<Item = &ObjectRef> {
@@ -186,7 +239,9 @@ impl ResultTab {
 
 #[derive(Default)]
 pub(super) struct Results {
+    pub(super) history: Vec<crate::workspace::HistoryItem>,
     pub tab: ResultTab,
+    pinned: bool,
     pub plan: Option<Grid>,
     pub(super) plan_tree: Option<super::plan::PlanTree>,
     pub(super) statistics: super::statistics::Statistics,
@@ -250,11 +305,14 @@ impl Results {
         self.tab == ResultTab::Query && self.query_grid.has_focus(context)
     }
 
-    pub(super) fn focus_target(&self) -> Option<Id> {
+    pub(super) fn grid_focus_target(&self) -> Option<Id> {
         (self.tab == ResultTab::Query && !self.grids.is_empty())
             .then(|| self.query_grid.focus_target())
             .flatten()
-            .or(self.tab_focus)
+    }
+
+    pub(super) fn focus_target(&self) -> Option<Id> {
+        self.grid_focus_target().or(self.tab_focus)
     }
 
     pub(super) fn print_table(
@@ -285,7 +343,7 @@ impl Results {
         self.active = 0;
         self.query_grid.reset_view();
         self.pending_output = None;
-        self.tab = ResultTab::Output;
+        self.auto_tab(ResultTab::Output);
     }
 
     pub(super) fn push_output(&mut self, line: Option<usize>, text: String) {
@@ -324,7 +382,7 @@ impl Results {
             self.query_grid.reset_view();
             self.pending_output = None;
         }
-        self.tab = ResultTab::Query;
+        self.auto_tab(ResultTab::Query);
     }
 
     pub(super) fn start_query(
@@ -508,7 +566,18 @@ impl App {
         }
     }
 
-    pub(super) fn object_at_cursor(&mut self, command: super::Action) {
+    // An identifier under the worksheet caret can refer to an entirely
+    // different object. Only a focused, selected row takes priority for F12.
+    fn focused_list_object(&self, context: &egui::Context) -> Option<&ObjectRef> {
+        let (id, index) = self.browser.focused_object?;
+        if self.browser.selected.contains(&index) && context.memory(|memory| memory.has_focus(id)) {
+            self.browser.objects.get(index)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn object_at_cursor(&mut self, command: super::Action, context: &egui::Context) {
         if self.session.connection.is_none() {
             if matches!(command, super::Action::FindObject) {
                 self.notice("Connect to Oracle to describe an object.");
@@ -517,6 +586,12 @@ impl App {
         }
         if self.job.is_some() {
             self.notice("Oracle is busy.");
+            return;
+        }
+        if matches!(command, super::Action::FindObject)
+            && let Some(object) = self.focused_list_object(context).cloned()
+        {
+            self.open_object(command, object);
             return;
         }
         let document = self.document();
@@ -643,6 +718,7 @@ impl App {
     }
 
     fn side_tab_content(&mut self, ui: &mut Ui, tab: SideTab) {
+        super::theme::sidebar_spacing(ui);
         match tab {
             SideTab::Objects => self.object_list(ui),
             SideTab::Viewer => self.object_viewer(ui),
@@ -659,16 +735,32 @@ impl App {
         let filter_id = egui::Id::unique("object-list-filter");
         let mut refresh = false;
         let mut schemas = false;
-        bar_frame(ui, 7, 5).show(ui, |ui| {
+        bar_frame(ui, 4, 3).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label("Schema");
-                let schema = ui
-                    .add(egui::TextEdit::singleline(&mut self.browser.schema).desired_width(85.0));
+                let refresh_width = ui
+                    .painter()
+                    .layout_no_wrap(
+                        "Refresh".into(),
+                        egui::TextStyle::Button.resolve(ui.style()),
+                        ui.visuals().text_color(),
+                    )
+                    .size()
+                    .x
+                    + 2.0 * ui.spacing().button_padding.x;
+                let field_width = ui.available_width()
+                    - refresh_width
+                    - 22.0
+                    - 2.0 * ui.spacing().item_spacing.x
+                    - ui.spacing().button_padding.x * 2.0;
+                let schema = ui.add(
+                    egui::TextEdit::singleline(&mut self.browser.schema).desired_width(field_width),
+                );
                 if schema.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && ready {
                     refresh = true;
                 }
                 if ui
-                    .add_enabled(ready, egui::Button::new("…"))
+                    .add_enabled(ready, egui::Button::new("…").min_size(vec2(22.0, 0.0)))
                     .on_hover_text("Load schema list")
                     .clicked()
                 {
@@ -685,7 +777,8 @@ impl App {
             if !self.browser.schemas.is_empty() {
                 egui::ComboBox::from_id_salt("schemas")
                     .selected_text(&self.browser.schema)
-                    .width(145.0)
+                    .width(ui.available_width())
+                    .truncate()
                     .show_ui(ui, |ui| {
                         for schema in &self.browser.schemas {
                             if ui
@@ -700,7 +793,8 @@ impl App {
             }
             egui::ComboBox::from_id_salt("object-kind")
                 .selected_text(&self.browser.kind)
-                .width(145.0)
+                .width(ui.available_width())
+                .truncate()
                 .show_ui(ui, |ui| {
                     for &kind in oracle::OBJECT_TYPES {
                         if ui
@@ -732,198 +826,190 @@ impl App {
             self.refresh_objects();
         }
         if !connected {
-            ui.add_space(9.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.add_space(7.0);
-                ui.label("Connect to browse Oracle objects.");
-            });
+            empty(ui, "Connect to browse Oracle objects.");
             return;
         }
         if self.browser.objects.is_empty() {
-            ui.label("Use Refresh to load objects for this schema.");
+            empty(ui, "Use Refresh to load objects for this schema.");
+            return;
         }
 
-        let filter = self.browser.filter.to_uppercase();
+        let reset_scroll = self.browser.update_object_filter();
+        let visible = Arc::clone(&self.browser.visible_objects);
+        if visible.is_empty() {
+            empty(ui, "No matching objects.");
+            return;
+        }
         let mut action = None;
-        let visible: Vec<_> = self
-            .browser
-            .objects
-            .iter()
-            .enumerate()
-            .filter_map(|(index, object)| {
-                (filter.is_empty() || object.name.to_uppercase().contains(&filter)).then_some(index)
-            })
-            .collect();
-        let row_height = ui.spacing().interact_size.y;
-        egui::ScrollArea::vertical().id_salt("objects").show_rows(
-            ui,
-            row_height,
-            visible.len(),
-            |ui, rows| {
-                for &index in &visible[rows] {
-                    let object = self.browser.objects[index].clone();
-                    ui.push_id((&object.owner, &object.kind, &object.name), |ui| {
-                        let text = if object.status == "INVALID" {
-                            format!("{} [invalid]", object.name)
-                        } else {
-                            object.name.clone()
-                        };
-                        let selected = self.browser.selected.contains(&index);
-                        let button = self
-                            .icons
-                            .object(&object.kind, ui.visuals().dark_mode)
-                            .map_or_else(
-                                || egui::Button::selectable(selected, &text),
-                                |icon| egui::Button::image_and_text(icon, &text).selected(selected),
-                            );
-                        let response =
-                            ui.add_sized([ui.available_width(), row_height], button.truncate());
-                        if response.clicked() {
-                            if !ui.input(|i| i.modifiers.command || i.modifiers.shift) {
-                                self.browser.selected.clear();
-                                self.browser.selected.insert(index);
-                            } else if !self.browser.selected.remove(&index) {
-                                self.browser.selected.insert(index);
+        ui.spacing_mut().item_spacing.y = 1.0;
+        ui.spacing_mut().button_padding = vec2(4.0, 1.0);
+        let row_height = list_row_height(ui);
+        let mut scroll = egui::ScrollArea::vertical()
+            .id_salt("objects")
+            .auto_shrink([false; 2]);
+        if reset_scroll {
+            scroll = scroll.vertical_scroll_offset(0.0);
+        }
+        scroll.show_rows(ui, row_height, visible.len(), |ui, rows| {
+            for &index in &visible[rows] {
+                let object = self.browser.objects[index].clone();
+                ui.push_id((&object.owner, &object.kind, &object.name), |ui| {
+                    let text = if object.status == "INVALID" {
+                        format!("{} [invalid]", object.name)
+                    } else {
+                        object.name.clone()
+                    };
+                    let selected = self.browser.selected.contains(&index);
+                    let icon = self.icons.object(&object.kind, ui.visuals().dark_mode);
+                    let response = super::theme::list_button(
+                        ui,
+                        icon,
+                        &text,
+                        selected,
+                        vec2(ui.available_width(), row_height),
+                    );
+                    if response.has_focus() || response.clicked() {
+                        self.browser.focused_object = Some((response.id, index));
+                    }
+                    if response.clicked() {
+                        if !ui.input(|i| i.modifiers.command || i.modifiers.shift) {
+                            self.browser.selected.clear();
+                            self.browser.selected.insert(index);
+                        } else if !self.browser.selected.remove(&index) {
+                            self.browser.selected.insert(index);
+                        }
+                    }
+                    if response.double_clicked() {
+                        action = Some(ObjectAction::Describe(object.clone(), SideTab::Properties));
+                    }
+                    response
+                        .on_hover_text(format!(
+                            "{} {} • {}",
+                            object.kind,
+                            object.identifier(),
+                            object.status
+                        ))
+                        .context_menu(|ui| {
+                            if ui
+                                .add_enabled(ready, egui::Button::new("Refresh"))
+                                .clicked()
+                            {
+                                refresh = true;
+                                ui.close();
                             }
-                        }
-                        if response.double_clicked() {
-                            action =
-                                Some(ObjectAction::Describe(object.clone(), SideTab::Properties));
-                        }
-                        response
-                            .on_hover_text(format!(
-                                "{} {} • {}",
-                                object.kind,
-                                object.identifier(),
-                                object.status
-                            ))
-                            .context_menu(|ui| {
-                                if ui
-                                    .add_enabled(ready, egui::Button::new("Refresh"))
-                                    .clicked()
-                                {
-                                    refresh = true;
-                                    ui.close();
-                                }
-                                ui.separator();
-                                if object.has_rows() {
-                                    for (title, command, count) in [
-                                        ("Query", super::Action::QuickQuery, false),
-                                        ("Count Query", super::Action::QuickCount, true),
-                                    ] {
-                                        if self.action_button(ui, title, command).clicked() {
-                                            action =
-                                                Some(ObjectAction::Query(object.clone(), count));
-                                            ui.close();
-                                        }
-                                    }
-                                    ui.separator();
-                                }
-                                if ui.button("Show in Object Viewer").clicked() {
-                                    action = Some(ObjectAction::Describe(
-                                        object.clone(),
-                                        SideTab::Viewer,
-                                    ));
-                                    ui.close();
-                                }
-                                if ui.button("Properties").clicked() {
-                                    action = Some(ObjectAction::Describe(
-                                        object.clone(),
-                                        SideTab::Properties,
-                                    ));
-                                    ui.close();
-                                }
-                                if ui.button("Load DDL").clicked() {
-                                    action = Some(ObjectAction::Ddl(object.clone()));
-                                    ui.close();
-                                }
-                                ui.separator();
-                                let targets: Vec<_> = if self.browser.selected.contains(&index) {
-                                    self.browser.selected_objects().cloned().collect()
-                                } else {
-                                    vec![object.clone()]
-                                };
-                                ui.menu_button("Manage Objects", |ui| {
-                                    use oracle::ObjectAdministration as Operation;
-                                    for operation in [
-                                        Operation::Compile,
-                                        Operation::Enable,
-                                        Operation::Disable,
-                                        Operation::Drop,
-                                    ] {
-                                        let supported =
-                                            targets.iter().all(|object| operation.supports(object));
-                                        if ui
-                                            .add_enabled(
-                                                supported,
-                                                egui::Button::new(operation.label()),
-                                            )
-                                            .clicked()
-                                        {
-                                            action = Some(ObjectAction::Manage(
-                                                operation,
-                                                targets.clone(),
-                                            ));
-                                            ui.close();
-                                        }
-                                    }
-                                });
-                                if object.kind == "TABLE" {
-                                    ui.separator();
-                                    if ui.button("Create Transformation Script").clicked() {
-                                        action = Some(ObjectAction::Transform(object.clone()));
+                            ui.separator();
+                            if object.has_rows() {
+                                for (title, command, count) in [
+                                    ("Query", super::Action::QuickQuery, false),
+                                    ("Count Query", super::Action::QuickCount, true),
+                                ] {
+                                    if self.action_button(ui, title, command).clicked() {
+                                        action = Some(ObjectAction::Query(object.clone(), count));
                                         ui.close();
                                     }
-                                    for (label, sql) in [
-                                        (
-                                            "Draft DROP",
-                                            format!("DROP TABLE {};\n", object.identifier()),
-                                        ),
-                                        (
-                                            "Draft TRUNCATE",
-                                            format!("TRUNCATE TABLE {};\n", object.identifier()),
-                                        ),
-                                        (
-                                            "Draft DELETE",
-                                            format!(
-                                                "DELETE FROM {}\nWHERE /* condition */;\n",
-                                                object.identifier()
-                                            ),
-                                        ),
-                                        (
-                                            "Draft FLASHBACK",
-                                            format!(
-                                                "FLASHBACK TABLE {} TO BEFORE DROP;\n",
-                                                object.identifier()
-                                            ),
-                                        ),
-                                    ] {
-                                        if ui.button(label).clicked() {
-                                            action = Some(ObjectAction::Draft(label.into(), sql));
-                                            ui.close();
-                                        }
-                                    }
                                 }
                                 ui.separator();
-                                if ui.button("Copy").clicked() {
-                                    let identifiers: Vec<_> =
-                                        targets.iter().map(ObjectRef::identifier).collect();
-                                    ui.ctx().copy_text(identifiers.join("\n"));
-                                    ui.close();
-                                }
-                                if ui.button("Select All").clicked() {
-                                    self.browser.selected = visible.iter().copied().collect();
-                                    ui.close();
-                                }
-                                if ui.button("Filter…").clicked() {
-                                    ui.memory_mut(|memory| memory.request_focus(filter_id));
-                                    ui.close();
+                            }
+                            if ui.button("Show in Object Viewer").clicked() {
+                                action =
+                                    Some(ObjectAction::Describe(object.clone(), SideTab::Viewer));
+                                ui.close();
+                            }
+                            if ui.button("Properties").clicked() {
+                                action = Some(ObjectAction::Describe(
+                                    object.clone(),
+                                    SideTab::Properties,
+                                ));
+                                ui.close();
+                            }
+                            if ui.button("Load DDL").clicked() {
+                                action = Some(ObjectAction::Ddl(object.clone()));
+                                ui.close();
+                            }
+                            ui.separator();
+                            let targets: Vec<_> = if self.browser.selected.contains(&index) {
+                                self.browser.selected_objects().cloned().collect()
+                            } else {
+                                vec![object.clone()]
+                            };
+                            ui.menu_button("Manage Objects", |ui| {
+                                use oracle::ObjectAdministration as Operation;
+                                for operation in [
+                                    Operation::Compile,
+                                    Operation::Enable,
+                                    Operation::Disable,
+                                    Operation::Drop,
+                                ] {
+                                    let supported =
+                                        targets.iter().all(|object| operation.supports(object));
+                                    if ui
+                                        .add_enabled(
+                                            supported,
+                                            egui::Button::new(operation.label()),
+                                        )
+                                        .clicked()
+                                    {
+                                        action =
+                                            Some(ObjectAction::Manage(operation, targets.clone()));
+                                        ui.close();
+                                    }
                                 }
                             });
-                    });
-                }
-            },
-        );
+                            if object.kind == "TABLE" {
+                                ui.separator();
+                                if ui.button("Create Transformation Script").clicked() {
+                                    action = Some(ObjectAction::Transform(object.clone()));
+                                    ui.close();
+                                }
+                                for (label, sql) in [
+                                    (
+                                        "Draft DROP",
+                                        format!("DROP TABLE {};\n", object.identifier()),
+                                    ),
+                                    (
+                                        "Draft TRUNCATE",
+                                        format!("TRUNCATE TABLE {};\n", object.identifier()),
+                                    ),
+                                    (
+                                        "Draft DELETE",
+                                        format!(
+                                            "DELETE FROM {}\nWHERE /* condition */;\n",
+                                            object.identifier()
+                                        ),
+                                    ),
+                                    (
+                                        "Draft FLASHBACK",
+                                        format!(
+                                            "FLASHBACK TABLE {} TO BEFORE DROP;\n",
+                                            object.identifier()
+                                        ),
+                                    ),
+                                ] {
+                                    if ui.button(label).clicked() {
+                                        action = Some(ObjectAction::Draft(label.into(), sql));
+                                        ui.close();
+                                    }
+                                }
+                            }
+                            ui.separator();
+                            if ui.button("Copy").clicked() {
+                                let identifiers: Vec<_> =
+                                    targets.iter().map(ObjectRef::identifier).collect();
+                                ui.ctx().copy_text(identifiers.join("\n"));
+                                ui.close();
+                            }
+                            if ui.button("Select All").clicked() {
+                                self.browser.selected = visible.iter().copied().collect();
+                                ui.close();
+                            }
+                            if ui.button("Filter…").clicked() {
+                                ui.memory_mut(|memory| memory.request_focus(filter_id));
+                                ui.close();
+                            }
+                        });
+                });
+            }
+        });
         if refresh && self.job.is_none() {
             self.refresh_objects();
         }
@@ -977,19 +1063,33 @@ impl App {
         }
     }
 
+    fn insert_column(&mut self, name: &str) {
+        let doc = self.document_mut();
+        let source = &mut doc.sheet.text;
+        let selection = crate::script::char_to_byte(source, doc.editor.selection.start)
+            ..crate::script::char_to_byte(source, doc.editor.selection.end);
+        let text = object_tree::column_insertion(name, source, selection.clone());
+        let end = selection.start + text.len();
+        source.replace_range(selection, &text);
+        doc.editor.select_bytes(source, end..end);
+        doc.sheet.modified = true;
+        self.dirty_snapshot = true;
+    }
+
     fn object_properties(&mut self, ui: &mut Ui) {
         let Some(details) = &self.browser.details else {
-            ui.label("Choose an object from the Object List.");
+            empty(ui, "Choose an object from the Object List.");
             return;
         };
         let mut show_viewer = false;
-        bar_frame(ui, 6, 4).show(ui, |ui| {
+        bar_frame(ui, 4, 3).show(ui, |ui| {
             ui.add(
                 egui::Label::new(
                     RichText::new(details.object.identifier())
                         .strong()
                         .monospace(),
                 )
+                .truncate()
                 .selectable(true),
             );
             show_viewer = ui.small_button("Object Viewer").clicked();
@@ -999,16 +1099,25 @@ impl App {
             return;
         }
         if details.properties.is_empty() {
-            ui.label("No dictionary properties are visible for this object.");
+            empty(ui, "No dictionary properties are visible for this object.");
             return;
         }
         let row_height = ui.spacing().interact_size.y;
-        egui::ScrollArea::both()
-            .id_salt("oracle-object-properties")
+        ui.spacing_mut().item_spacing.y = 1.0;
+        egui::ScrollArea::vertical()
+            .id_salt((
+                "oracle-object-properties",
+                &details.object.owner,
+                &details.object.name,
+                &details.object.kind,
+            ))
+            .auto_shrink([false; 2])
             .show_rows(ui, row_height, details.properties.len(), |ui, rows| {
                 for (name, value) in &details.properties[rows] {
                     ui.horizontal(|ui| {
-                        ui.add_sized([145.0, row_height], egui::Label::new(name).truncate())
+                        ui.add_space(4.0);
+                        let label_width = (ui.available_width() * 0.45).min(145.0);
+                        ui.add_sized([label_width, row_height], egui::Label::new(name).truncate())
                             .on_hover_text(name);
                         let value = if matches!(value, oracle::Cell::Null) {
                             "NULL"
@@ -1030,22 +1139,23 @@ impl App {
 
     fn object_viewer(&mut self, ui: &mut Ui) {
         let Some(details) = &self.browser.details else {
-            ui.label("Choose an object from the Object List.");
+            empty(ui, "Choose an object from the Object List.");
             return;
         };
         let mut action = None;
         let mut show_properties = false;
-        bar_frame(ui, 6, 4).show(ui, |ui| {
+        bar_frame(ui, 4, 3).show(ui, |ui| {
             ui.add(
                 egui::Label::new(
                     RichText::new(details.object.identifier())
                         .monospace()
                         .strong(),
                 )
+                .truncate()
                 .selectable(true),
             );
             ui.label(RichText::new(&details.object.kind).small());
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui.small_button("Load DDL").clicked() {
                     action = Some(ObjectAction::Ddl(details.object.clone()));
                 }
@@ -1053,8 +1163,24 @@ impl App {
                     action = Some(ObjectAction::Query(details.object.clone(), false));
                 }
                 show_properties = ui.small_button("Properties").clicked();
+                if self.browser.details_tab == ObjectPage::Tree
+                    && let Some(columns) =
+                        details.sections.iter().find(|grid| grid.title == "Columns")
+                    && ui
+                        .selectable_label(self.browser.column_order.is_some(), "A–Z")
+                        .on_hover_text("Sort columns alphabetically or restore table order")
+                        .clicked()
+                {
+                    self.browser.column_order = self
+                        .browser
+                        .column_order
+                        .is_none()
+                        .then(|| object_tree::alphabetical_order(columns));
+                }
             });
             egui::ComboBox::from_id_salt("object-section")
+                .width(ui.available_width())
+                .truncate()
                 .selected_text(match self.browser.details_tab {
                     ObjectPage::Tree => "Object Tree",
                     ObjectPage::Section(index) => details
@@ -1099,10 +1225,16 @@ impl App {
         }
         let mut selected = Selection::default();
         match self.browser.details_tab {
-            ObjectPage::Tree => match object_tree::show(ui, &self.icons, details) {
+            ObjectPage::Tree => match object_tree::show(
+                ui,
+                &self.icons,
+                details,
+                self.browser.column_order.as_deref(),
+            ) {
                 Some(object_tree::TreeAction::Insert(text)) => {
                     action = Some(ObjectAction::Insert(text))
                 }
+                Some(object_tree::TreeAction::Column(name)) => self.insert_column(&name),
                 Some(object_tree::TreeAction::Section(index)) => {
                     self.browser.details_tab = ObjectPage::Section(index)
                 }
@@ -1110,7 +1242,14 @@ impl App {
             },
             ObjectPage::Section(index) => {
                 if let Some(grid) = details.sections.get(index)
-                    && let Some(view) = show_grid(ui, "object-detail", grid, false, &mut selected)
+                    && let Some(view) = show_grid(
+                        ui,
+                        "object-detail",
+                        grid,
+                        false,
+                        &mut selected,
+                        Default::default(),
+                    )
                 {
                     self.cell_view = Some(view);
                 }
@@ -1139,127 +1278,15 @@ impl App {
             .show(ui, &mut self.documents[self.active]);
     }
 
-    fn file_panel(&mut self, ui: &mut Ui) {
-        let mut open = None;
-        let mut folder = None;
-        let mut source_control = None;
-        let mut file_manager_error = None;
-        let dark = ui.visuals().dark_mode;
-        bar_frame(ui, 6, 4).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let icon = self.icons.image(Toolbar::File, OPEN_FOLDER_ICON, dark);
-                let open_folder =
-                    egui::Button::opt_image_and_text(icon, Some("Open Folder…".into()))
-                        .small()
-                        .min_size(vec2(0.0, 16.0));
-                if ui.add(open_folder).clicked() {
-                    folder = rfd::FileDialog::new().pick_folder();
-                }
-                let parent = self
-                    .browser
-                    .folder
-                    .as_deref()
-                    .and_then(std::path::Path::parent);
-                if SmallIcon::ParentFolder.button(ui, parent.is_some()) {
-                    folder = parent.map(Into::into);
-                }
-            });
-            if let Some(path) = &self.browser.folder {
-                ui.add(egui::Label::new(path.display().to_string()).truncate())
-                    .on_hover_text(path.display().to_string());
-            }
-        });
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            for path in &self.browser.entries {
-                let name = path
-                    .file_name()
-                    .unwrap_or(path.as_os_str())
-                    .to_string_lossy();
-                let directory = path.is_dir();
-                let index = if directory {
-                    OPEN_FOLDER_ICON
-                } else {
-                    NEW_FILE_ICON
-                };
-                let icon = self.icons.image(Toolbar::File, index, dark);
-                let response = ui.add(
-                    egui::Button::opt_image_and_text(icon, Some(name.as_ref().into()))
-                        .frame_when_inactive(false),
-                );
-                if response.double_clicked() {
-                    if directory {
-                        folder = Some(path.clone());
-                    } else {
-                        open = Some(path.clone());
-                    }
-                }
-                response.context_menu(|ui| {
-                    if ui.button("Open").clicked() {
-                        if directory {
-                            folder = Some(path.clone());
-                        } else {
-                            open = Some(path.clone());
-                        }
-                        ui.close();
-                    }
-                    if ui.button("Show File Location").clicked() {
-                        if let Err(error) = super::files::show_file_manager(path, true) {
-                            file_manager_error = Some(error);
-                        }
-                        ui.close();
-                    }
-                    if ui.button("Copy File Location").clicked() {
-                        ui.ctx().copy_text(path.display().to_string());
-                        ui.close();
-                    }
-                    ui.separator();
-                    if ui.button("Refresh").clicked() {
-                        folder = self.browser.folder.clone();
-                        ui.close();
-                    }
-                    if let Some(request) =
-                        super::source_control::menu(ui, path, &self.preferences.settings)
-                    {
-                        source_control = Some(request);
-                    }
-                });
-            }
-        });
-        if let Some(error) = file_manager_error {
-            self.notice(format!("Could not show the file location. {error}"));
-        }
-        if let Some(path) = folder {
-            self.load_browser_folder(path);
-        }
-        if let Some(path) = open {
-            self.open_file(path, None);
-        }
-        if let Some(request) = source_control {
-            self.run_source_control(ui.ctx(), request);
-        }
-    }
-
-    fn load_browser_folder(&mut self, path: PathBuf) {
-        match std::fs::read_dir(&path) {
-            Ok(entries) => {
-                self.browser.entries = entries
-                    .filter_map(Result::ok)
-                    .filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
-                    .take(2_000)
-                    .map(|entry| entry.path())
-                    .collect();
-                self.browser.entries.sort();
-                self.browser.folder = Some(path);
-            }
-            Err(error) => self.notice(format!("Could not open folder: {error}")),
-        }
-    }
-
     pub(super) fn result_panel(&mut self, ui: &mut Ui) {
+        super::theme::panel_scrollbars(ui);
         ui.set_min_height(ui.available_height());
         let document_id = self.document().id;
+        let mut show_tools_below = true;
         bar_frame(ui, 5, 4).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
+                super::theme::result_bar_style(ui);
+                self.result_pin(ui);
                 for tab in ResultTab::ALL {
                     let button = if let Some(image) = tab.icon().and_then(|index| {
                         self.icons
@@ -1277,6 +1304,19 @@ impl App {
                     if self.document().results.tab == tab {
                         self.document_mut().results.tab_focus = Some(response.id);
                     }
+                    if response.hovered()
+                        && let Some(key) =
+                            self.shortcut_label(ui.ctx(), super::Action::ShowResults(tab))
+                    {
+                        response.on_hover_text(key.as_ref());
+                    }
+                    if tab == ResultTab::Plan {
+                        self.plan_view_menu(ui);
+                    }
+                }
+                if ui.available_size_before_wrap().x >= 350.0 {
+                    self.grid_toolbar(ui);
+                    show_tools_below = false;
                 }
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     if ui.small_button("×").on_hover_text("Hide results").clicked() {
@@ -1285,14 +1325,27 @@ impl App {
                 });
             });
         });
-        ui.push_id(document_id, |ui| match self.document().results.tab {
-            ResultTab::Query => self.query_panel(ui),
-            ResultTab::Output => self.output_panel(ui),
-            ResultTab::Statistics => self.statistics_panel(ui),
-            ResultTab::Plan => self.plan_panel(ui),
-            ResultTab::History => self.history_panel(ui),
-            ResultTab::Binds => self.bind_panel(ui),
-            ResultTab::Find => self.file_search_panel(ui),
+        ui.push_id(document_id, |ui| {
+            let tab = self.document().results.tab;
+            let style = match tab {
+                ResultTab::Statistics => Some(1),
+                ResultTab::Output => Some(2),
+                ResultTab::History => Some(3),
+                ResultTab::Binds => Some(4),
+                _ => None,
+            };
+            if let Some(i) = style {
+                self.preferences.settings.grid.appearance[i].apply(ui);
+            }
+            match tab {
+                ResultTab::Query => self.query_panel(ui, show_tools_below),
+                ResultTab::Output => self.output_panel(ui),
+                ResultTab::Statistics => self.statistics_panel(ui),
+                ResultTab::Plan => self.plan_panel(ui),
+                ResultTab::History => self.history_panel(ui),
+                ResultTab::Binds => self.bind_panel(ui),
+                ResultTab::Find => self.file_search_panel(ui),
+            }
         });
     }
 
@@ -1307,7 +1360,14 @@ impl App {
                 empty(ui, "No statistics match the current settings.");
             } else {
                 let mut selection = Selection::default();
-                if let Some(view) = show_grid(ui, "statistics", statistics, false, &mut selection) {
+                if let Some(view) = show_grid(
+                    ui,
+                    "statistics",
+                    statistics,
+                    false,
+                    &mut selection,
+                    self.preferences.settings.grid.appearance[1],
+                ) {
                     self.cell_view = Some(view);
                 }
             }
@@ -1317,22 +1377,32 @@ impl App {
     }
 
     fn plan_panel(&mut self, ui: &mut Ui) {
-        let results = &mut self.documents[self.active].results;
-        if let Some(tree) = &mut results.plan_tree {
+        let mut text = self.preferences.settings.plan_text;
+        if self.document().results.plan_tree.is_some() {
+            let has_plan = self.document().results.plan.is_some();
             ui.horizontal(|ui| {
-                ui.selectable_value(&mut tree.show_text, false, "Tree");
-                ui.add_enabled_ui(results.plan.is_some(), |ui| {
-                    ui.selectable_value(&mut tree.show_text, true, "Text");
+                ui.selectable_value(&mut text, false, "Tree");
+                ui.add_enabled_ui(has_plan, |ui| {
+                    ui.selectable_value(&mut text, true, "Text");
                 });
+                if !text && let Some(tree) = &mut self.documents[self.active].results.plan_tree {
+                    ui.checkbox(&mut tree.show_details, "Details");
+                }
             });
-            if !tree.show_text {
-                tree.show(ui);
-                return;
-            }
+            self.save_plan_view(text);
+        }
+        let results = &mut self.documents[self.active].results;
+        if let Some(tree) = &mut results.plan_tree
+            && (!text || results.plan.is_none())
+        {
+            tree.show(ui);
+            return;
         }
         if let Some(plan) = &results.plan {
             let mut selection = Selection::default();
-            if let Some(view) = show_grid(ui, "plan", plan, false, &mut selection) {
+            if let Some(view) =
+                show_grid(ui, "plan", plan, false, &mut selection, Default::default())
+            {
                 self.cell_view = Some(view);
             }
         } else {
@@ -1340,19 +1410,27 @@ impl App {
         }
     }
 
-    fn query_panel(&mut self, ui: &mut Ui) {
+    fn query_panel(&mut self, ui: &mut Ui, show_tools: bool) {
+        self.documents[self.active]
+            .results
+            .query_grid
+            .configure(&self.preferences.settings.grid);
         let job_active = self.job.is_some();
         let connected = self.session.connection.is_some();
         let settings = self.grid_output_options();
         let mut fetch = None;
         let mut event = None;
-        let results = &mut self.documents[self.active].results;
-        if results.grids.is_empty() {
-            empty(ui, "Execute a query (F10) to show rows here.");
-            return;
-        }
-        bar_frame(ui, 6, 3).show(ui, |ui| {
+        bar_frame(ui, 5, 2).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 3.0;
+                if show_tools {
+                    self.grid_toolbar(ui);
+                }
+                let results = &mut self.documents[self.active].results;
+                if results.grids.is_empty() {
+                    ui.label("No records");
+                    return;
+                }
                 if results.grids.len() > 1 {
                     egui::ComboBox::from_id_salt("result-set")
                         .selected_text(format!("Result {}", results.active + 1))
@@ -1378,25 +1456,7 @@ impl App {
                 }
                 let result = &results.grids[results.active];
                 let grid = &result.grid;
-                ui.label(format!("{} rows", grid.rows.len()));
-                if let Some(first) = result.first_rows {
-                    let label = match (result.page_ready, result.filling) {
-                        (Some(page), _) => format!(
-                            "First batch {} ms · Page {} ms",
-                            first.as_millis(),
-                            page.as_millis()
-                        ),
-                        (None, Some(_)) => {
-                            format!("First batch {} ms · Loading page…", first.as_millis())
-                        }
-                        (None, None) => {
-                            format!("First batch {} ms · Page incomplete", first.as_millis())
-                        }
-                    };
-                    ui.label(label).on_hover_text(
-                        "Elapsed from the Run command until the worksheet received the rows.",
-                    );
-                }
+                result.show_status(ui, results.query_grid.current_record(results.pivot));
                 if let Some(cursor) = grid.more
                     && ui
                         .add_enabled(!job_active && connected, egui::Button::new("Fetch More"))
@@ -1404,9 +1464,8 @@ impl App {
                 {
                     fetch = Some((results.active, cursor));
                 }
-                if ui.checkbox(&mut results.pivot, "Pivot").changed() {
-                    results.query_grid.reset_orientation();
-                }
+                ui.checkbox(&mut results.query_grid.show_value, "Value")
+                    .on_hover_text("Show the current cell beside the grid");
                 let view = GridView::new(grid, results.pivot);
                 if ui.small_button("Find…").clicked() {
                     results.query_grid.open_search();
@@ -1440,6 +1499,11 @@ impl App {
                 }
             });
         });
+        let results = &mut self.documents[self.active].results;
+        if results.grids.is_empty() {
+            empty(ui, "Execute a query (F10) to show rows here.");
+            return;
+        }
         let view = GridView::new(&results.grids[results.active].grid, results.pivot);
         let orientation = if results.pivot {
             "query-pivot"
@@ -1453,7 +1517,9 @@ impl App {
             .inner;
         if let Some(event) = grid_event.or(event) {
             match event {
+                GridEvent::FormatOptions => self.grid_settings_open = true,
                 GridEvent::Cell(title, value) => self.cell_view = Some((title, value)),
+                GridEvent::InsertColumn(name) => self.insert_column(&name),
                 GridEvent::DeferredCell(title, id) => self.load_lob_previews(
                     vec![id],
                     LobAction(LobActionKind::Preview {
@@ -1518,53 +1584,63 @@ impl App {
     pub(super) fn grid_menu(&mut self, ui: &mut Ui) {
         let mut options = self.grid_output_options();
         let results = &mut self.documents[self.active].results;
-        let Some(grid) = results.grids.get(results.active) else {
-            ui.add_enabled(false, egui::Button::new("Size Columns to Data"));
-            ui.add_enabled(false, egui::Button::new("Size Columns to Headers"));
-            ui.separator();
-            ui.label("Run a query to use the grid commands.");
-            return;
-        };
-        let view = GridView::new(&grid.grid, results.pivot);
-        if ui.button("Size Columns to Data").clicked() {
-            results.query_grid.fit_columns(ui, view, true);
-            ui.close();
-        }
-        if ui.button("Size Columns to Headers").clicked() {
-            results.query_grid.fit_columns(ui, view, false);
-            ui.close();
-        }
-        ui.separator();
-        let request = query_grid::output_menu(ui, view, &results.query_grid, options);
-        if ui.button("Select All").clicked() {
-            results.query_grid.select_all(view);
-            ui.close();
-        }
-        if ui.button("Find in Grid…").clicked() {
-            results.query_grid.open_search();
-            results.tab = ResultTab::Query;
+        if results.size_menu(ui) {
             self.show_results = true;
-            ui.close();
         }
         ui.separator();
-        if ui.checkbox(&mut results.pivot, "Pivot").changed() {
-            results.query_grid.reset_orientation();
-        }
+        let empty = Grid {
+            title: String::new(),
+            columns: Vec::new(),
+            rows: Vec::new(),
+            more: None,
+        };
+        let grid = results.grids.get(results.active);
+        let view = GridView::new(grid.map_or(&empty, |r| r.grid.as_ref()), results.pivot);
+        let request = ui
+            .add_enabled_ui(grid.is_some(), |ui| {
+                query_grid::output_menu(ui, view, &results.query_grid, options)
+            })
+            .inner;
         ui.separator();
         ui.menu_button("Format Options", |ui| {
             grid_options(ui, &mut options);
+            if ui.button("Grid Settings…").clicked() {
+                self.grid_settings_open = true;
+                ui.close();
+            }
         });
         ui.separator();
+        ui.add_enabled_ui(grid.is_some(), |ui| {
+            if ui.button("Select All").clicked() {
+                results.query_grid.select_all(view);
+                ui.close();
+            }
+            if ui.button("Find in Grid…").clicked() {
+                results.query_grid.open_search();
+                results.tab = ResultTab::Query;
+                self.show_results = true;
+                ui.close();
+            }
+        });
+        if results.navigation_menu(ui) {
+            self.show_results = true;
+        }
+        ui.separator();
         self.print_menu(ui, super::PrintTarget::Grid);
-        if options.format != self.preferences.settings.grid_output_format
+        self.save_grid_options(options, false);
+        if let Some(request) = request {
+            self.perform_grid_output(ui.ctx(), request);
+        }
+    }
+
+    fn save_grid_options(&mut self, options: OutputOptions, changed: bool) {
+        if changed
+            || options.format != self.preferences.settings.grid_output_format
             || options.headers != self.preferences.settings.grid_output_headers
         {
             self.preferences.settings.grid_output_format = options.format;
             self.preferences.settings.grid_output_headers = options.headers;
             self.persist_preferences();
-        }
-        if let Some(request) = request {
-            self.perform_grid_output(ui.ctx(), request);
         }
     }
 
@@ -1576,6 +1652,14 @@ impl App {
     }
 
     fn perform_grid_output(&mut self, context: &egui::Context, mut request: OutputRequest) {
+        request.options = self.preferences.settings.grid.export.clone();
+        if matches!(request.operation, Transfer::Preview) {
+            // Use the system CSV dialect even when the user exports delimited text with a custom separator.
+            request.options = crate::oracle::ExportOptions {
+                lowercase: request.options.lowercase,
+                ..Default::default()
+            };
+        }
         if std::mem::take(&mut request.choose_format) {
             let results = &mut self.documents[self.active].results;
             if let Some(query) = results
@@ -1592,34 +1676,70 @@ impl App {
             self.show_results = true;
             return;
         }
-        let results = &self.documents[self.active].results;
-        let Some(grid) = results.grids.get(results.active) else {
-            return;
-        };
-        if matches!(request.operation, Transfer::Export) && request.path.is_none() {
-            let ext = request.format.extension();
-            let Some(path) = rfd::FileDialog::new()
-                .add_filter(request.format.label(), &[ext])
-                .set_file_name(format!("results.{ext}"))
-                .save_file()
-            else {
-                return;
-            };
-            request.path = Some(path);
-        }
-        if matches!(request.format, GridFormat::Csv | GridFormat::Json)
-            && let Some(path) = request.path.take()
-        {
-            let export = request.file_export(path, grid.grid.clone(), grid.query.as_deref());
-            self.submit(Task::ExportGrid(Box::new(export)), "Exporting results");
-            return;
-        }
         if self.grid_transfer.is_some()
             || self.job.as_ref().is_some_and(|job| {
                 matches!(job.lob_action, Some(LobAction(LobActionKind::Output(_))))
             })
         {
             self.notice("A result transfer is already running.");
+            return;
+        }
+        let open_after = matches!(
+            request.operation,
+            Transfer::ExportAndOpen | Transfer::Preview
+        );
+        if matches!(request.operation, Transfer::Preview) {
+            match self.viewer_path(request.format) {
+                Ok(path) => request.path = Some(path),
+                Err(error) => {
+                    self.notice(format!("Cannot create a temporary viewer file. {error}"));
+                    return;
+                }
+            }
+            request.explicit_options = true;
+        }
+        let results = &self.documents[self.active].results;
+        let Some(grid) = results.grids.get(results.active) else {
+            return;
+        };
+        if matches!(
+            request.operation,
+            Transfer::Export | Transfer::ExportAndOpen
+        ) && request.path.is_none()
+        {
+            let ext = request.format.extension();
+            let Some(path) = rfd::FileDialog::new()
+                .add_filter(request.format.label(), &[ext])
+                .set_file_name(grid_settings::filename(
+                    &self.preferences.settings.grid.filename,
+                    self.document().name(),
+                    self.export_number,
+                    ext,
+                ))
+                .save_file()
+            else {
+                return;
+            };
+            self.export_number = self.export_number.saturating_add(1);
+            request.path = Some(path);
+        }
+        if open_after
+            && let Some(path) = &request.path
+            && let Err(error) = viewer::check_destination(path, request.format)
+        {
+            self.notice(error.to_string());
+            return;
+        }
+        if matches!(request.format, GridFormat::Csv | GridFormat::Json)
+            && let Some(path) = request.path.take()
+        {
+            let export = request.file_export(path, grid.grid.clone(), grid.query.as_deref());
+            let task = if open_after {
+                Task::ExportGridForViewer(Box::new(export))
+            } else {
+                Task::ExportGrid(Box::new(export))
+            };
+            self.submit(task, "Exporting results");
             return;
         }
         let transfer = GridTransfer::new(request, grid.grid.clone(), grid.query.clone());
@@ -1745,6 +1865,7 @@ impl App {
     }
 
     fn output_panel(&mut self, ui: &mut Ui) {
+        let face = self.preferences.settings.grid.appearance[2];
         let mut goto = None;
         let mut open_output = None;
         let results = &self.document().results;
@@ -1756,14 +1877,17 @@ impl App {
             .show(ui, |ui| {
                 for (line, message) in &results.output {
                     let response = if let Some(line) = line {
-                        let response = ui.link(format!("Line {line}: {message}"));
+                        let response = ui.link(
+                            face.panel_text(RichText::new(format!("Line {line}: {message}"))),
+                        );
                         if response.clicked() {
                             goto = Some(*line);
                         }
                         response
                     } else {
                         ui.add(
-                            egui::Label::new(RichText::new(message).monospace()).selectable(true),
+                            egui::Label::new(face.panel_text(RichText::new(message).monospace()))
+                                .selectable(true),
                         )
                     };
                     response.context_menu(|ui| {
@@ -1801,19 +1925,35 @@ impl App {
     }
 
     fn history_panel(&mut self, ui: &mut Ui) {
+        let face = self.preferences.settings.grid.appearance[3];
         let mut selected = None;
         let mut clear = false;
+        let options = &self.preferences.settings.grid.history;
+        let history = if options.global {
+            &mut self.preferences.history
+        } else {
+            &mut self.documents[self.active].results.history
+        };
         ui.horizontal(|ui| {
             clear = ui.small_button("Clear History").clicked();
-            ui.label(format!("{} statements", self.preferences.history.len()));
+            ui.label(format!("{} statements", history.len()));
         });
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            for item in self.preferences.history.iter().rev() {
-                let sql = item.sql.lines().next().unwrap_or_default();
-                let text = format!("{}   {sql}", item.time);
+        let row_height = list_row_height(ui);
+        egui::ScrollArea::vertical().show_rows(ui, row_height, history.len(), |ui, rows| {
+            for row in rows {
+                let item = &history[history.len() - 1 - row];
+                let end = item.sql.floor_char_boundary(item.sql.len().min(1024));
+                let sql = item.sql[..end].lines().next().unwrap_or_default();
+                let text = face.panel_text(RichText::new(format!("{}   {sql}", item.time)));
+                let button = egui::Button::selectable(false, text)
+                    .min_size(vec2(0.0, row_height))
+                    .truncate();
                 if ui
-                    .add(egui::Button::selectable(false, text))
-                    .on_hover_text(format!("{}\n{}", item.summary, item.sql))
+                    .add(button)
+                    .on_hover_ui(|ui| {
+                        ui.label(&item.summary);
+                        ui.label(&item.sql);
+                    })
                     .double_clicked()
                 {
                     selected = Some(item.sql.clone());
@@ -1821,17 +1961,39 @@ impl App {
             }
         });
         if clear {
-            self.preferences.history.clear();
+            history.clear();
             self.persist_preferences();
         }
         if let Some(sql) = selected {
-            self.new_document(sql, Some("History".into()));
+            use crate::workspace::grid::HistoryAction;
+            let options = &self.preferences.settings.grid.history;
+            match options.action {
+                HistoryAction::Worksheet => self.new_document(sql, Some("History".into())),
+                HistoryAction::Copy => ui.ctx().copy_text(sql),
+                action => {
+                    let select = options.select;
+                    let doc = self.document_mut();
+                    let range = if action == HistoryAction::Replace {
+                        0..doc.sheet.text.len()
+                    } else {
+                        super::editor::stream_selection(&doc.sheet.text, &doc.editor.selection)
+                    };
+                    let end = range.start + sql.len();
+                    super::editor::replace_range(doc, range, &sql);
+                    if !select {
+                        doc.editor.select_bytes(&doc.sheet.text, end..end);
+                    }
+                    self.dirty_snapshot = true;
+                }
+            }
         }
     }
 
     fn bind_panel(&mut self, ui: &mut Ui) {
+        let face = self.preferences.settings.grid.appearance[4];
         let results = &mut self.documents[self.active].results;
         let mut new = None;
+        let mut parse = false;
         ui.horizontal_wrapped(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut results.bind_name)
@@ -1884,28 +2046,37 @@ impl App {
                     },
                 ));
             }
+            parse = ui
+                .add_enabled(self.job.is_none(), egui::Button::new("Parse Binds"))
+                .on_hover_text(
+                    "Add missing variables from the current statement as NULL text values",
+                )
+                .clicked();
         });
         egui::ScrollArea::vertical().show(ui, |ui| {
             for (name, bind) in &self.binds {
+                let label = bind_variables::editable_name(name);
                 if ui
                     .selectable_label(
                         false,
-                        format!(
-                            ":{name}   {:?}   {}",
+                        face.panel_text(RichText::new(format!(
+                            ":{label}   {:?}   {}",
                             bind.kind,
                             bind.text.as_deref().unwrap_or("NULL")
-                        ),
+                        ))),
                     )
                     .clicked()
                 {
-                    results.bind_name.clone_from(name);
+                    results.bind_name = label.into_owned();
                     results.bind_kind = bind.kind;
                     results.bind_null = bind.text.is_none();
                     results.bind_value = bind.text.clone().unwrap_or_default();
                 }
             }
         });
-        if let Some((name, value)) = new {
+        if parse {
+            self.parse_binds();
+        } else if let Some((name, value)) = new {
             if self
                 .worker
                 .as_ref()
@@ -1995,10 +2166,18 @@ pub(super) fn set_column_choices(
     document.set_column_completions(current.names.iter().chain(columns).map(String::as_str));
 }
 
+fn list_row_height(ui: &Ui) -> f32 {
+    // show_rows must reserve the full icon height, including padding, even
+    // when the font is smaller. Otherwise the last row scrolls out of reach.
+    let content = ui
+        .text_style_height(&egui::TextStyle::Button)
+        .max(super::theme::LIST_ICON_SIZE);
+    let button_height = content + 2.0 * ui.spacing().button_padding.y;
+    ui.spacing().interact_size.y.max(button_height.ceil())
+}
+
 fn empty(ui: &mut Ui, message: &str) {
-    ui.add_space(9.0);
-    ui.horizontal(|ui| {
-        ui.add_space(8.0);
+    egui::Frame::new().inner_margin(8).show(ui, |ui| {
         ui.label(RichText::new(message).weak());
     });
 }
@@ -2046,6 +2225,7 @@ fn show_grid(
     grid: &Grid,
     pivot: bool,
     selection: &mut Selection,
+    face: crate::workspace::grid::Appearance,
 ) -> Option<(String, String)> {
     let mut cell_view = None;
     let row_count = if pivot {
@@ -2065,6 +2245,11 @@ fn show_grid(
         .max_height(height)
         .show(ui, |ui| {
             ui.set_height(height);
+            let row_height = ui
+                .style()
+                .override_font_id
+                .as_ref()
+                .map_or(16.0, |f| (f.size + 5.0).max(16.0));
             let mut table = TableBuilder::new(ui)
                 .id_salt(id)
                 .striped(true)
@@ -2101,7 +2286,7 @@ fn show_grid(
                     }
                 })
                 .body(|body| {
-                    body.rows(16.0, row_count, |mut row| {
+                    body.rows(row_height, row_count, |mut row| {
                         let index = row.index();
                         row.col(|ui| {
                             let label = if pivot {
@@ -2124,17 +2309,22 @@ fn show_grid(
                                 let value = cell.text();
                                 let max = value.floor_char_boundary(value.len().min(300));
                                 let label = value[..max].lines().next().unwrap_or_default();
-                                let size = vec2(ui.available_width().max(20.0), 15.0);
+                                let size = vec2(ui.available_width().max(20.0), row_height - 1.0);
                                 let (rect, hit) =
                                     ui.allocate_exact_size(size, Sense::click_and_drag());
-                                if selection.contains(r, c) {
-                                    ui.painter().rect_filled(
-                                        rect,
-                                        0.0,
-                                        ui.visuals().selection.bg_fill,
-                                    );
+                                let selected = selection.contains(r, c);
+                                let classic_selection = selected && !ui.visuals().dark_mode;
+                                if selected {
+                                    let fill = if classic_selection {
+                                        super::theme::HIGHLIGHT
+                                    } else {
+                                        ui.visuals().selection.bg_fill
+                                    };
+                                    ui.painter().rect_filled(rect, 0.0, fill);
                                 }
-                                let color = if matches!(cell, Cell::Null) {
+                                let color = if classic_selection {
+                                    Color32::WHITE
+                                } else if matches!(cell, Cell::Null) {
                                     ui.visuals().weak_text_color()
                                 } else if matches!(cell, Cell::Unsupported(_)) {
                                     Color32::from_rgb(171, 88, 41)
@@ -2152,7 +2342,31 @@ fn show_grid(
                                         egui::Align2::LEFT_CENTER,
                                     )
                                 };
-                                ui.painter().text(pos, align, label, grid_font(), color);
+                                if face.italic || face.underline {
+                                    let galley = egui::WidgetText::from(face.text(label, color))
+                                        .into_galley(
+                                            ui,
+                                            Some(egui::TextWrapMode::Truncate),
+                                            rect.width(),
+                                            egui::TextStyle::Body,
+                                        );
+                                    ui.painter().galley(
+                                        align.anchor_size(pos, galley.size()).min,
+                                        galley,
+                                        color,
+                                    );
+                                } else {
+                                    ui.painter().text(
+                                        pos,
+                                        align,
+                                        label,
+                                        ui.style()
+                                            .override_font_id
+                                            .clone()
+                                            .unwrap_or_else(grid_font),
+                                        color,
+                                    );
+                                }
                                 if hit.clicked() {
                                     selection.select(r, c, ui.input(|i| i.modifiers.shift));
                                 }
@@ -2223,6 +2437,229 @@ fn grid_options(ui: &mut Ui, options: &mut OutputOptions) -> egui::Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_scrolls_from_the_latest_entry_to_the_oldest_with_long_lines() {
+        let context = egui::Context::default();
+        let mut app = App::initialize(&context, None, Vec::new());
+        app.preferences.history = (0..1000)
+            .map(|i| crate::workspace::HistoryItem {
+                time: format!("entry-{i:04}"),
+                sql: "a".repeat(2000),
+                summary: String::new(),
+            })
+            .collect();
+        let mut draw = |scroll| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(400.0, 200.0),
+                )),
+                events: vec![egui::Event::PointerMoved(egui::pos2(80.0, 90.0))],
+                ..Default::default()
+            };
+            let mut frame = context.run_ui(input, |ui| {
+                ui.input_mut(|input| input.smooth_scroll_delta.y = scroll);
+                app.history_panel(ui)
+            });
+            frame.textures_delta.clear();
+            frame
+                .shapes
+                .into_iter()
+                .filter_map(|shape| {
+                    if let egui::Shape::Text(text) = shape.shape
+                        && text.galley.text().starts_with("entry-")
+                        && shape.clip_rect.intersects(text.visual_bounding_rect())
+                    {
+                        assert!(text.galley.elided);
+                        return Some(text.galley.text()[..10].to_owned());
+                    }
+                    None
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(draw(0.0).first().unwrap(), "entry-0999");
+        draw(-50000.0);
+        assert_eq!(draw(0.0).last().unwrap(), "entry-0000");
+        draw(50000.0);
+        assert_eq!(draw(0.0).first().unwrap(), "entry-0999");
+    }
+
+    #[test]
+    fn inserting_columns_repeats_the_separator_and_keeps_a_single_caret() {
+        let context = egui::Context::default();
+        let mut app = App::initialize(&context, None, Vec::new());
+        for (before, after) in [
+            ("select a, |b", "select a, ID, \"Café\", b"),
+            ("select a|,b", "select a,ID,\"Café\",b"),
+            ("select a| ,b", "select a ,ID ,\"Café\" ,b"),
+            ("select á|, b", "select á, ID, \"Café\", b"),
+        ] {
+            let caret = before.find('|').unwrap();
+            let doc = app.document_mut();
+            doc.sheet.text = before.replace('|', "");
+            doc.editor.select_bytes(&doc.sheet.text, caret..caret);
+            app.insert_column("ID");
+            app.insert_column("Café");
+            let doc = app.document();
+            assert_eq!(doc.sheet.text, after);
+            assert!(doc.editor.selection.is_empty());
+            assert!(doc.sheet.modified);
+        }
+    }
+
+    #[test]
+    fn inserting_a_column_respects_qualifiers_and_replaces_only_the_selection() {
+        assert_eq!(object_tree::column_insertion("ID", "select t.", 9..9), "ID");
+        assert_eq!(
+            object_tree::column_insertion("ID", "selectFROM", 6..6),
+            " ID "
+        );
+        let context = egui::Context::default();
+        let mut app = App::initialize(&context, None, Vec::new());
+        let doc = app.document_mut();
+        doc.sheet.text = "select t.á, old, name".into();
+        let start = doc.sheet.text.find("old").unwrap();
+        doc.editor.select_bytes(&doc.sheet.text, start..start + 3);
+        app.insert_column("FROM");
+        assert_eq!(app.document().sheet.text, "select t.á, \"FROM\", name");
+    }
+
+    #[test]
+    fn only_the_focused_object_list_selection_takes_priority_for_find_object() {
+        let context = egui::Context::default();
+        let mut app = App::initialize(&context, None, Vec::new());
+        let id = Id::unique("row");
+        app.browser.objects = ["EMP", "EMP_ROLE"]
+            .map(|name| ObjectRef {
+                owner: "SCOTT".into(),
+                name: name.into(),
+                kind: "TABLE".into(),
+                status: "VALID".into(),
+            })
+            .into();
+        app.browser.selected.extend([0, 1]);
+        app.browser.focused_object = Some((id, 1));
+        context.memory_mut(|memory| memory.request_focus(id));
+        assert_eq!(app.focused_list_object(&context).unwrap().name, "EMP_ROLE");
+        app.document().focus_editor(&context);
+        assert!(app.focused_list_object(&context).is_none());
+        app.browser.clear_connection();
+        assert!(app.browser.focused_object.is_none());
+    }
+
+    #[test]
+    fn result_buttons_keep_full_names_and_remain_clickable_when_wrapped() {
+        for (width, classic, dark) in [
+            (320.0, true, false),
+            (610.0, false, true),
+            (960.0, true, true),
+        ] {
+            let context = egui::Context::default();
+            let mut app = App::initialize(&context, None, Vec::new());
+            app.preferences.settings.classic_layout = classic;
+            crate::ui::theme::apply_style(&context, dark);
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 280.0));
+            let mut draw = |events| {
+                let raw = egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                };
+                let mut frame = context.run_ui(raw, |ui| app.result_panel(ui));
+                frame.textures_delta.clear();
+                frame.shapes
+            };
+            let shapes = draw(Vec::new());
+            let locate = |title: &str| {
+                shapes
+                    .iter()
+                    .find_map(|shape| {
+                        let egui::Shape::Text(text) = &shape.shape else {
+                            return None;
+                        };
+                        if text.galley.text() != title {
+                            return None;
+                        }
+                        let rect = text.visual_bounding_rect();
+                        assert!(
+                            !text.galley.elided && screen.contains_rect(rect),
+                            "{title} at {width}"
+                        );
+                        assert!(
+                            shape.clip_rect.expand(1.0).contains_rect(rect),
+                            "clipped {title} at {width}"
+                        );
+                        Some(rect.center())
+                    })
+                    .unwrap_or_else(|| panic!("Missing {title} at {width}"))
+            };
+            let buttons = ResultTab::ALL.map(|tab| locate(tab.title()));
+            let last = buttons[buttons.len() - 1];
+            if width == 320.0 {
+                assert!(last.y > buttons[0].y);
+            }
+            if width == 960.0 {
+                assert!((last.y - buttons[0].y).abs() < 2.0);
+            }
+            for pressed in [true, false] {
+                draw(vec![
+                    egui::Event::PointerMoved(last),
+                    egui::Event::PointerButton {
+                        pos: last,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]);
+            }
+            assert!(app.document().results.tab == ResultTab::Find);
+        }
+    }
+
+    #[test]
+    fn long_sidebar_rows_leave_room_for_the_scrollbar_in_both_themes() {
+        let context = egui::Context::default();
+        let mut app = App::initialize(&context, None, Vec::new());
+        let name = "long_file_name_that_does_not_fit_in_a_narrow_panel.sql";
+        app.browser.files = file_panel::FileTree::fixture(name, 60);
+        app.document_mut().sheet.text = format!("select {name} from dual;\n").repeat(60);
+
+        for dark in [false, true] {
+            crate::ui::theme::apply_style(&context, dark);
+            for tab in [SideTab::Files, SideTab::Outline] {
+                let mut render = |time| {
+                    let input = egui::RawInput {
+                        time: Some(time),
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            vec2(200.0, 300.0),
+                        )),
+                        ..Default::default()
+                    };
+                    let mut frame = context.run_ui(input, |ui| app.side_tab_content(ui, tab));
+                    frame.textures_delta.clear();
+                    frame.shapes
+                };
+                // Let the scroll area measure the overflow and finish showing the bar.
+                let time = context.input(|input| input.time);
+                let _ = render(time + 0.1);
+                let _ = render(time + 0.2);
+                let shapes = render(time + 1.0);
+                let mut rows = 0;
+                for shape in &shapes {
+                    if let egui::Shape::Text(text) = &shape.shape
+                        && text.galley.text().contains("long_file")
+                    {
+                        rows += 1;
+                        assert!(text.galley.elided && text.galley.rows.len() == 1);
+                        assert!(text.visual_bounding_rect().right() <= 200.0 - 14.0);
+                    }
+                }
+                assert!(rows > 0, "no rows in {tab:?}");
+            }
+        }
+    }
 
     #[test]
     fn deferred_value_is_loaded_before_export_preserves_the_original_cell() {
@@ -2339,6 +2776,55 @@ mod tests {
         assert_eq!(results.grids[0].grid.rows[1][0].text(), "2");
         assert_eq!(results.grids[0].page_ready, Some(Duration::from_millis(35)));
         assert_eq!(results.grids[1].grid.rows.len(), 1);
+    }
+
+    #[test]
+    fn f6_switches_to_a_visible_grid_but_keeps_split_worksheet_navigation() {
+        use crate::ui::dialogs::focus_tests::frame;
+        use egui::{Key, Modifiers};
+        for classic in [false, true] {
+            let context = egui::Context::default();
+            let mut app = App::initialize(&context, None, Vec::new());
+            if classic {
+                app.keymap = Some(
+                    crate::ui::keymap_settings::load_keymap(include_str!(
+                        "../../assets/classic.keymap"
+                    ))
+                    .unwrap()
+                    .0,
+                );
+            }
+            app.document_mut().results.add_grid(
+                Grid {
+                    title: "Query".into(),
+                    columns: vec![oracle::Column {
+                        name: "ID".into(),
+                        data_type: "NUMBER".into(),
+                    }],
+                    rows: vec![vec![Cell::Number("1".into())]],
+                    more: None,
+                },
+                None,
+                None,
+            );
+            app.document().focus_editor(&context);
+            frame(&mut app, &context, None);
+            let next = Some((Key::F6, Modifiers::NONE));
+            frame(&mut app, &context, next);
+            assert!(app.document().results.has_grid_focus(&context));
+            frame(&mut app, &context, Some((Key::F6, Modifiers::SHIFT)));
+            assert!(app.document().editor_focused(&context));
+            app.show_results = false;
+            frame(&mut app, &context, next);
+            assert!(app.document().editor_focused(&context));
+            app.show_results = true;
+            app.editor_command(super::super::EditorCommand::SplitEditor, &context);
+            frame(&mut app, &context, None);
+            let pane = context.memory(|memory| memory.focused());
+            frame(&mut app, &context, next);
+            assert!(app.document().editor_focused(&context));
+            assert_ne!(pane, context.memory(|memory| memory.focused()));
+        }
     }
 
     #[test]
