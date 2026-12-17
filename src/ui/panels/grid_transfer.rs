@@ -49,14 +49,18 @@ impl GridTransfer {
         match self.request.operation {
             Transfer::Copy => Ok(GridTransferEvent::Copy(text)),
             Transfer::Open => Ok(GridTransferEvent::Open(text)),
-            Transfer::Export => {
+            Transfer::Export | Transfer::ExportAndOpen | Transfer::Preview => {
                 let path = self
                     .request
                     .path
                     .ok_or_else(|| io::Error::other("Choose an export destination."))?;
                 workspace::write_atomic(&path, text.as_bytes())
                     .map_err(|error| io::Error::other(format!("Export failed. {error}")))?;
-                Ok(GridTransferEvent::Saved(path))
+                Ok(if matches!(self.request.operation, Transfer::Export) {
+                    GridTransferEvent::Saved(path)
+                } else {
+                    GridTransferEvent::ReadyToOpen(path)
+                })
             }
         }
     }
@@ -67,6 +71,7 @@ pub(in crate::ui) enum GridTransferEvent {
     Copy(String),
     Open(String),
     Saved(PathBuf),
+    ReadyToOpen(PathBuf),
 }
 
 pub(in crate::ui) enum GridTransferJob {
@@ -140,6 +145,7 @@ impl App {
                 self.notice("Results opened in a worksheet.");
             }
             Ok(GridTransferEvent::Saved(path)) => self.notice(format!("Saved {}", path.display())),
+            Ok(GridTransferEvent::ReadyToOpen(path)) => self.open_grid_export(path),
             Err(error) => self.notice(error.to_string()),
         }
     }

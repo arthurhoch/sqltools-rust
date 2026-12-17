@@ -4,6 +4,7 @@ mod columns;
 mod folding;
 mod pairs;
 mod split_lines;
+mod syntax;
 mod tabs;
 mod text_ops;
 
@@ -18,7 +19,7 @@ use std::{
 use eframe::egui::{
     self, Align2, Color32, Context, FontDefinitions, FontFamily, FontId, Id, Rect, Response,
     RichText, Sense, Stroke, Ui, ViewportCommand, pos2,
-    text::{ByteIndex, CCursor, CCursorRange, LayoutJob, LayoutSection, TextFormat},
+    text::{ByteIndex, CCursor, CCursorRange, LayoutJob, LayoutSection},
     vec2,
 };
 
@@ -193,6 +194,21 @@ impl Default for Editor {
     }
 }
 
+// GDI positions fixed-pitch characters on whole physical pixels. Change
+// the actual font size by the same ratio as the cell, so the galley and
+// cursor agree even after hundreds of columns and across syntax runs.
+fn editor_font(ui: &Ui, size: f32) -> (FontId, f32) {
+    let mut font = FontId::monospace(size);
+    let width = ui.fonts_mut(|fonts| fonts.glyph_width(&font, ' ').max(1.0));
+    if ui.visuals().dark_mode {
+        return (font, width);
+    }
+    let scale = ui.pixels_per_point();
+    let snapped = (width * scale).round().max(1.0) / scale;
+    font.size *= snapped / width;
+    (font, snapped)
+}
+
 impl Editor {
     fn widget_id(&self, id: u64) -> Id {
         Id::unique(("worksheet-text", id, self.pane))
@@ -206,31 +222,18 @@ impl Editor {
         settings: &crate::workspace::Settings,
         highlights: &mut Option<HighlightCache>,
     ) -> bool {
-        if settings.ruler {
-            let left = if settings.line_numbers { 52.0 } else { 23.0 };
-            ruler(ui, settings.editor_size.clamp(10.0, 30.0), left);
-        }
-        self.show(ui, id, sheet, settings, highlights)
-    }
-
-    fn show(
-        &mut self,
-        ui: &mut Ui,
-        id: u64,
-        sheet: &mut crate::workspace::Worksheet,
-        settings: &crate::workspace::Settings,
-        highlights: &mut Option<HighlightCache>,
-    ) -> bool {
-        let font_size = settings.editor_size.clamp(10.0, 30.0);
-        let justify = ui.available_width();
-        let height = ui.available_height();
-        let font = FontId::monospace(font_size);
-        let (row_height, cell_width) = ui.fonts_mut(|fonts| {
-            (
-                fonts.row_height(&font),
-                fonts.glyph_width(&font, ' ').max(1.0),
-            )
+        super::theme::panel_scrollbars(ui);
+        let ruler_rect = settings.ruler.then(|| {
+            ui.allocate_exact_size(vec2(ui.available_width(), 12.0), Sense::hover())
+                .0
         });
+        let font_size = settings.editor_size.clamp(10.0, 30.0);
+        let height = ui.available_height();
+        let (font, cell_width) = editor_font(ui, font_size);
+        // epaint rounds each row to physical pixels before positioning the next.
+        // Rounding only the final position drifts by several rows on long files.
+        let scale = ui.pixels_per_point();
+        let row_height = (syntax::line_height(font_size) * scale).round() / scale;
         let goto = self.goto.take().inspect(|&line| {
             let character = line_offset(&sheet.text, line);
             if self.cursor.is_none() {
@@ -274,20 +277,35 @@ impl Editor {
             };
             scroll = scroll.vertical_scroll_offset(offset.max(0.0));
         }
+        let gutter = if settings.line_numbers {
+            // Reserve room for bookmarks, folds and the entire line number
+            // even on large documents or with a zoomed editor font.
+            let digits = line_count.ilog10() + 1;
+            let controls = if settings.syntax_gutter { 24.0 } else { 13.0 };
+            (controls + digits as f32 * cell_width + 8.0)
+                .ceil()
+                .max(45.0)
+        } else {
+            16.0
+        };
+        let mut text_left = 0.0;
         let scroll = scroll.show_viewport(ui, |ui, viewport| {
-            let gutter = if settings.line_numbers { 45.0 } else { 16.0 };
-            let start = ui.cursor().min;
-            let h = height.max(row_height * displayed as f32 + 8.0);
+            let start = pos2(ui.clip_rect().left(), ui.cursor().min.y);
+            let h = viewport.height().max(row_height * displayed as f32 + 4.0);
             let gutter_rect = Rect::from_min_size(start, vec2(gutter - 1.0, h));
-            ui.painter()
-                .rect_filled(gutter_rect, 0.0, ui.visuals().faint_bg_color);
+            let gutter_color = if ui.visuals().dark_mode {
+                ui.visuals().faint_bg_color
+            } else {
+                super::theme::CONTROL
+            };
+            ui.painter().rect_filled(gutter_rect, 0.0, gutter_color);
             if !ui.visuals().dark_mode {
                 let y = start.y
-                    + 3.0
+                    + 2.0
                     + visual_line(self.line_column.0.saturating_sub(1)) as f32 * row_height;
                 let line = Rect::from_min_max(
                     pos2(start.x + gutter, y),
-                    pos2(start.x + justify, y + row_height),
+                    pos2(start.x + viewport.width(), y + row_height),
                 );
                 ui.painter()
                     .rect_filled(line, 0.0, Color32::from_rgb(255, 255, 192));
@@ -297,26 +315,23 @@ impl Editor {
                 gutter_rect.y_range(),
                 Stroke::new(1.0, ui.visuals().window_stroke.color),
             );
-            if settings.column_marker {
-                let char_width =
-                    ui.fonts_mut(|fonts| fonts.glyph_width(&FontId::monospace(font_size), '0'));
-                let x = start.x + gutter + 7.0 + 80.0 * char_width;
-                ui.painter().vline(
-                    x,
-                    gutter_rect.y_range(),
-                    Stroke::new(1.0, ui.visuals().window_stroke.color.gamma_multiply(0.55)),
-                );
-            }
-            let color = ui.visuals().weak_text_color();
+            let color = if ui.visuals().dark_mode {
+                ui.visuals().weak_text_color()
+            } else {
+                Color32::BLACK
+            };
             let first_line = (viewport.top() / row_height).floor().max(0.0) as usize;
             let last_line = (viewport.bottom() / row_height).ceil() as usize + 1;
             for visual in first_line..last_line.min(displayed) {
                 let line = source_line(visual);
-                let y = start.y + 4.0 + visual as f32 * row_height;
+                let y = start.y + 2.0 + visual as f32 * row_height;
                 let is_bookmarked = sheet.bookmarks.contains(&(line + 1));
                 if is_bookmarked {
-                    ui.painter()
-                        .circle_filled(pos2(start.x + 8.0, y + 6.0), 3.0, accent(ui));
+                    ui.painter().circle_filled(
+                        pos2(start.x + 8.0, y + row_height / 2.0),
+                        3.0,
+                        accent(ui),
+                    );
                 }
                 let color = if self.line_column.0 == line + 1 {
                     accent(ui)
@@ -328,7 +343,7 @@ impl Editor {
                         pos2(start.x + gutter - 8.0, y),
                         Align2::RIGHT_TOP,
                         line + 1,
-                        FontId::monospace(font_size - 1.0),
+                        font.clone(),
                         color,
                     );
                 }
@@ -354,21 +369,25 @@ impl Editor {
                     }
                 }
             }
+            // The gutter scrolls vertically only. Clip text and pointer input at its edge.
+            let response = ui.interact(gutter_rect, text_id.with("gutter"), Sense::click());
+            let mut text_clip = ui.clip_rect();
+            text_clip.min.x = (start.x + gutter).min(text_clip.right());
+            ui.set_clip_rect(text_clip);
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
-                let (rect, response) = ui.allocate_exact_size(vec2(gutter, h), Sense::click());
+                ui.allocate_space(vec2(gutter, h));
                 if response.clicked()
                     && let Some(position) = response.interact_pointer_pos()
                 {
-                    let visual = ((position.y - rect.top() - 4.0) / row_height)
-                        .floor()
-                        .max(0.0) as usize;
+                    let visual =
+                        ((position.y - start.y - 2.0) / row_height).floor().max(0.0) as usize;
                     if visual < displayed {
                         let line = source_line(visual);
                         let fold_control = if settings.line_numbers {
-                            position.x >= rect.left() + 12.0 && position.x <= rect.left() + 24.0
+                            position.x >= start.x + 12.0 && position.x <= start.x + 24.0
                         } else {
-                            position.x <= rect.left() + 13.0
+                            position.x <= start.x + 13.0
                         };
                         if settings.syntax_gutter && fold_control && self.folds.can_fold(line) {
                             self.toggle_fold(&sheet.text, line);
@@ -405,7 +424,7 @@ impl Editor {
                     {
                         Arc::clone(&cache.galley)
                     } else {
-                        let job = highlight(text, font_size, dark);
+                        let job = highlight(text, font.size, row_height, dark);
                         let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
                         *highlights = Some(HighlightCache {
                             font_size,
@@ -428,21 +447,54 @@ impl Editor {
                     .scope(|ui| {
                         if column_mode {
                             ui.visuals_mut().selection.bg_fill = Color32::TRANSPARENT;
+                        } else if !dark {
+                            let selection = &mut ui.visuals_mut().selection;
+                            selection.bg_fill = Color32::BLACK;
+                            selection.stroke.color = Color32::WHITE;
                         }
+                        let rows = ((viewport.height() - 4.0) / row_height).max(1.0) as usize;
+                        let frame = egui::Frame::new().inner_margin(egui::Margin::symmetric(0, 2));
                         egui::TextEdit::multiline(&mut sheet.text)
                             .id(text_id)
                             .code_editor()
-                            .frame(egui::Frame::NONE)
-                            .font(FontId::monospace(font_size))
+                            .frame(frame)
+                            .font(font.clone())
                             .hint_text("Enter SQL or PL/SQL…")
-                            .margin(egui::Margin::symmetric(8, 4))
-                            .desired_rows(((height - 10.0) / row_height).max(1.0) as usize)
-                            .desired_width((justify - gutter - 22.0).max(150.0))
+                            .desired_rows(rows)
+                            .desired_width((viewport.width() - gutter - 7.0).max(150.0))
                             .layouter(&mut layouter)
                             .show(ui)
                     })
                     .inner;
+                text_left = output.galley_pos.x;
+                if settings.classic_layout {
+                    ui.set_min_height((displayed + 1) as f32 * row_height + 4.0);
+                }
+                if settings.classic_layout && displayed < last_line && !output.response.changed() {
+                    let end = output.galley_pos + vec2(0.0, output.galley.size().y);
+                    ui.painter().text(
+                        end,
+                        egui::Align2::LEFT_TOP,
+                        ">> EOF <<",
+                        font.clone(),
+                        if dark {
+                            ui.visuals().weak_text_color()
+                        } else {
+                            Color32::from_gray(128)
+                        },
+                    );
+                }
+                if !dark && !column_mode && output.response.has_focus() {
+                    extend_line_selection(ui, &output);
+                }
                 paint_whitespace(ui, &output, settings, cell_width);
+                if settings.column_marker {
+                    ui.painter().vline(
+                        text_left + 80.0 * cell_width,
+                        gutter_rect.y_range(),
+                        Stroke::new(1.0, ui.visuals().window_stroke.color.gamma_multiply(0.35)),
+                    );
+                }
                 if output.response.changed() {
                     sheet.modified = true;
                     self.completion.clear();
@@ -512,6 +564,12 @@ impl Editor {
                 editor_context(output.response.response, id, self.pane);
             });
         });
+        if let Some(mut rect) = ruler_rect {
+            ui.painter().rect_filled(rect, 0, ui.visuals().panel_fill);
+            rect.min.x += gutter;
+            rect.max.x = scroll.inner_rect.right();
+            ruler(ui, rect, text_left, cell_width);
+        }
         self.scroll_offset = scroll.state.clamped_offset().y;
         self.fold_layout = fold_layout;
         if changed {
@@ -601,6 +659,14 @@ impl Editor {
         if line != head {
             let position = script::char_to_byte(text, line_offset(text, head + 1));
             self.select_bytes(text, position..position);
+        }
+    }
+
+    pub(super) fn selection_mode(&self) -> &'static str {
+        if self.columns.is_some() {
+            "Sel: Columnar"
+        } else {
+            "Sel: Stream"
         }
     }
 
@@ -734,6 +800,33 @@ impl Editor {
     }
 }
 
+// The original editor fills the remainder of each selected line through its
+// newline. egui already paints the selected glyphs, including partial rows.
+fn extend_line_selection(ui: &Ui, output: &egui::text_edit::TextEditOutput) {
+    let Some(range) = output.cursor_range.filter(|range| !range.is_empty()) else {
+        return;
+    };
+    let [start, end] = range
+        .sorted_cursors()
+        .map(|cursor| output.galley.layout_from_cursor(cursor).row);
+    // The TextEdit clip ends at the widest line when the sheet is narrow.
+    // The scroll viewport still extends to the right of that line.
+    let clip = ui.clip_rect();
+    let rows = &output.galley.rows[start..end];
+    let first = rows.partition_point(|row| output.galley_pos.y + row.rect().bottom() < clip.top());
+    for row in rows[first..]
+        .iter()
+        .take_while(|row| output.galley_pos.y + row.pos.y < clip.bottom())
+    {
+        let text = row.rect().translate(output.galley_pos.to_vec2());
+        if row.ends_with_newline && text.right() < clip.right() {
+            let tail = Rect::from_min_max(text.right_top(), pos2(clip.right(), text.bottom()));
+            ui.painter()
+                .rect_filled(clip.intersect(tail), 0.0, Color32::BLACK);
+        }
+    }
+}
+
 fn paint_whitespace(
     ui: &Ui,
     output: &egui::text_edit::TextEditOutput,
@@ -749,6 +842,8 @@ fn paint_whitespace(
     let rows = &output.galley.rows;
     let first = rows.partition_point(|row| row.rect().bottom() < visible.top());
     let color = ui.visuals().weak_text_color().gamma_multiply(0.65);
+    let mut guides = egui::Mesh::default();
+    let pixel = 1.0 / ui.pixels_per_point();
     for row in rows[first..]
         .iter()
         .take_while(|row| row.pos.y <= visible.bottom())
@@ -768,11 +863,20 @@ fn paint_whitespace(
             let mut offset = ((clip.left() - origin.x).max(0.0) / step).ceil() * step;
             offset = offset.max(step);
             while offset < indent {
-                painter.vline(
-                    origin.x + offset,
-                    origin.y..=origin.y + row.size.y,
-                    Stroke::new(1.0, color),
-                );
+                let x = origin.x + offset;
+                if ui.visuals().dark_mode {
+                    painter.vline(x, origin.y..=origin.y + row.size.y, Stroke::new(1.0, color));
+                } else {
+                    // Batch the dotted guides for all visible rows in one mesh.
+                    let mut y = origin.y;
+                    while y < origin.y + row.size.y - pixel / 2.0 {
+                        guides.add_colored_rect(
+                            Rect::from_min_size(pos2(x, y), vec2(pixel, pixel)),
+                            color,
+                        );
+                        y += 2.0 * pixel;
+                    }
+                }
                 offset += step;
             }
         }
@@ -799,6 +903,9 @@ fn paint_whitespace(
                 }
             }
         }
+    }
+    if !guides.is_empty() {
+        painter.add(guides);
     }
 }
 
@@ -898,45 +1005,17 @@ pub(super) fn install_tab_fonts(fonts: &mut FontDefinitions) {
     }
 }
 
-fn highlight(text: &str, size: f32, dark: bool) -> LayoutJob {
+fn highlight(text: &str, size: f32, row_height: f32, dark: bool) -> LayoutJob {
     let mut job = LayoutJob {
         text: text.into(),
+        first_row_min_height: row_height,
         ..LayoutJob::default()
     };
     job.wrap.max_width = f32::INFINITY;
     for token in script::tokens(text) {
         let word = &text[token.bytes.clone()];
-        let is_keyword = token.kind == TokenKind::Word && script::is_keyword(word);
-        let colors = match token.kind {
-            TokenKind::Comment => ((128, 128, 128), (139, 173, 150)),
-            TokenKind::Literal => ((0, 128, 0), (233, 152, 137)),
-            TokenKind::Identifier => ((0, 0, 0), (226, 198, 127)),
-            TokenKind::Bind => ((212, 0, 0), (218, 165, 239)),
-            TokenKind::Word if is_keyword => ((0, 0, 128), (136, 180, 252)),
-            TokenKind::Word if word.as_bytes().first().is_some_and(u8::is_ascii_digit) => {
-                ((0, 128, 0), (139, 173, 150))
-            }
-            _ => ((0, 0, 0), (217, 222, 232)),
-        };
-        let (r, g, b) = if dark { colors.1 } else { colors.0 };
-        let color = Color32::from_rgb(r, g, b);
-        let mut format = TextFormat::simple(FontId::monospace(size), color);
-        if is_keyword
-            && !matches!(
-                word.to_ascii_uppercase().as_str(),
-                "BEGIN"
-                    | "DECLARE"
-                    | "END"
-                    | "EXCEPTION"
-                    | "IF"
-                    | "THEN"
-                    | "ELSE"
-                    | "ELSIF"
-                    | "LOOP"
-            )
-        {
-            format.underline = Stroke::new(1.0, color);
-        }
+        let mut format = syntax::format(token.kind, word, size, dark);
+        format.line_height = Some(row_height);
         if let Some(previous) = job.sections.last_mut()
             && previous.format == format
         {
@@ -1056,7 +1135,7 @@ impl App {
             self.arranged_editor(ui);
         }
         if std::mem::take(&mut self.document_mut().editor.describe_requested) {
-            self.object_at_cursor(Action::FindObject);
+            self.object_at_cursor(Action::FindObject, ui.ctx());
         }
         self.clipboard.record_copies(ui.ctx(), first_output);
     }
@@ -1258,6 +1337,7 @@ impl App {
             self.open_split_lines();
             return;
         }
+        let results_visible = self.show_results;
         let document = self.document_mut();
         if matches!(command, Command::SplitEditor) {
             document.toggle_split(context);
@@ -1271,6 +1351,12 @@ impl App {
                 context.memory_mut(|memory| {
                     memory.request_focus(document.editor.widget_id(document.id))
                 });
+            } else if results_visible && let Some(grid) = document.results.grid_focus_target() {
+                if document.editor_focused(context) {
+                    context.memory_mut(|memory| memory.request_focus(grid));
+                } else {
+                    document.focus_editor(context);
+                }
             }
             return;
         }
@@ -1850,22 +1936,17 @@ impl super::Document {
     }
 }
 
-fn ruler(ui: &mut Ui, size: f32, gutter: f32) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 12.0), Sense::hover());
-    let painter = ui.painter();
-    painter.rect_filled(rect, 0.0, ui.visuals().panel_fill);
-    let stroke = Stroke::new(1.0, ui.visuals().window_stroke.color);
-    painter.hline(rect.x_range(), rect.bottom(), stroke);
-    let step = ui
-        .fonts_mut(|fonts| fonts.glyph_width(&FontId::monospace(size), '0'))
-        .max(5.0);
-    let left = rect.left() + gutter;
-    let max = ((rect.right() - left) / step).max(0.0) as usize;
-    for column in 0..max {
-        let x = left + column as f32 * step;
-        let height = if column.is_multiple_of(10) { 5.0 } else { 2.0 };
+fn ruler(ui: &Ui, rect: Rect, text_left: f32, step: f32) {
+    let painter = ui.painter().with_clip_rect(rect);
+    let stroke = Stroke::new(1.0, ui.visuals().weak_text_color());
+    painter.hline(rect.x_range(), rect.bottom() - 0.5, stroke);
+    let first = ((rect.left() - text_left) / step).floor().max(0.0) as usize;
+    let end = ((rect.right() - text_left) / step).ceil().max(0.0) as usize;
+    for column in first..end {
+        let x = text_left + column as f32 * step;
+        let height = if column.is_multiple_of(5) { 5.0 } else { 3.0 };
         painter.vline(x, rect.bottom() - height..=rect.bottom(), stroke);
-        if column.is_multiple_of(10) && column > 0 {
+        if column.is_multiple_of(10) {
             painter.text(
                 pos2(x, rect.top()),
                 Align2::CENTER_TOP,
@@ -1906,7 +1987,7 @@ fn column_completion_range(text: &str, caret: usize) -> Range<usize> {
     at..at
 }
 
-fn stream_selection(text: &str, selection: &Range<usize>) -> Range<usize> {
+pub(super) fn stream_selection(text: &str, selection: &Range<usize>) -> Range<usize> {
     script::char_to_byte(text, selection.start)..script::char_to_byte(text, selection.end)
 }
 
@@ -1931,6 +2012,166 @@ pub(super) fn replace_range(document: &mut super::Document, range: Range<usize>,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classic_highlighting_distinguishes_functions_sql_plsql_and_quoted_names() {
+        let text = "SeLeCt nvl(:cidade, 'São Paulo'), CHR(10) AS \"NVL\" FROM dual ORDER BY x DESC; -- SELECT";
+        let job = highlight(text, 12.0, 16.0, false);
+        let navy = Color32::from_rgb(0, 0, 128);
+        let green = Color32::from_rgb(0, 128, 0);
+        for (token, color, underlined, bold) in [
+            ("SeLeCt", navy, true, false),
+            ("nvl", Color32::BLUE, true, false),
+            ("CHR", Color32::BLUE, true, false),
+            ("DESC", navy, false, false),
+            ("dual", Color32::BLACK, false, false),
+            ("\"NVL\"", Color32::BLACK, false, false),
+            (":cidade", Color32::RED, false, true),
+            ("'São Paulo'", green, false, false),
+            ("10", green, false, true),
+            (";", Color32::BLUE, false, false),
+            ("-- SELECT", Color32::from_gray(128), false, false),
+        ] {
+            let at = ByteIndex(text.find(token).unwrap());
+            let section = job
+                .sections
+                .iter()
+                .find(|s| s.byte_range.contains(&at))
+                .unwrap();
+            let format = &section.format;
+            assert_eq!(format.color, color, "{token}");
+            assert_eq!(format.underline.width > 0.0, underlined, "{token}");
+            assert_eq!(
+                format.font_id.family != FontId::monospace(12.0).family,
+                bold,
+                "{token}"
+            );
+        }
+    }
+
+    #[test]
+    fn dark_sql_keeps_its_own_keyword_and_bind_colours() {
+        let sql = syntax::format(TokenKind::Word, "SELECT", 15.0, true);
+        let bind = syntax::format(TokenKind::Bind, ":id", 15.0, true);
+        assert_eq!(sql.color, Color32::from_rgb(136, 180, 252));
+        assert_eq!(sql.underline.color, sql.color);
+        assert_eq!(bind.color, Color32::from_rgb(218, 165, 239));
+        assert_eq!(bind.font_id, FontId::monospace(15.0));
+    }
+
+    #[test]
+    fn only_selected_newlines_fill_the_remainder_of_the_viewport() {
+        let context = Context::default();
+        let mut app = App::initialize(&context, None, Vec::new());
+        let settings = crate::workspace::Settings::default();
+        let text = "select 1\nfrom dual";
+        app.document_mut().sheet.text = text.into();
+        for (end, expected) in [(8, 0), (9, 1), (text.len(), 1)] {
+            app.document_mut().editor.select_bytes(text, 0..end);
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0, 280.0))),
+                ..Default::default()
+            };
+            let mut frame = context.run_ui(input, |ui| {
+                app.document_mut().show_editor(ui, &settings, false);
+            });
+            frame.textures_delta.clear();
+            let tails = frame
+                .shapes
+                .iter()
+                .filter(|shape| {
+                    matches!(&shape.shape, egui::Shape::Rect(rect)
+                    if rect.fill == Color32::BLACK && rect.rect.width() > 450.0
+                    && rect.rect.right() > 600.0 && shape.clip_rect.right() > 600.0)
+                })
+                .count();
+            assert_eq!(tails, expected, "selection 0..{end}");
+        }
+    }
+
+    #[test]
+    fn gutter_and_end_marker_follow_the_laid_out_text_at_different_scales() {
+        for scale in [1.0, 1.25, 1.5] {
+            let context = Context::default();
+            let mut app = App::initialize(&context, None, Vec::new());
+            let text = "select 1 from dual;\n".repeat(80);
+            app.document_mut().sheet.text = text.clone();
+            let settings = crate::workspace::Settings {
+                classic_layout: true,
+                ruler: false,
+                ..Default::default()
+            };
+            let mut input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(540.0, 2000.0))),
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(scale);
+            let mut frame = context.run_ui(input, |ui| {
+                app.document_mut().show_editor(ui, &settings, false);
+            });
+            frame.textures_delta.clear();
+            let find = |label: &str| {
+                frame
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(run) if run.galley.text() == label => Some(run),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("Missing text at scale {scale}"))
+            };
+            let sheet = find(&text);
+            let step = sheet.galley.rows[1].pos.y - sheet.galley.rows[0].pos.y;
+            assert!((step - 16.0).abs() < 0.01, "line height at {scale}: {step}");
+            let last = sheet.pos.y + sheet.galley.rows[80].pos.y;
+            assert!((find("81").pos.y - last).abs() <= 1.0, "gutter at {scale}");
+            assert!((find(">> EOF <<").pos.y - sheet.pos.y - sheet.galley.size().y).abs() <= 1.0);
+        }
+    }
+
+    #[test]
+    fn horizontal_scrolling_moves_the_ruler_but_keeps_line_numbers_in_place() {
+        let context = Context::default();
+        let mut app = App::initialize(&context, None, Vec::new());
+        app.document_mut().sheet.text = "x".repeat(300);
+        let settings = crate::workspace::Settings {
+            line_numbers: true,
+            ruler: true,
+            ..Default::default()
+        };
+        let mut render = |delta| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(560.0, 260.0))),
+                events: vec![egui::Event::PointerMoved(pos2(200.0, 90.0))],
+                ..Default::default()
+            };
+            let mut frame = context.run_ui(input, |ui| {
+                ui.input_mut(|input| input.smooth_scroll_delta.x = delta);
+                app.document_mut().show_editor(ui, &settings, false);
+            });
+            frame.textures_delta.clear();
+            let left = |label: &str| {
+                frame
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.text() == label => Some(text.pos.x),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("missing editor label {label}"))
+            };
+            (left("1"), left("20"))
+        };
+        let (number, tick) = render(0.0);
+        render(-80.0);
+        let (new_number, new_tick) = render(0.0);
+        assert_eq!(number, new_number);
+        assert!((tick - new_tick - 80.0).abs() < 1.0);
+    }
 
     #[test]
     fn folded_editor_navigates_visible_lines_and_preserves_hidden_text() {
@@ -1971,6 +2212,26 @@ mod tests {
         draw(&mut app, Vec::new());
         assert_eq!(app.document().editor.line_column.0, 2);
         assert!(app.document().editor.folds.view().is_none());
+    }
+
+    #[test]
+    fn completion_uses_only_the_prefix_and_replaces_the_whole_qualified_column() {
+        let context = Context::default();
+        let mut app = App::initialize(&context, None, Vec::new());
+        let text = "select e.na_old from (select name, city from emp) e";
+        let caret = text.find("_old").unwrap();
+        app.new_document(text.into(), None);
+        app.document_mut().editor.select_bytes(text, caret..caret);
+        assert!(app.lookup_column_completions());
+        let doc = app.document_mut();
+        assert_eq!(doc.editor.caret, caret);
+        assert_eq!(doc.editor.completion, ["NAME"]);
+        let range = column_completion_range(text, doc.editor.caret);
+        replace_range(doc, range, "NAME");
+        assert_eq!(
+            doc.sheet.text,
+            "select e.NAME from (select name, city from emp) e"
+        );
     }
 
     #[test]
@@ -2080,6 +2341,44 @@ mod tests {
     }
 
     #[test]
+    fn bold_numbers_binds_and_tabs_keep_the_same_caret_column_after_zoom() {
+        for scale in [1.0, 1.25, 1.5] {
+            let context = Context::default();
+            crate::ui::theme::load_fonts(&context);
+            crate::ui::theme::apply_style(&context, false);
+            let mut input = egui::RawInput::default();
+            input
+                .viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(scale);
+            let mut frame = context.run_ui(input, |ui| {
+                for size in [12.0, 16.0] {
+                    let (font, cell) = editor_font(ui, size);
+                    assert!((cell * scale).fract().abs() < 0.001);
+                    ui.fonts_mut(|fonts| {
+                        let text = "abcde X\n12345 X\n:bind X\nabcde\tX";
+                        let galley = fonts.layout_job(highlight(
+                            text,
+                            font.size,
+                            syntax::line_height(size),
+                            false,
+                        ));
+                        for (index, _) in text.match_indices('X') {
+                            let caret = galley.pos_from_cursor(CCursor::new(index));
+                            assert!(
+                                (caret.left() - 6.0 * cell).abs() <= 1.0,
+                                "cursor at {index}, size {size}, scale {scale}"
+                            );
+                        }
+                    });
+                }
+            });
+            frame.textures_delta.clear();
+        }
+    }
+
+    #[test]
     fn rendering_and_rectangular_edits_agree_on_tab_stops() {
         let context = Context::default();
         let mut fonts = FontDefinitions::default();
@@ -2089,7 +2388,8 @@ mod tests {
         let text = "a\tZ\n\tZ\nab\tZ";
         let mut output = context.run_ui(egui::RawInput::default(), |ui| {
             ui.fonts_mut(|fonts| {
-                let galley = fonts.layout_job(highlight(text, 14.0, false));
+                let galley =
+                    fonts.layout_job(highlight(text, 14.0, syntax::line_height(14.0), false));
                 let cell = fonts.glyph_width(&FontId::monospace(14.0), ' ');
                 assert_eq!(galley.text(), text);
                 for (character, column) in [(2, 2.0), (5, 2.0), (10, 4.0)] {

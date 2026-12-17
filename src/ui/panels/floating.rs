@@ -4,7 +4,24 @@ use eframe::egui::{
 };
 
 use super::{App, SideTab, bar_frame, outline};
-use crate::ui::{editor, open_files};
+use crate::ui::{Action, editor, open_files, theme};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Dock {
+    Combined,
+    Left,
+    Right,
+}
+
+impl Dock {
+    fn contains(self, tab: SideTab) -> bool {
+        match self {
+            Self::Combined => true,
+            Self::Right => matches!(tab, SideTab::Viewer | SideTab::Properties),
+            Self::Left => !Self::Right.contains(tab),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub(super) enum Placement {
@@ -61,10 +78,66 @@ impl App {
             .unwrap_or_default()
     }
 
-    pub(in crate::ui) fn has_docked_side_tabs(&self) -> bool {
-        SideTab::ITEMS
-            .into_iter()
-            .any(|(tab, _)| self.side_placement(tab) == Placement::Docked)
+    fn select_docked_tab(&mut self, tab: SideTab) {
+        self.browser.tab = tab;
+        if Dock::Right.contains(tab) {
+            self.browser.right_tab = tab;
+        } else {
+            self.browser.left_tab = tab;
+        }
+        self.browser.auto_hide_open = None;
+    }
+
+    fn active_docked_tab(&self, dock: Dock) -> Option<SideTab> {
+        let active = match dock {
+            Dock::Combined => self.browser.tab,
+            Dock::Left => self.browser.left_tab,
+            Dock::Right => self.browser.right_tab,
+        };
+        std::iter::once(active)
+            .chain(SideTab::ITEMS.map(|(tab, _)| tab))
+            .find(|&tab| dock.contains(tab) && self.side_placement(tab) == Placement::Docked)
+    }
+
+    pub(in crate::ui) fn docked_panels(&mut self, ui: &mut Ui) {
+        self.browser_rect = None;
+        self.viewer_rect = None;
+        self.browser.tab_focus = None;
+        self.browser.viewer_focus = None;
+        if !self.show_browser {
+            return;
+        }
+        // Keep at least 480 points for the worksheet when both docks are open.
+        let split = self.preferences.settings.classic_layout && ui.available_width() >= 900.0;
+        let left = if split { Dock::Left } else { Dock::Combined };
+        let right_open = split && self.active_docked_tab(Dock::Right).is_some();
+        if let Some(tab) = self.active_docked_tab(left) {
+            let reserved = if right_open { 680.0 } else { 420.0 };
+            let max = (ui.available_width() - reserved).clamp(200.0, 470.0);
+            self.browser_rect = Some(
+                egui::Panel::left(("browser", left))
+                    .default_size(if split { 200.0 } else { 260.0 })
+                    .size_range(200.0..=max)
+                    .resizable(true)
+                    .frame(Frame::new().fill(ui.visuals().extreme_bg_color))
+                    .show(ui, |ui| self.side_panel(ui, left, tab))
+                    .response
+                    .rect,
+            );
+        }
+        if split && let Some(tab) = self.active_docked_tab(Dock::Right) {
+            let max = (ui.available_width() - 480.0).clamp(200.0, 470.0);
+            self.viewer_rect = Some(
+                egui::Panel::right("object-viewer")
+                    .default_size(200.0)
+                    .size_range(200.0..=max)
+                    .resizable(true)
+                    .frame(Frame::new().fill(ui.visuals().extreme_bg_color))
+                    .show(ui, |ui| self.side_panel(ui, Dock::Right, tab))
+                    .response
+                    .rect,
+            );
+        }
     }
 
     pub(in crate::ui) fn present_side_tab(&mut self, tab: SideTab) {
@@ -80,8 +153,7 @@ impl App {
             }
             Placement::Docked | Placement::Hidden => {
                 self.browser.placement.remove(&tab);
-                self.browser.tab = tab;
-                self.browser.auto_hide_open = None;
+                self.select_docked_tab(tab);
                 self.show_browser = true;
             }
         }
@@ -105,7 +177,7 @@ impl App {
         }
     }
 
-    fn show_side_tab(&mut self, tab: SideTab, context: &Context) {
+    pub(super) fn show_side_tab(&mut self, tab: SideTab, context: &Context) {
         self.present_side_tab(tab);
         if self.side_placement(tab) == Placement::Floating(true) {
             self.browser.floating_focus = Some(tab);
@@ -146,34 +218,72 @@ impl App {
         context.request_repaint();
     }
 
-    pub(in crate::ui) fn side_panel(&mut self, ui: &mut Ui) {
+    fn side_panel(&mut self, ui: &mut Ui, dock: Dock, mut active: SideTab) {
         let mut command = None;
-        egui::Panel::bottom("browser-tabs")
+        egui::Panel::bottom(("browser-tabs", dock))
             .resizable(false)
-            .frame(bar_frame(ui, 4, 3))
+            .frame(bar_frame(ui, 2, 2))
             .show(ui, |ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(1.0, 1.0);
+                ui.spacing_mut().button_padding.x = 2.0;
+                // Give short captions less room before resorting to a second row.
+                let font = egui::TextStyle::Button.resolve(ui.style());
+                let tabs = SideTab::ITEMS.map(|(tab, label)| {
+                    if !dock.contains(tab) || self.side_placement(tab) != Placement::Docked {
+                        return None;
+                    }
+                    let label = if dock == Dock::Right {
+                        tab.title()
+                    } else {
+                        label
+                    };
+                    let galley = ui.painter().layout_no_wrap(
+                        label.into(),
+                        font.clone(),
+                        ui.visuals().text_color(),
+                    );
+                    Some((tab, label, galley.size().x.ceil() + 8.0))
+                });
+                let tabs = tabs.into_iter().flatten();
+                let count = tabs.clone().count();
+                if count == 0 {
+                    return;
+                }
+                let available = ui.available_width().floor();
+                let required = tabs.clone().map(|t| t.2).sum::<f32>() + (count - 1) as f32;
+                let spare = ((available - required) / count as f32).floor();
+                let capacity = (available / 62.0).floor().max(1.0) as usize;
+                let columns = count.div_ceil(count.div_ceil(capacity));
+                let wrapped_width = ((available + 1.0) / columns as f32).floor() - 1.0;
                 ui.horizontal_wrapped(|ui| {
-                    for (tab, label) in SideTab::ITEMS {
-                        if self.side_placement(tab) != Placement::Docked {
-                            continue;
-                        }
-                        let response = ui
-                            .selectable_value(&mut self.browser.tab, tab, label)
+                    for (tab, label, minimum) in tabs {
+                        let width = if spare >= 0.0 {
+                            minimum + spare
+                        } else {
+                            wrapped_width
+                        };
+                        let response = theme::dock_tab(ui, label, active == tab, width)
                             .on_hover_text(tab.title());
                         if response.clicked() {
-                            self.browser.auto_hide_open = None;
+                            active = tab;
+                            self.select_docked_tab(tab);
                         }
                         response.context_menu(|ui| {
                             command = self.side_panel_menu(ui, tab).map(|action| (tab, action));
                         });
-                        if tab == self.browser.tab {
-                            self.browser.tab_focus = Some(response.id);
+                        if tab == active {
+                            if dock == Dock::Right {
+                                self.browser.viewer_focus = Some(response.id);
+                            } else {
+                                self.browser.tab_focus = Some(response.id);
+                            }
                         }
                     }
                 });
             });
-        let tab = self.browser.tab;
-        let title_command = self.side_panel_title(ui, tab, Placement::Docked);
+        let tab = active;
+        let title_command =
+            self.side_panel_title(ui, tab, Placement::Docked, dock == Dock::Combined);
         if let Some((tab, action)) = command.or(title_command.map(|action| (tab, action))) {
             self.apply_side_panel_action(tab, action, ui.ctx());
         } else {
@@ -186,40 +296,63 @@ impl App {
         ui: &mut Ui,
         tab: SideTab,
         placement: Placement,
+        combined: bool,
     ) -> Option<PanelAction> {
         let mut action = None;
-        let title_fill = if placement != Placement::Docked || ui.visuals().dark_mode {
-            ui.visuals().panel_fill
+        let dark = ui.visuals().dark_mode;
+        let title_fill = if dark {
+            ui.visuals().widgets.open.weak_bg_fill
         } else {
-            egui::Color32::from_rgb(156, 180, 204)
+            let active = ui.input(|input| input.focused)
+                && (matches!(placement, Placement::Floating(_))
+                    || ui
+                        .memory(|memory| memory.focused())
+                        .and_then(|id| ui.ctx().read_response(id))
+                        .is_some_and(|response| ui.max_rect().contains(response.rect.center())));
+            let rect = egui::Rect::from_min_size(
+                ui.cursor().min,
+                egui::vec2(ui.available_width(), ui.spacing().interact_size.y + 2.0),
+            );
+            theme::caption(ui, rect, active);
+            egui::Color32::TRANSPARENT
+        };
+        let title_text = match self.shortcut_label(ui.ctx(), Action::ShowSide(tab)) {
+            Some(shortcut) => format!("{} ({shortcut})", tab.title()),
+            None => tab.title().to_owned(),
         };
         let (button, hint, toggle) = if placement == Placement::Docked {
             ("Float", "Open in Separate Window", PanelAction::Float)
         } else {
             ("Dock", "Return to the side panel", PanelAction::Dock)
         };
-        bar_frame(ui, 6, 3).fill(title_fill).show(ui, |ui| {
+        bar_frame(ui, 4, 1).fill(title_fill).show(ui, |ui| {
             ui.allocate_ui_with_layout(
                 egui::vec2(ui.available_width(), ui.spacing().interact_size.y),
                 egui::Layout::right_to_left(Align::Center),
                 |ui| {
-                    if !matches!(placement, Placement::Floating(_))
-                        && ui
-                            .small_button("×")
-                            .on_hover_text(if placement == Placement::AutoHide {
-                                "Collapse panel"
-                            } else {
-                                "Hide side panel"
-                            })
-                            .clicked()
-                    {
-                        action = Some(if placement == Placement::Docked {
-                            PanelAction::HideSidebar
+                    if !matches!(placement, Placement::Floating(_)) {
+                        let (hint, close) = if placement == Placement::AutoHide {
+                            ("Collapse panel", PanelAction::Collapse)
+                        } else if combined {
+                            ("Hide side panel", PanelAction::HideSidebar)
                         } else {
-                            PanelAction::Collapse
+                            ("Hide this tab", PanelAction::Hide)
+                        };
+                        let (_, response) =
+                            ui.allocate_exact_size(egui::vec2(18.0, 17.0), Sense::click());
+                        response.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), hint)
                         });
+                        theme::paint_close_button(ui, &response);
+                        if response.on_hover_text(hint).clicked() {
+                            action = Some(close);
+                        }
                     }
-                    if ui.small_button(button).on_hover_text(hint).clicked() {
+                    if ui
+                        .add(egui::Button::new(button).small().frame_when_inactive(false))
+                        .on_hover_text(hint)
+                        .clicked()
+                    {
                         action = Some(toggle);
                     }
                     ui.allocate_ui_with_layout(
@@ -232,7 +365,7 @@ impl App {
                                 Sense::CLICK,
                             );
                             ui.add(
-                                egui::Label::new(RichText::new(tab.title()).strong())
+                                egui::Label::new(RichText::new(title_text).strong())
                                     .truncate()
                                     .selectable(false),
                             );
@@ -376,7 +509,7 @@ impl App {
             }
             PanelAction::ChooseFolder => {
                 if let Some(folder) = rfd::FileDialog::new().pick_folder() {
-                    self.load_browser_folder(folder);
+                    self.load_browser_folder(folder, context);
                 }
             }
             PanelAction::ParentFolder => {
@@ -386,12 +519,12 @@ impl App {
                     .as_deref()
                     .and_then(std::path::Path::parent)
                 {
-                    self.load_browser_folder(parent.to_path_buf());
+                    self.load_browser_folder(parent.to_path_buf(), context);
                 }
             }
             PanelAction::RefreshFolder => {
                 if let Some(folder) = self.browser.folder.clone() {
-                    self.load_browser_folder(folder);
+                    self.load_browser_folder(folder, context);
                 }
             }
             PanelAction::Worksheet(action) => self.action(action, context),
@@ -500,7 +633,7 @@ impl App {
                         ui.set_width((bounds.width() - 2.0).max(0.0));
                         ui.set_height((bounds.height() - 2.0).max(0.0));
                         ui.add_enabled_ui(!dialog, |ui| {
-                            let action = self.side_panel_title(ui, tab, Placement::AutoHide);
+                            let action = self.side_panel_title(ui, tab, Placement::AutoHide, false);
                             if action.is_none() {
                                 self.side_tab_content(ui, tab);
                             }
@@ -593,7 +726,7 @@ impl App {
             open_files::focus(ui.ctx());
         }
         ui.add_enabled_ui(!modal_open, |ui| {
-            let action = self.side_panel_title(ui, tab, Placement::Floating(true));
+            let action = self.side_panel_title(ui, tab, Placement::Floating(true), false);
             if action.is_none() {
                 self.side_tab_content(ui, tab);
             }
@@ -632,6 +765,84 @@ fn auto_hide_tab(ui: &mut Ui, title: &str, open: bool) -> egui::Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classic_docks_resize_preserve_selection_and_participate_in_focus_cycle() {
+        let context = Context::default();
+        let mut app = App::initialize(&context, None, Vec::new());
+        app.preferences.settings.classic_layout = true;
+        app.present_side_tab(SideTab::Outline);
+        app.present_side_tab(SideTab::Properties);
+        let render = |app: &mut App, width| {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 610.0),
+                )),
+                ..Default::default()
+            };
+            let mut output = context.run_ui(raw, |ui| app.desktop(ui));
+            output.textures_delta.clear();
+            output
+                .shapes
+                .into_iter()
+                .filter_map(|shape| match shape.shape {
+                    egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        for dark in [false, true] {
+            theme::apply_style(&context, dark);
+            render(&mut app, 1080.0);
+            let labels = render(&mut app, 1080.0);
+            let results = app.results_rect.unwrap();
+            assert!(app.browser_rect.unwrap().right() <= results.left() + 1.0);
+            assert!(
+                app.viewer_rect.unwrap().left() >= results.right() - 1.0,
+                "Results {results:?}, viewer {:?}",
+                app.viewer_rect
+            );
+            assert!(results.width() >= 475.0);
+            for label in [
+                ">> EOF <<",
+                "Sel: Stream",
+                "UTF-8",
+                "Query Result",
+                "Statistics",
+                "Explain Plan",
+                "Output",
+                "History",
+                "Bind Variables",
+                "Find in Files",
+            ] {
+                assert!(labels.iter().any(|text| text == label), "Missing {label}");
+            }
+            assert_eq!(app.active_docked_tab(Dock::Left), Some(SideTab::Outline));
+            assert_eq!(
+                app.active_docked_tab(Dock::Right),
+                Some(SideTab::Properties)
+            );
+            app.document().focus_editor(&context);
+            app.cycle_focus(&context, true);
+            assert_eq!(context.memory(|m| m.focused()), app.browser.tab_focus);
+            app.cycle_focus(&context, true);
+            assert_eq!(context.memory(|m| m.focused()), app.browser.viewer_focus);
+            let labels = render(&mut app, 740.0);
+            assert!(app.viewer_rect.is_none() && app.browser.viewer_focus.is_none());
+            assert!(labels.iter().any(|s| s.starts_with("Properties (")));
+            assert_eq!(
+                app.active_docked_tab(Dock::Combined),
+                Some(SideTab::Properties)
+            );
+        }
+        app.apply_side_panel_action(SideTab::Properties, PanelAction::Hide, &context);
+        assert_eq!(app.active_docked_tab(Dock::Right), Some(SideTab::Viewer));
+        app.apply_side_panel_action(SideTab::Viewer, PanelAction::AutoHide, &context);
+        render(&mut app, 1080.0);
+        assert!(app.viewer_rect.is_none());
+        assert_eq!(app.active_docked_tab(Dock::Left), Some(SideTab::Outline));
+    }
 
     #[test]
     fn hiding_and_auto_hiding_a_panel_preserve_the_other_panels_and_its_filter() {

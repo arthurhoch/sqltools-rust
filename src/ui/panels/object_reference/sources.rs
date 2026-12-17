@@ -13,6 +13,7 @@ pub(super) struct QuerySources<'a, 'sql> {
 
 struct Source {
     index: usize,
+    alias_index: Option<usize>,
     alias: Identifier,
     target: Target,
 }
@@ -33,12 +34,27 @@ impl<'a, 'sql> QuerySources<'a, 'sql> {
             .map(|source| self.columns(source, 0))
     }
 
-    fn find_source(&self, mut index: usize, qualifier: &Identifier) -> Option<Source> {
+    // A bare word can be a column with the same spelling as a table alias.
+    // Follow it only at the alias declaration itself.
+    pub(super) fn declared_alias(&self, index: usize) -> Option<ColumnSource> {
+        let scope = self.tokens[index].scope;
+        self.sources(scope, self.branch(scope, index))
+            .into_iter()
+            .find(|source| source.alias_index == Some(index))
+            .map(|source| self.columns(source, 0))
+    }
+
+    fn find_source(&self, reference: usize, qualifier: &Identifier) -> Option<Source> {
+        let mut index = reference;
         loop {
             let scope = self.tokens[index].scope;
             let branch = self.branch(scope, index);
-            if let Some(source) = self
-                .sources(scope, branch)
+            let sources = self.sources(scope, branch);
+            // In FROM a hr, hr.orders o the second "hr" names a schema.
+            if sources.iter().any(|source| source.index == reference) {
+                return None;
+            }
+            if let Some(source) = sources
                 .into_iter()
                 .find(|source| same_identifier(&source.alias, qualifier))
             {
@@ -136,11 +152,11 @@ impl<'a, 'sql> QuerySources<'a, 'sql> {
         let alias = tokens
             .get(end)
             .filter(|token| token.scope == scope && !is_clause_word(token))
-            .and_then(Lexeme::identifier)
-            .or(fallback)?;
+            .and_then(Lexeme::identifier);
         Some(Source {
             index,
-            alias,
+            alias_index: alias.as_ref().map(|_| end),
+            alias: alias.or(fallback)?,
             target,
         })
     }

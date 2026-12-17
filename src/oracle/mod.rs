@@ -18,7 +18,11 @@ use thiserror::Error;
 use zeroize::Zeroizing;
 
 pub(crate) use grid::GridOutput;
-pub use grid::{Cell, Column, Grid, GridArea, GridFileExport, GridFormat, GridView, LobPreview};
+pub(crate) use grid::LobOptions;
+pub use grid::{
+    Cell, Column, ExportOptions, FieldCase, Grid, GridArea, GridFileExport, GridFormat, GridView,
+    LobPreview,
+};
 pub use objects::{
     DdlOptions, Identifier, OBJECT_TYPES, ObjectAdministration, ObjectDetails, ObjectName,
     ObjectRef, ObjectResolution, PackageArgument, PackageMember, ResolvedTarget,
@@ -158,6 +162,7 @@ pub enum Task {
     ReadLobPreviews(Vec<u64>),
     ReadLobValues(Vec<u64>),
     ExportGrid(Box<GridFileExport>),
+    ExportGridForViewer(Box<GridFileExport>),
     Explain(String),
     Objects {
         schema: String,
@@ -215,6 +220,7 @@ pub enum Event {
         total: usize,
     },
     ExportSaved(std::path::PathBuf),
+    ExportReadyToOpen(std::path::PathBuf),
     Status(SessionInfo),
     RestoringConnection,
     Grid(Grid),
@@ -367,8 +373,8 @@ impl From<oracledb::Error> for Error {
 type Result<T> = std::result::Result<T, Error>;
 
 enum Request {
-    Task(Task, u64),
-    SetBind(String, Bind),
+    Task(Box<Task>, u64, LobOptions, bool),
+    SetBinds(Vec<(String, Bind)>),
 }
 
 #[derive(Clone)]
@@ -442,8 +448,14 @@ impl Worker {
                         break;
                     }
                     match request {
-                        Request::SetBind(name, value) => session.set_bind(name, value),
-                        Request::Task(task, id) => {
+                        Request::SetBinds(binds) => {
+                            for (name, value) in binds {
+                                session.set_bind(name, value);
+                            }
+                        }
+                        Request::Task(task, id, lob_options, failed_history) => {
+                            session.failed_history = failed_history;
+                            session.set_lob_options(lob_options);
                             let emit = |event| {
                                 if !retire.load(Ordering::Acquire) && send.send((id, event)).is_ok()
                                 {
@@ -463,7 +475,7 @@ impl Worker {
                                     emit(Event::ConnectionPrompt { line });
                                 })
                             };
-                            session.run(task, &token, &emit, &ask, &ask_connection);
+                            session.run(*task, &token, &emit, &ask, &ask_connection);
                             emit(Event::Status(session.info()));
                             in_flight.store(false, Ordering::Release);
                             emit(Event::Finished);
@@ -489,6 +501,16 @@ impl Worker {
     }
 
     pub fn submit(&self, task: Task, id: u64) -> bool {
+        self.submit_with_options(task, id, LobOptions::default(), false)
+    }
+
+    pub(crate) fn submit_with_options(
+        &self,
+        task: Task,
+        id: u64,
+        options: LobOptions,
+        failed_history: bool,
+    ) -> bool {
         if self
             .active
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -497,7 +519,11 @@ impl Worker {
             return false;
         }
         self.cancel.store(false, Ordering::Relaxed);
-        if self.requests.try_send(Request::Task(task, id)).is_ok() {
+        if self
+            .requests
+            .try_send(Request::Task(Box::new(task), id, options, failed_history))
+            .is_ok()
+        {
             return true;
         }
         self.active.store(false, Ordering::Release);
@@ -505,7 +531,12 @@ impl Worker {
     }
 
     pub fn set_bind(&self, name: String, bind: Bind) -> bool {
-        self.requests.try_send(Request::SetBind(name, bind)).is_ok()
+        self.set_binds(vec![(name, bind)])
+    }
+
+    pub(crate) fn set_binds(&self, binds: Vec<(String, Bind)>) -> bool {
+        // One queue entry keeps a full batch together even when the worker is busy.
+        self.requests.try_send(Request::SetBinds(binds)).is_ok()
     }
 
     pub fn provide_substitution(&self, value: String) -> bool {
@@ -765,19 +796,21 @@ mod tests {
         let (listener, credentials) = silent_listener()?;
         let worker = Worker::start(|| {})?;
         let wait = Duration::from_secs(5);
-        for attempt in 1..=4 {
+        // Repeat explicit cancellation to exercise socket replacement after timeouts.
+        for attempt in 1..=8 {
+            let cancel_login = attempt > 3;
             assert!(worker.submit(
                 Task::TestConnection {
                     credentials: credentials.clone(),
                     timeout: 30,
-                    connect_timeout: if attempt == 4 { 30 } else { 2 },
+                    connect_timeout: if cancel_login { 30 } else { 2 },
                 },
                 attempt
             ));
             let mut socket = accept_handshake(&listener, wait)
                 .map_err(|error| format!("Login {attempt} did not open a socket: {error}"))?;
             socket.set_read_timeout(Some(wait))?;
-            let expected = if attempt == 4 {
+            let expected = if cancel_login {
                 // TCP accept can precede the driver's socket registration.
                 // Wait for the Oracle handshake so cancellation exercises pending input.
                 let mut handshake_byte = [0_u8; 1];

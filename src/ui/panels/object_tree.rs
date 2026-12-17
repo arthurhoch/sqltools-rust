@@ -9,87 +9,125 @@ use super::{super::theme::Icons, show_package_members};
 
 pub(super) enum TreeAction {
     Insert(String),
+    Column(String),
     Section(usize),
 }
 
-pub(super) fn show(ui: &mut Ui, icons: &Icons, details: &ObjectDetails) -> Option<TreeAction> {
-    let mut action = None;
+pub(super) fn alphabetical_order(grid: &Grid) -> Vec<usize> {
+    let fields = ColumnFields::new(grid);
+    let mut order: Vec<_> = (0..grid.rows.len()).collect();
+    order.sort_by_cached_key(|&index| {
+        fields
+            .name(&grid.rows[index])
+            .unwrap_or_default()
+            .to_uppercase()
+    });
+    order
+}
+
+pub(super) fn show(
+    ui: &mut Ui,
+    icons: &Icons,
+    details: &ObjectDetails,
+    order: Option<&[usize]>,
+) -> Option<TreeAction> {
     let object = &details.object;
+    ui.spacing_mut().item_spacing.y = 1.0;
+    ui.spacing_mut().button_padding = egui::vec2(3.0, 1.0);
     egui::ScrollArea::both()
-        .id_salt("object-tree")
+        .id_salt(("object-tree", &object.owner, &object.name, &object.kind))
+        .auto_shrink([false; 2])
         .show(ui, |ui| {
-            let root = egui::CollapsingHeader::new(
-                RichText::new(format!("{}.{}", object.owner, object.name)).strong(),
-            )
-            .id_salt((&object.owner, &object.name, &object.kind))
-            .default_open(true)
-            .show(ui, |ui| {
-                if !details.package_members.is_empty() {
-                    egui::CollapsingHeader::new("Package Members")
-                        .default_open(true)
-                        .show(ui, |ui| show_package_members(ui, details));
-                }
-                for (index, grid) in details.sections.iter().enumerate() {
-                    ui.push_id(index, |ui| {
-                        if grid.title == "Columns" {
-                            let fields = ColumnFields::new(grid);
-                            for (index, row) in grid.rows.iter().enumerate() {
-                                let Some(name) = fields.name(row) else {
-                                    continue;
-                                };
-                                ui.push_id(index, |ui| {
-                                    let detail = fields.definition(row);
-                                    let icon = icons.object("TABLE", ui.visuals().dark_mode);
-                                    if leaf(ui, icon, name, &detail, true) {
-                                        action = Some(TreeAction::Insert(sql_identifier(name)));
-                                    }
-                                });
+            egui::Frame::new()
+                .inner_margin(egui::Margin::symmetric(4, 2))
+                .show(ui, |ui| tree_contents(ui, icons, details, order))
+                .inner
+        })
+        .inner
+}
+
+fn tree_contents(
+    ui: &mut Ui,
+    icons: &Icons,
+    details: &ObjectDetails,
+    order: Option<&[usize]>,
+) -> Option<TreeAction> {
+    let object = &details.object;
+    let mut action = None;
+    let root = egui::CollapsingHeader::new(
+        RichText::new(format!("{}.{}", object.owner, object.name)).strong(),
+    )
+    .id_salt((&object.owner, &object.name, &object.kind))
+    .default_open(true)
+    .show(ui, |ui| {
+        if !details.package_members.is_empty() {
+            egui::CollapsingHeader::new("Package Members")
+                .default_open(true)
+                .show(ui, |ui| show_package_members(ui, details));
+        }
+        for (index, grid) in details.sections.iter().enumerate() {
+            ui.push_id(index, |ui| {
+                if grid.title == "Columns" {
+                    let fields = ColumnFields::new(grid);
+                    let order = order.filter(|indices| indices.len() == grid.rows.len());
+                    for position in 0..grid.rows.len() {
+                        let index = order.map_or(position, |indices| indices[position]);
+                        let row = &grid.rows[index];
+                        let Some(name) = fields.name(row) else {
+                            continue;
+                        };
+                        ui.push_id(index, |ui| {
+                            let detail = fields.definition(row);
+                            let icon = icons.object("TABLE", ui.visuals().dark_mode);
+                            if leaf(ui, icon, name, &detail, true) {
+                                action = Some(TreeAction::Column(name.to_owned()));
                             }
-                        } else {
-                            let item = egui::CollapsingHeader::new(&grid.title).show(ui, |ui| {
-                                let label = display_field(grid);
-                                for (index, row) in grid.rows.iter().enumerate() {
-                                    let Some(title) = cell(row, label) else {
-                                        continue;
-                                    };
-                                    ui.push_id(index, |ui| {
-                                        let detail = row
-                                            .iter()
-                                            .enumerate()
-                                            .filter(|(index, _)| Some(*index) != label)
-                                            .filter_map(|(_, value)| {
-                                                let text = value.text();
-                                                (!text.is_empty() && !matches!(value, Cell::Null))
-                                                    .then_some(text)
-                                            })
-                                            .take(2)
-                                            .collect::<Vec<_>>()
-                                            .join("  ");
-                                        leaf(ui, None, title, &detail, false);
-                                    });
-                                }
+                        });
+                    }
+                } else {
+                    let item = egui::CollapsingHeader::new(&grid.title).show(ui, |ui| {
+                        let label = display_field(grid);
+                        for (index, row) in grid.rows.iter().enumerate() {
+                            let Some(title) = cell(row, label) else {
+                                continue;
+                            };
+                            ui.push_id(index, |ui| {
+                                let detail = row
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(index, _)| Some(*index) != label)
+                                    .filter_map(|(_, value)| {
+                                        let text = value.text();
+                                        (!text.is_empty() && !matches!(value, Cell::Null))
+                                            .then_some(text)
+                                    })
+                                    .take(2)
+                                    .collect::<Vec<_>>()
+                                    .join("  ");
+                                leaf(ui, None, title, &detail, false);
                             });
-                            item.header_response.context_menu(|ui| {
-                                if ui.button("Show Details").clicked() {
-                                    action = Some(TreeAction::Section(index));
-                                    ui.close();
-                                }
-                            });
+                        }
+                    });
+                    item.header_response.context_menu(|ui| {
+                        if ui.button("Show Details").clicked() {
+                            action = Some(TreeAction::Section(index));
+                            ui.close();
                         }
                     });
                 }
             });
-            root.header_response.context_menu(|ui| {
-                if ui.button("Insert at Cursor").clicked() {
-                    action = Some(TreeAction::Insert(object.identifier()));
-                    ui.close();
-                }
-                if ui.button("Copy").clicked() {
-                    ui.ctx().copy_text(object.identifier());
-                    ui.close();
-                }
-            });
-        });
+        }
+    });
+    root.header_response.context_menu(|ui| {
+        if ui.button("Insert at Cursor").clicked() {
+            action = Some(TreeAction::Insert(object.identifier()));
+            ui.close();
+        }
+        if ui.button("Copy").clicked() {
+            ui.ctx().copy_text(object.identifier());
+            ui.close();
+        }
+    });
     action
 }
 
@@ -230,6 +268,42 @@ fn display_field(grid: &Grid) -> Option<usize> {
     .or((!grid.columns.is_empty()).then_some(0))
 }
 
+pub(super) fn column_insertion(
+    name: &str,
+    source: &str,
+    selection: std::ops::Range<usize>,
+) -> String {
+    let column = sql_identifier(name);
+    if !selection.is_empty() {
+        return column;
+    }
+    let (left, right) = source.split_at(selection.start);
+    // Mirror the list separator at the caret so another insert can follow it.
+    if left.ends_with(", ") {
+        return format!("{column}, ");
+    }
+    if left.ends_with(',') {
+        return format!("{column},");
+    }
+    if right.starts_with(" ,") {
+        return format!(" ,{column}");
+    }
+    if right.starts_with(", ") {
+        return format!(", {column}");
+    }
+    if right.starts_with(',') {
+        return format!(",{column}");
+    }
+    let identifier = |ch: char| ch.is_alphanumeric() || matches!(ch, '_' | '$' | '#' | '"');
+    let before = if left.ends_with(identifier) { " " } else { "" };
+    let after = if right.starts_with(identifier) {
+        " "
+    } else {
+        ""
+    };
+    format!("{before}{column}{after}")
+}
+
 fn sql_identifier(name: &str) -> String {
     if name.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
         && name.bytes().all(|byte| {
@@ -247,6 +321,23 @@ fn sql_identifier(name: &str) -> String {
 mod tests {
     use super::*;
     use crate::oracle::Column;
+
+    #[test]
+    fn alphabetical_view_leaves_the_original_table_and_tied_column_names_in_order() {
+        let grid = Grid {
+            title: "Columns".into(),
+            columns: vec![Column {
+                name: "COLUMN_NAME".into(),
+                data_type: "VARCHAR2".into(),
+            }],
+            rows: ["ZIP", "id", "ID", "City"]
+                .map(|name| vec![Cell::Text(name.into())])
+                .into(),
+            more: None,
+        };
+        assert_eq!(alphabetical_order(&grid), [3, 1, 2, 0]);
+        assert_eq!(grid.rows[0][0].text(), "ZIP");
+    }
 
     #[test]
     fn column_labels_use_dictionary_precision_character_lengths_and_sql_names() {

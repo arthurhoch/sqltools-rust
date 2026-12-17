@@ -16,7 +16,7 @@ impl Point {
         if transposed { self.column } else { self.row }
     }
 
-    fn set_record(&mut self, transposed: bool, index: usize) {
+    pub(super) fn set_record(&mut self, transposed: bool, index: usize) {
         if transposed {
             self.column = index;
         } else {
@@ -58,6 +58,20 @@ impl CellMask {
 }
 
 impl Selection {
+    pub(super) fn transpose(&mut self) {
+        let swap = |p: Point| Point {
+            row: p.column,
+            column: p.row,
+        };
+        self.anchor = swap(self.anchor);
+        self.end = swap(self.end);
+        self.focus = swap(self.focus);
+        self.cell_changes = self.cell_changes.drain().map(swap).collect();
+        if let Some(bounds) = &mut self.cell_bounds {
+            std::mem::swap(&mut bounds.area.rows, &mut bounds.area.columns);
+        }
+    }
+
     pub fn select(&mut self, point: Point, extend: bool) {
         if !extend {
             self.anchor = point;
@@ -76,6 +90,16 @@ impl Selection {
             self.end.column = area.columns.end - 1;
         }
         self.reset_granularity();
+    }
+
+    pub(super) fn extend_header(&mut self, area: &GridArea, row_header: bool) {
+        let anchor = self.anchor;
+        self.set(area);
+        if row_header {
+            self.anchor.row = anchor.row;
+        } else {
+            self.anchor.column = anchor.column;
+        }
     }
 
     fn reset_granularity(&mut self) {

@@ -158,10 +158,23 @@ impl Editor {
                     (*rows.end() + 1) as f32 * row_height,
                 ),
         );
-        let color = ui.visuals().selection.bg_fill.gamma_multiply(0.55);
-        ui.painter()
-            .with_clip_rect(output.text_clip_rect)
-            .rect_filled(rect, 0.0, color);
+        let painter = ui
+            .painter()
+            .with_clip_rect(output.text_clip_rect.intersect(rect));
+        if ui.visuals().dark_mode {
+            painter.rect_filled(
+                rect,
+                0.0,
+                ui.visuals().selection.bg_fill.gamma_multiply(0.55),
+            );
+        } else {
+            painter.rect_filled(rect, 0.0, egui::Color32::BLACK);
+            painter.galley_with_override_text_color(
+                origin,
+                output.galley.clone(),
+                egui::Color32::WHITE,
+            );
+        }
     }
 
     pub(super) fn show_column_dialog(&mut self, context: &Context, text: &mut String) -> bool {

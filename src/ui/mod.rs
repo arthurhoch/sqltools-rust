@@ -38,7 +38,7 @@ use crate::{
 
 use dialogs::{ConnectDialog, FindDialog};
 use editor::{ClipboardRing, DisplayOption, Editor, EditorCommand, SplitLines};
-use panels::{Browser, ObjectPage, ResultTab, Results, SideTab};
+use panels::{Browser, ResultTab, Results, SideTab};
 use print_dialog::{PrintDialog, PrintMode, PrintTarget};
 use theme::{Icons, NEW_FILE_ICON, OPEN_FOLDER_ICON, Toolbar, apply_style};
 use workbook::{WindowLayout, WindowSwitch, Workbook};
@@ -112,6 +112,7 @@ enum Action {
     Open,
     OpenUnderCursor,
     RevealFile,
+    LocateWorksheet,
     CopyFileLocation,
     FileSettings,
     OpenSettingsFolder,
@@ -238,6 +239,10 @@ pub(super) struct App {
     worker: Option<Worker>,
     job: Option<Job>,
     grid_transfer: Option<panels::GridTransferJob>,
+    viewer_directory: Option<tempfile::TempDir>,
+    grid_settings_open: bool,
+    grid_dialog: panels::GridDialog,
+    export_number: usize,
     pub(super) session: SessionInfo,
     connect: ConnectDialog,
     script_connect_line: Option<usize>,
@@ -248,6 +253,7 @@ pub(super) struct App {
     show_browser: bool,
     show_results: bool,
     browser_rect: Option<egui::Rect>,
+    viewer_rect: Option<egui::Rect>,
     results_rect: Option<egui::Rect>,
     settings_open: bool,
     file_settings_open: bool,
@@ -324,6 +330,10 @@ impl App {
             worker,
             job: None,
             grid_transfer: None,
+            viewer_directory: None,
+            grid_settings_open: false,
+            grid_dialog: Default::default(),
+            export_number: 1,
             session: SessionInfo::default(),
             connect: ConnectDialog::default(),
             script_connect_line: None,
@@ -334,6 +344,7 @@ impl App {
             show_browser: true,
             show_results: true,
             browser_rect: None,
+            viewer_rect: None,
             results_rect: None,
             settings_open: false,
             file_settings_open: false,
@@ -383,6 +394,9 @@ impl App {
         }
         if app.documents.is_empty() {
             app.new_document(String::new(), None);
+        }
+        if app.preferences.settings.classic_layout {
+            app.present_side_tab(SideTab::Files);
         }
         app
     }
@@ -439,11 +453,15 @@ impl App {
             self.output_status = "Oracle is busy.".into();
             return false;
         }
-        if self
-            .worker
-            .as_ref()
-            .is_some_and(|worker| worker.submit(task, id))
-        {
+        if self.worker.as_ref().is_some_and(|worker| {
+            let grid = &self.preferences.settings.grid;
+            worker.submit_with_options(
+                task,
+                id,
+                grid.lob,
+                grid.history.enabled && !grid.history.valid_only,
+            )
+        }) {
             self.job = Some(Job {
                 document: id,
                 started: Instant::now(),
@@ -639,6 +657,7 @@ impl App {
                     }
                 }
                 Event::ExportSaved(path) => self.notice(format!("Saved {}", path.display())),
+                Event::ExportReadyToOpen(path) => self.open_grid_export(path),
                 Event::Grid(grid) => {
                     if let Some(index) = document {
                         let fetch = self
@@ -690,7 +709,7 @@ impl App {
                         let results = &mut self.documents[index].results;
                         results.plan = Some(plan);
                         results.plan_tree = None;
-                        results.tab = ResultTab::Plan;
+                        results.auto_tab(ResultTab::Plan);
                     }
                 }
                 Event::PlanTree { nodes, truncated } => {
@@ -739,31 +758,38 @@ impl App {
                     if let Some(index) = document {
                         let results = &mut self.documents[index].results;
                         results.push_output(line, message);
-                        results.tab = ResultTab::Output;
+                        results.auto_tab(ResultTab::Output);
                     }
                     self.show_results = true;
                 }
                 Event::History { sql, summary } => {
                     self.output_status = summary.clone();
-                    if self.preferences.history.len() >= 250 {
-                        self.preferences.history.remove(0);
-                    }
-                    self.preferences.history.push(HistoryItem {
-                        time: time::OffsetDateTime::now_local()
-                            .unwrap()
-                            .format(&time::macros::format_description!(
-                                "[year]-[month]-[day] [hour]:[minute]:[second]"
-                            ))
-                            .unwrap(),
-                        sql,
-                        summary,
-                    });
+                    let settings = &self.preferences.settings.grid.history;
+                    let history = if settings.global {
+                        &mut self.preferences.history
+                    } else if let Some(index) = document {
+                        &mut self.documents[index].results.history
+                    } else {
+                        continue;
+                    };
+                    settings.push(
+                        history,
+                        HistoryItem {
+                            time: time::OffsetDateTime::now_local()
+                                .unwrap()
+                                .format(&time::macros::format_description!(
+                                    "[year]-[month]-[day] [hour]:[minute]:[second]"
+                                ))
+                                .unwrap(),
+                            sql,
+                            summary,
+                        },
+                    );
                     self.dirty_snapshot = true;
                 }
                 Event::Bindings(binds) => self.binds = binds,
                 Event::Objects(objects) => {
-                    self.browser.objects = objects;
-                    self.browser.selected.clear();
+                    self.browser.replace_objects(objects);
                 }
                 Event::Schemas(schemas) => self.browser.schemas = schemas,
                 Event::ResolvedObject { name, resolution } => {
@@ -787,8 +813,7 @@ impl App {
                     }
                 }
                 Event::Object(details) => {
-                    self.browser.details_tab = ObjectPage::Tree;
-                    self.browser.details = Some(details);
+                    self.browser.set_details(details);
                     self.present_side_tab(self.browser.description_destination);
                 }
                 Event::Ddl { title, text } => {
@@ -962,6 +987,7 @@ impl App {
             Action::Open => self.choose_open(),
             Action::OpenUnderCursor => self.open_under_cursor(),
             Action::RevealFile => self.reveal_file(),
+            Action::LocateWorksheet => self.locate_worksheet(context),
             Action::CopyFileLocation => {
                 if let Some(path) = &self.document().sheet.path {
                     context.copy_text(path.display().to_string());
@@ -1173,7 +1199,7 @@ impl App {
                 self.jump_to_error(matches!(action, Action::NextError))
             }
             Action::QuickQuery | Action::QuickCount | Action::FindObject | Action::LoadDdl => {
-                self.object_at_cursor(action)
+                self.object_at_cursor(action, context)
             }
             Action::GoTo => {
                 self.jump = Some(self.document().editor.line_column.0);
@@ -1275,6 +1301,7 @@ impl App {
             || self.find.files_open
             || self.confirm.is_some()
             || self.settings_open
+            || self.grid_settings_open
             || self.file_settings_open
             || self.format_options.is_some()
             || self.extraction_options.is_some()
@@ -1379,6 +1406,10 @@ impl App {
             (
                 self.show_browser.then_some(self.browser_rect).flatten(),
                 self.browser.tab_focus,
+            ),
+            (
+                self.show_browser.then_some(self.viewer_rect).flatten(),
+                self.browser.viewer_focus,
             ),
             (
                 self.show_results.then_some(self.results_rect).flatten(),
@@ -1642,12 +1673,12 @@ impl App {
         }
         Panel::top("menu")
             .resizable(false)
-            .frame(bar_frame(ui, 4, 1))
+            .frame(toolbar_frame(ui, 1))
             .show(ui, |ui| self.menu(ui));
         if self.preferences.settings.show_file_toolbar {
             Panel::top("file-toolbar")
                 .resizable(false)
-                .frame(bar_frame(ui, 4, 2))
+                .frame(toolbar_frame(ui, 2))
                 .show(ui, |ui| self.file_toolbar(ui));
         }
         if self.preferences.settings.show_connection_toolbar
@@ -1655,7 +1686,7 @@ impl App {
         {
             Panel::top("session-toolbar")
                 .resizable(false)
-                .frame(bar_frame(ui, 4, 2))
+                .frame(toolbar_frame(ui, 2))
                 .show(ui, |ui| self.toolbar(ui));
         }
         if self.preferences.settings.show_status_bar {
@@ -1668,25 +1699,16 @@ impl App {
             .show_browser
             .then(|| self.auto_hide_strip(ui))
             .flatten();
-        self.browser_rect = if self.show_browser && self.has_docked_side_tabs() {
-            Some(
-                Panel::left("browser")
-                    .default_size(260.0)
-                    .size_range(200.0..=470.0)
-                    .resizable(true)
-                    .frame(Frame::new().fill(ui.visuals().extreme_bg_color))
-                    .show(ui, |ui| self.side_panel(ui))
-                    .response
-                    .rect,
-            )
-        } else {
-            None
-        };
+        self.docked_panels(ui);
         self.results_rect = if self.show_results {
             let max = ui.available_height() * 0.65;
             Some(
-                Panel::bottom("results")
-                    .default_size(235.0)
+                Panel::bottom(("results", self.preferences.settings.classic_layout))
+                    .default_size(if self.preferences.settings.classic_layout {
+                        (ui.available_height() * 0.32).clamp(120.0, 235.0)
+                    } else {
+                        235.0
+                    })
                     .size_range(100.0..=max.max(100.0))
                     .resizable(true)
                     .frame(Frame::new().fill(ui.visuals().extreme_bg_color))
@@ -1931,6 +1953,15 @@ fn direct_shortcuts() -> impl IntoIterator<Item = (Modifiers, Key, Action)> {
     ]
 }
 
+fn toolbar_frame(ui: &Ui, vertical: i8) -> Frame {
+    let frame = bar_frame(ui, 4, vertical);
+    if ui.visuals().dark_mode {
+        frame
+    } else {
+        frame.fill(Color32::WHITE)
+    }
+}
+
 fn bar_frame(ui: &Ui, horizontal: i8, vertical: i8) -> Frame {
     Frame::new()
         .fill(ui.visuals().panel_fill)
@@ -1949,6 +1980,7 @@ impl App {
     fn menu(&mut self, ui: &mut Ui) {
         let context = ui.ctx().clone();
         egui::MenuBar::new().ui(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 9.0;
             ui.menu_button("File", |ui| {
                 self.menu_entries(
                     ui,
@@ -2080,6 +2112,7 @@ impl App {
                     &context,
                     &[
                         ("File Panel", Action::ShowSide(SideTab::Files)),
+                        ("Locate Active Worksheet", Action::LocateWorksheet),
                         ("Open Files", Action::ShowSide(SideTab::OpenFiles)),
                         ("History", Action::ShowResults(ResultTab::History)),
                         ("Bind Variables", Action::ShowResults(ResultTab::Binds)),
@@ -2090,6 +2123,13 @@ impl App {
                     .checkbox(&mut self.preferences.settings.show_status_bar, "Status Bar")
                     .changed();
                 ui.checkbox(&mut self.show_browser, "Side Panel");
+                if ui.checkbox(&mut self.preferences.settings.classic_layout, "Classic Layout (SQLTools 2.0)")
+                    .on_hover_text("Group files on the left and object details on the right when there is room.")
+                    .changed()
+                {
+                    self.show_browser = true;
+                    changed = true;
+                }
                 ui.checkbox(&mut self.show_results, "Results Panel");
                 ui.menu_button("Code Folding", |ui| {
                     self.menu_entries(
@@ -2513,9 +2553,11 @@ impl App {
             Action::Cancel => self.job.is_some(),
             Action::Reconnect => self.session.can_reconnect,
             Action::AbandonConnection => self.job.is_some() || self.session.connection.is_some(),
-            Action::Reload | Action::Move | Action::RevealFile | Action::CopyFileLocation => {
-                self.document().sheet.path.is_some()
-            }
+            Action::Reload
+            | Action::Move
+            | Action::RevealFile
+            | Action::LocateWorksheet
+            | Action::CopyFileLocation => self.document().sheet.path.is_some(),
             Action::OpenAutosaved => self
                 .recovery_file
                 .as_ref()
@@ -2548,6 +2590,11 @@ impl App {
                         (6, "Open Snapshot", Action::QuickOpen),
                         (7, "Quick Save Snapshot", Action::QuickSave),
                         (8, "File Panel", Action::ShowSide(SideTab::Files)),
+                        (
+                            9,
+                            "Locate Active Worksheet in File Panel",
+                            Action::LocateWorksheet,
+                        ),
                         (10, "Cut", Action::Cut),
                         (11, "Copy", Action::Copy),
                         (12, "Paste", Action::Paste),
@@ -2695,27 +2742,64 @@ impl App {
                 ui.label("Transaction pending");
             }
             ui.separator();
-            if let Some(job) = &self.job {
-                ui.spinner();
-                if let Some((written, total)) = job.export_progress {
-                    ui.label(format!("Exporting results: {written} / {total} rows"));
-                } else {
-                    ui.label(job.label);
-                }
-            } else {
-                ui.add(egui::Label::new(&self.output_status).truncate());
+            let document = self.document();
+            let (line, column) = document.editor.line_column;
+            let position = egui::WidgetText::from(
+                RichText::new(format!("Ln {line}, Col {column}"))
+                    .monospace()
+                    .small(),
+            )
+            .into_galley(
+                ui,
+                Some(egui::TextWrapMode::Extend),
+                f32::INFINITY,
+                egui::TextStyle::Body,
+            );
+            // Truncate the message before it crowds out the cursor position.
+            let space = ui.available_width() - position.size().x - ui.spacing().item_spacing.x;
+            if space > 0.0 {
+                ui.scope(|ui| {
+                    ui.set_max_width(space);
+                    let message = if let Some(job) = &self.job {
+                        ui.spinner();
+                        if let Some((written, total)) = job.export_progress {
+                            egui::Label::new(format!("Exporting results: {written} / {total} rows"))
+                        } else {
+                            egui::Label::new(job.label)
+                        }
+                    } else {
+                        egui::Label::new(&self.output_status)
+                    };
+                    ui.add(message.truncate());
+                });
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let (line, column) = self.document().editor.line_column;
-                ui.label(
-                    RichText::new(format!("Ln {line}, Col {column}"))
-                        .monospace()
-                        .small(),
-                );
-                ui.separator();
-                ui.label(self.document().sheet.line_ending.label());
-                ui.separator();
-                ui.label("Oracle");
+                ui.label(position);
+                let encoding = editor::FILE_ENCODINGS
+                    .iter()
+                    .find(|(value, _)| *value == document.sheet.encoding)
+                    .map_or("", |(_, label)| *label);
+                for field in [
+                    document.editor.selection_mode(),
+                    document.sheet.line_ending.label(),
+                    encoding,
+                    "Oracle",
+                ] {
+                    let width = ui
+                        .painter()
+                        .layout_no_wrap(
+                            field.to_owned(),
+                            egui::TextStyle::Body.resolve(ui.style()),
+                            ui.visuals().text_color(),
+                        )
+                        .size()
+                        .x;
+                    if ui.available_width() < width + 24.0 {
+                        break;
+                    }
+                    ui.separator();
+                    ui.label(field);
+                }
             });
         });
     }
@@ -2724,6 +2808,31 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_status_messages_leave_the_cursor_position_visible() {
+        let context = egui::Context::default();
+        let mut app = App::initialize(&context, None, Vec::new());
+        app.output_status = "Operation completed. ".repeat(50);
+        app.document_mut().editor.line_column = (12345, 678);
+        for width in [390.0, 1024.0] {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 23.0));
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            let mut frame = context.run_ui(input, |ui| app.status(ui));
+            frame.textures_delta.clear();
+            assert!(
+                frame.shapes.iter().any(|shape| {
+                    matches!(&shape.shape, egui::Shape::Text(text)
+                    if text.galley.text() == "Ln 12345, Col 678"
+                    && !text.galley.elided && screen.contains_rect(text.visual_bounding_rect()))
+                }),
+                "cursor position clipped at {width}"
+            );
+        }
+    }
 
     fn control_key() -> Modifiers {
         Modifiers {

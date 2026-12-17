@@ -19,20 +19,21 @@ pub(super) fn name_at(source: &str, byte: usize) -> Option<ObjectName> {
     let index = token_at(&tokens, byte)?;
     let start = reference_start(&tokens, index)?;
     let (name, end) = qualified_name(&tokens, start)?;
-    let is_declaration = start
-        .checked_sub(1)
-        .is_some_and(|prior| source_word(&tokens[prior]));
     if tokens.get(end).is_some_and(|token| token.value == "@") {
         return None;
     }
-    if !is_declaration && !tokens.get(end).is_some_and(|token| token.value == ".") {
-        let alias = name.owner.as_ref().unwrap_or(&name.name);
-        if let Some(columns) = QuerySources::new(&tokens).find(index, alias) {
+    if !tokens.get(end).is_some_and(|token| token.value == ".") {
+        let sources = QuerySources::new(&tokens);
+        let target = match &name.owner {
+            Some(alias) => sources.find(start, alias),
+            None => sources.declared_alias(start),
+        };
+        if let Some(columns) = target {
             return columns.catalog;
         }
-    }
-    if index >= end && !tokens.get(end).is_some_and(|token| token.value == ".") {
-        return None;
+        if index >= end {
+            return None;
+        }
     }
     Some(name)
 }
@@ -132,9 +133,10 @@ fn nearby_tokens(source: &str, byte: usize) -> Option<Vec<Lexeme<'_>>> {
 
 fn token_at(tokens: &[Lexeme<'_>], byte: usize) -> Option<usize> {
     let index = tokens.partition_point(|token| token.bytes.end <= byte);
-    if tokens
-        .get(index)
-        .is_some_and(|token| token.bytes.contains(&byte))
+    // A selection ending immediately before a delimiter leaves the caret on that delimiter.
+    if let Some(token) = tokens.get(index)
+        && token.bytes.contains(&byte)
+        && !matches!(token.value, "," | ")" | ";")
     {
         return Some(index);
     }
@@ -309,6 +311,60 @@ mod tests {
         assert!(qualified_table("  \"HR Team\".\"MixedCase\"  "));
         assert!(!qualified_table("HR.EMP; drop table HR.SALARY"));
         assert!(!qualified_table("HR/* comment */.EMP"));
+    }
+
+    #[test]
+    fn similar_table_names_do_not_reuse_a_previous_find_object_target() {
+        let source = "select * from hr.emp_role;\nselect * from hr.emp;";
+        for name in ["emp_role", "emp"] {
+            let cursor = source.rfind(name).unwrap() + 1;
+            let object = name_at(source, cursor).unwrap();
+            assert_eq!(object.owner.unwrap().text, "hr");
+            assert_eq!(object.name.text, name);
+        }
+    }
+
+    #[test]
+    fn bare_column_does_not_inherit_a_matching_table_alias() {
+        let sql = "select dept, dept.id from hr.employees dept";
+        let bare = name_at(sql, sql.find("dept,").unwrap()).unwrap();
+        assert!(bare.owner.is_none());
+        assert_eq!(bare.name.text, "dept");
+        for cursor in [sql.find(".id").unwrap() + 1, sql.rfind("dept").unwrap()] {
+            let table = name_at(sql, cursor).unwrap();
+            assert_eq!(table.owner.unwrap().text, "hr");
+            assert_eq!(table.name.text, "employees");
+        }
+    }
+
+    #[test]
+    fn lookup_and_completion_use_the_word_touching_the_left_of_a_delimiter() {
+        let sql = "select t.id, max(t.amount) from hr.orders t";
+        for delimiter in [',', ')'] {
+            let byte = sql.find(delimiter).unwrap();
+            let table = name_at(sql, byte).unwrap();
+            assert_eq!(table.name.text, "orders");
+            let columns = completion_source(sql, byte).unwrap().catalog.unwrap();
+            assert_eq!(columns.name.text, "orders");
+            assert_eq!(columns.owner.unwrap().text, "hr");
+        }
+        let sql = "select t.id  , t.amount from hr.orders t";
+        assert!(name_at(sql, sql.find(',').unwrap()).is_none());
+    }
+
+    #[test]
+    fn schema_in_a_from_list_is_not_an_alias_even_after_a_comma() {
+        let sql = "select hr.id, o.id from people hr, /* schema */ hr.orders o";
+        let schema = sql.find("hr.orders").unwrap();
+        for cursor in [schema, schema + 4] {
+            let table = name_at(sql, cursor).unwrap();
+            assert_eq!(table.name.text, "orders");
+            assert_eq!(table.owner.unwrap().text, "hr");
+        }
+        let completion = completion_source(sql, schema + 3).unwrap().catalog.unwrap();
+        assert_eq!(completion.name.text, "hr");
+        let alias = name_at(sql, sql.find("hr.id").unwrap()).unwrap();
+        assert_eq!(alias.name.text, "people");
     }
 
     #[test]

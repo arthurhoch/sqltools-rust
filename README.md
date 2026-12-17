@@ -52,7 +52,33 @@ Use **File → Workspace** to open or save classic `.oe-workspace` files. **Snap
 
 While Oracle generates object DDL, SQLTools gives the metadata request at least 90 seconds. It restores the connection's configured call timeout before reading the returned CLOB.
 
-**View → Open Files** (**Alt+9**) shows worksheet names, modification marks, and their locations. Its context menu can save or close worksheets, show a file in the system file manager, or copy its location. Double-click a side panel's heading or choose **Floating** to open it in a separate window. Use **Dock** to bring it back. A floating panel's View command or shortcut shows or hides its window. Use **Window** to cascade or tile worksheets and **Ctrl+Tab** to return to the previous worksheet. In a focused query result, **Ctrl+F** (**Cmd+F** on macOS) searches loaded rows, and **F3** and **Shift+F3** move between matches. Open a column heading's menu to sort the result.
+Enable **View → Classic Layout (SQLTools 2.0)** to keep the File Panel on the left and Object Viewer and Properties on the right. Narrow windows combine the panels automatically. Use **Ctrl+F6** and **Ctrl+Shift+F6** to move between work areas. Turn off Classic Layout to keep all docked tabs on the left.
+
+Open **File Panel** with **Alt+0**. Use **+** to expand a folder in place, double-click a folder to browse it, or use **Folders** to jump to the active worksheet's folder and manage favorites. The filter below the tree keeps folders visible while showing only scripts or workspaces and snapshots. **View → Locate Active Worksheet** reveals the saved file in the tree, clearing the filter if needed.
+
+**View → Open Files** (**Alt+9**) shows worksheet names, modification marks, and their locations. Its context menu can save or close worksheets, show a file in the system file manager, or copy its location. The **Active Files** arrow at the right end of the tab bar lists all worksheets, including those scrolled out of view.
+
+Double-click a side panel's heading or choose **Floating** to open it in a separate window. Use **Dock** to bring it back. A floating panel's View command or shortcut shows or hides its window. Use **Window** to cascade or tile worksheets and **Ctrl+Tab** to return to the previous worksheet.
+
+In **View → Bind Variables**, **Parse Binds** adds missing variables from the statement at the caret as NULL text values. It preserves declared types and values. Select a variable to edit it with **Set Bind**.
+
+Use **A–Z** in the Object Viewer to switch between alphabetical and dictionary order. Double-click a column in the tree or **Ctrl+double-click** a field heading in the grid to insert its name in the worksheet. **Insert at Cursor** in the context menu does the same thing. When the caret is next to a comma, insertion follows the existing separator.
+
+**F6** switches between the worksheet and a visible query grid. When the worksheet is split, it switches between editor panes. In a focused query result, **Ctrl+F** (**Cmd+F** on macOS) searches loaded rows, and **F3** and **Shift+F3** move between matches. Open a column heading's menu to sort the result. Enable **Value** to inspect the active cell alongside the grid. **Open** shows the available text in a separate window. **Load preview** explicitly requests a deferred LOB.
+
+The pin beside **Query Result** keeps the current pane selected when results arrive. The grid tools move below the tabs in narrow windows. **Rotate grid** keeps the current field and record selected. **The Home**, **Page Up**, **Previous**, **Next**, **Page Down**, and **The End** follow records horizontally after rotation. Page commands first move to the edge of the visible records. A **+** after the count means more rows can be fetched.
+
+The arrow beside **Explain Plan** switches between **Plain Text** and **Tree**. The gear opens **Grid Settings**. Use the HTML or CSV button to open a temporary file in the system's default viewer. A single cell sends the full loaded result. A larger selection sends the selected area in its displayed order and orientation. Save a copy in the viewer if you need it after closing SQLTools.
+
+**Grid → Export and Shell Open** asks for a format and a destination, then opens the completed file. **Export** saves without opening it. CSV files sent to a viewer include a UTF-8 byte order mark and prefix formula-like text with an apostrophe. Ordinary CSV exports preserve the original text unless you configure a text prefix.
+
+Click a row number or a column heading, then Shift+click another to select a range. Ctrl+click adds or removes individual records. To extend a selection by dragging, start on a cell or a row number and hold near the edge. Moving farther past the edge speeds up scrolling. In a rotated grid, drag across the record numbers. Releasing the mouse stops scrolling and brings the last selected record into view. Selection stays within the fetched rows.
+
+Drag a row number sideways to send a row to the worksheet, or hold Alt when dragging a selected value.
+
+**Grid → Format Options → Grid Settings** opens six pages. Choose **Data Grid** for fetch size, lazy LOB loading, hex display, multiline rows, column sizing and cursor wrapping. **Column Formats** previews display masks such as `DD/MM/YYYY`, `HH24:MI:SS.FF3` and `FM999G990D00`. Unsupported masks leave values unchanged. Copy and export use the underlying values. **Data Grid Export** accepts filename templates like `&script_&yyyy-&mm-&dd_&n`. **CSV / XML** controls delimiters, quoting and element names. The quick CSV viewer keeps standard CSV. **History** sets the double-click action, statement limits and scope. **Font and Color** applies settings separately to each results panel. Choose **OK** to save, **Cancel** to discard edits or **Reset page** to restore the current page.
+
+Use **Size Columns to Data** to fit the fetched values or **Size Columns to Headers** to fit the headings. Double-click a header divider to resize one column. The initial width uses a bounded sample. Query timings are in seconds. When a page arrives in stages, the grid shows the elapsed times for both the first batch and the complete page.
 
 Use the close button on the active worksheet tab or middle-click any worksheet tab. Right-click a tab for file commands and **File Settings**, including the encoding and line endings used when saving. **Ctrl** and right-click a tab to list the open worksheets.
 
@@ -63,6 +89,8 @@ Use **Copy As…** in the Query pane (**Ctrl+Shift+C**, or **Cmd+Shift+C** on ma
 Query results show a first batch while the rest of the current page loads. The Query pane reports the elapsed time to the first batch and to the full page from the Run command. Open a cell with **Enter** or a double-click to read its preview. The cell viewer and printout use a bounded preview for large LOBs. Copy and export read complete CLOB, NCLOB, and BLOB values from the original session. JSON and CSV represent binary values as Base64. CSV and JSON file exports ask for the destination first and stream the selected rows in the background. The status bar shows row progress. Press **Esc** to cancel. The destination is replaced only after the complete export succeeds. If a locator has expired, run the query again before exporting.
 
 Double-click an object in Object List to open its dictionary properties, or use **Alt+2**. Object Viewer includes package members and their overloads, partition keys, partitions and subpartitions, type attributes, and LOB storage when applicable.
+
+Press **F12** with a selected Object List row in focus to inspect that object. In the editor, **F12** uses the name under the cursor. In an execution plan, select a tree step and use **Details** to view its **Properties** or **Predicates**.
 
 Use **Tools → Schema Diagram** to view tables and their foreign-key relationships for the schema selected in **Object List**. Select tables in the diagram sidebar to rearrange the view automatically. Drag the canvas to pan, scroll to zoom, or use **Fit** to frame the selection. Use **Locate** to center a table and read its comments and column details. Click a table or column in the diagram to open the same details. The diagram uses a separate read-only connection to load metadata and keeps the selection and layout in memory until you close the window.
 

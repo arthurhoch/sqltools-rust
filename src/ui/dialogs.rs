@@ -12,7 +12,7 @@ use crate::{oracle::Task, workspace};
 
 use super::{Action, App, Confirm, DEVELOPER_TOOLS_URL, ResultTab, apply_style, editor};
 
-fn dialog_window(
+pub(super) fn dialog_window(
     context: &Context,
     id: egui::Id,
     title: &str,
@@ -88,6 +88,7 @@ impl App {
         }
         self.confirm_dialog(context);
         self.settings_dialog(context);
+        self.grid_settings_dialog(context);
         self.file_settings_dialog(context);
         self.format_settings_dialog(context);
         self.extraction_settings(context);
@@ -971,6 +972,22 @@ pub(super) mod focus_tests {
         let mut output = context.run_ui(raw, |ui| app.desktop(ui));
         output.textures_delta.clear();
         output
+    }
+
+    #[test]
+    fn replace_with_find_open_uses_the_new_worksheet_without_changing_the_previous_one() {
+        let context = Context::default();
+        let mut app = App::initialize(&context, None, Vec::new());
+        app.document_mut().sheet.text = "select 1 from dual".into();
+        app.find.open = true;
+        app.find.needle = "select".into();
+        app.find.replace = "SELECT".into();
+        frame(&mut app, &context, None);
+        app.new_document("select 2 from dual".into(), None);
+        frame(&mut app, &context, None);
+        app.search_editor(2);
+        assert_eq!(app.documents[0].sheet.text, "select 1 from dual");
+        assert_eq!(app.document().sheet.text, "SELECT 2 from dual");
     }
 
     #[test]

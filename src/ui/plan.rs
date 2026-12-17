@@ -13,7 +13,8 @@ pub(super) struct PlanTree {
     collapsed: BTreeSet<u32>,
     selected: usize,
     truncated: bool,
-    pub(super) show_text: bool,
+    pub(super) show_details: bool,
+    show_predicates: bool,
 }
 
 impl PlanTree {
@@ -41,7 +42,8 @@ impl PlanTree {
             collapsed: BTreeSet::new(),
             selected: 0,
             truncated,
-            show_text: false,
+            show_details: true,
+            show_predicates: false,
         }
     }
 
@@ -60,30 +62,69 @@ impl PlanTree {
         visible
     }
 
+    fn collapse(&mut self, branch: Option<usize>) {
+        if let Some(index) = branch {
+            self.collapsed.insert(self.nodes[index].id);
+            if !self.visible().iter().any(|&(row, _)| row == self.selected) {
+                self.selected = index;
+            }
+        } else {
+            // Each visible step belongs to the most recent root in tree order.
+            let mut root = self.selected;
+            for (index, depth) in self.visible() {
+                if depth == 0 {
+                    root = index;
+                }
+                if index == self.selected {
+                    break;
+                }
+            }
+            self.selected = root;
+            self.collapsed = self.children.keys().copied().collect();
+        }
+    }
+
     pub(super) fn show(&mut self, ui: &mut Ui) {
-        let Some(selected) = self.nodes.get(self.selected) else {
+        if self.nodes.is_empty() {
             ui.label("Oracle returned an empty plan.");
             return;
-        };
+        }
         bar_frame(ui, 6, 3).show(ui, |ui| {
             ui.horizontal(|ui| {
                 if ui.small_button("Expand All").clicked() {
                     self.collapsed.clear();
                 }
                 if ui.small_button("Collapse All").clicked() {
-                    self.collapsed = self.children.keys().copied().collect();
+                    self.collapse(None);
                 }
                 if self.truncated {
                     ui.label("Plan step limit reached.");
                 }
             });
         });
-        egui::Panel::right("plan-properties")
-            .default_size(235.0)
-            .size_range(150.0..=(ui.available_width() * 0.62).max(150.0))
-            .resizable(true)
-            .show(ui, |ui| properties(ui, selected));
+        if self.show_details {
+            egui::Panel::right("plan-properties")
+                .default_size(235.0)
+                .size_range(160.0..=(ui.available_width() * 0.62).max(160.0))
+                .resizable(true)
+                .frame(
+                    egui::Frame::new()
+                        .inner_margin(4)
+                        .fill(ui.visuals().extreme_bg_color),
+                )
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.selectable_value(&mut self.show_predicates, false, "Properties");
+                        ui.selectable_value(&mut self.show_predicates, true, "Predicates");
+                    });
+                    let step = &self.nodes[self.selected];
+                    ui.push_id((step.id, self.show_predicates), |ui| {
+                        properties(ui, step, self.show_predicates);
+                    });
+                });
+        }
         let visible = self.visible();
+        let mut collapse = None;
         egui::ScrollArea::both()
             .id_salt("plan-tree")
             .auto_shrink([false, false])
@@ -105,7 +146,7 @@ impl PlanTree {
                                     if is_collapsed {
                                         self.collapsed.remove(&node.id);
                                     } else {
-                                        self.collapsed.insert(node.id);
+                                        collapse = Some(index);
                                     }
                                 }
                             } else {
@@ -129,12 +170,36 @@ impl PlanTree {
                     });
                 }
             });
+        if let Some(index) = collapse {
+            self.collapse(Some(index));
+        }
     }
 }
 
-fn properties(ui: &mut Ui, node: &PlanNode) {
+fn properties(ui: &mut Ui, node: &PlanNode, predicates: bool) {
     ui.label(RichText::new(format!("Step {}", node.id)).strong());
     ui.separator();
+    if predicates {
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            if node.access_predicates.is_none() && node.filter_predicates.is_none() {
+                ui.weak("No predicates for this step.");
+            }
+            for (label, value) in [
+                ("Access Predicates", node.access_predicates.as_deref()),
+                ("Filter Predicates", node.filter_predicates.as_deref()),
+            ] {
+                if let Some(value) = value {
+                    ui.label(RichText::new(label).strong());
+                    ui.add(
+                        egui::Label::new(RichText::new(value).monospace())
+                            .selectable(true)
+                            .wrap(),
+                    );
+                }
+            }
+        });
+        return;
+    }
     egui::ScrollArea::both().show(ui, |ui| {
         egui::Grid::new("plan-step-properties")
             .num_columns(2)
@@ -160,15 +225,53 @@ fn properties(ui: &mut Ui, node: &PlanNode) {
                     }
                 }
             });
-        for (label, value) in [
-            ("Access Predicates", node.access_predicates.as_deref()),
-            ("Filter Predicates", node.filter_predicates.as_deref()),
-        ] {
-            if let Some(value) = value {
-                ui.separator();
-                ui.label(RichText::new(label).strong());
-                ui.add(egui::Label::new(RichText::new(value).monospace()).selectable(true));
-            }
-        }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn step(id: u32, parent_id: Option<u32>) -> PlanNode {
+        PlanNode {
+            id,
+            parent_id,
+            operation: "TABLE ACCESS".into(),
+            position: None,
+            options: None,
+            object_owner: None,
+            object_name: None,
+            object_type: None,
+            cost: None,
+            cardinality: None,
+            bytes: None,
+            cpu_cost: None,
+            io_cost: None,
+            temp_space: None,
+            access_predicates: Some("ID = 1".into()),
+            filter_predicates: None,
+        }
+    }
+
+    #[test]
+    fn collapsing_a_branch_keeps_the_details_on_a_visible_step_in_the_same_tree() {
+        let mut tree = PlanTree::new(
+            vec![
+                step(0, None),
+                step(1, Some(0)),
+                step(4, None),
+                step(5, Some(4)),
+                step(6, Some(5)),
+            ],
+            false,
+        );
+        tree.selected = 4;
+        tree.collapse(Some(0));
+        assert_eq!(tree.selected, 4);
+        tree.collapse(Some(3));
+        assert_eq!(tree.selected, 3);
+        tree.collapse(None);
+        assert_eq!(tree.selected, 2);
+        assert_eq!(tree.visible(), [(0, 0), (2, 0)]);
+    }
 }
