@@ -34,7 +34,7 @@ tempfile = "3"
 thiserror = "2"
 skrifa = "=0.50.0"
 read-fonts = "=0.47.0"
-unicode-segmentation = "=1.13.3"
+unicode-segmentation = "=1.14.0"
 unicode-width = "=0.2.3"
 uuid = { version = "1", features = ["v4"] }
 walkdir = "3"
