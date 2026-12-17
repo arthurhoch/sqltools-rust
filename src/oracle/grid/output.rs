@@ -425,30 +425,34 @@ impl<'a> GridView<'a> {
             .flexible(options.table.is_some() || options.query.is_some())
             .from_writer(Vec::new());
         if let Some(table) = options.table {
-            writer.write_record(["Table", table])?;
+            writer.write_record(["Table", &dialect.csv_text(table)])?;
         }
         if let Some(query) = options.query {
-            writer.write_record(["Query", query])?;
+            writer.write_record(["Query", &dialect.csv_text(query)])?;
         }
         if options.headers && !self.transposed {
             writer.write_record(
                 area.columns
                     .clone()
-                    .map(|column| self.header(column).into_owned()),
+                    .map(|column| dialect.csv_text(&self.header(column)).into_owned()),
             )?;
         }
         for row in area.rows.clone() {
             let label = (options.headers && self.transposed).then(|| self.row_label(row));
             if let Some(label) = label {
-                writer.write_field(label.as_bytes())?;
+                writer.write_field(dialect.csv_text(&label).as_bytes())?;
             }
             for col in area.columns.clone() {
                 let value = self.value(row, col);
                 if !dialect.prefix.is_empty() && matches!(self.cell(row, col), Some(Cell::Text(_)))
                 {
-                    writer.write_field(format!("{}{value}", dialect.prefix))?;
+                    writer.write_field(
+                        dialect
+                            .csv_text(&format!("{}{value}", dialect.prefix))
+                            .as_bytes(),
+                    )?;
                 } else {
-                    writer.write_field(value)?;
+                    writer.write_field(dialect.csv_text(value).as_bytes())?;
                 }
             }
             writer.write_record(None::<&[u8]>)?;

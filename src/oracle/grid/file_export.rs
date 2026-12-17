@@ -161,18 +161,21 @@ impl GridFileExport {
         for (label, value) in [("Table", &self.table), ("Query", &self.query)] {
             if let Some(value) = value {
                 headers
-                    .write_record([label, viewer_text(value, spreadsheet).as_ref()])
+                    .write_record([
+                        label,
+                        &self.options.csv_text(&viewer_text(value, spreadsheet)),
+                    ])
                     .map_err(io::Error::from)?;
             }
         }
         if self.headers && !self.transposed {
             headers
-                .write_record(
-                    self.area
-                        .columns
-                        .clone()
-                        .map(|col| viewer_text(&view.header(col), spreadsheet).into_owned()),
-                )
+                .write_record(self.area.columns.clone().map(|col| {
+                    let name = view.header(col);
+                    self.options
+                        .csv_text(&viewer_text(&name, spreadsheet))
+                        .into_owned()
+                }))
                 .map_err(io::Error::from)?;
         }
         headers.flush()?;
@@ -283,7 +286,9 @@ fn csv_field(
     csv: &super::ExportOptions,
 ) -> io::Result<()> {
     let value = viewer_text(value, spreadsheet);
-    if value.contains([csv.delimiter, csv.quote, '\n', '\r']) || (single && value.is_empty()) {
+    if value.contains([csv.delimiter, csv.quote, csv.escape, '\n', '\r'])
+        || (single && value.is_empty())
+    {
         out.write_all(&[csv.quote as u8])?;
         csv_quoted_content(out, &value, csv)?;
         out.write_all(&[csv.quote as u8])
@@ -297,6 +302,7 @@ fn csv_quoted_content(
     value: &str,
     csv: &super::ExportOptions,
 ) -> io::Result<()> {
+    let value = csv.csv_text(value);
     for (i, part) in value.split(csv.quote).enumerate() {
         if i != 0 {
             out.write_all(&[csv.escape as u8, csv.quote as u8])?;
@@ -468,7 +474,74 @@ mod tests {
 #[cfg(test)]
 mod custom_tests {
     use super::*;
-    use crate::oracle::{Column, ExportOptions, FieldCase};
+    use crate::oracle::{Column, ExportOptions, FieldCase, GridOutput};
+
+    #[test]
+    fn custom_csv_round_trips_literal_escape_characters_in_headers_and_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = ExportOptions {
+            escape: '\\',
+            ..Default::default()
+        };
+        assert!(
+            ExportOptions {
+                escape: '/',
+                ..Default::default()
+            }
+            .validate()
+            .is_err()
+        );
+        let column = r"Path\Name";
+        let value = r#"C:\one,two\"quoted"\"#;
+        let grid = Arc::new(Grid {
+            title: String::new(),
+            columns: vec![Column {
+                name: column.into(),
+                data_type: "VARCHAR2".into(),
+            }],
+            rows: vec![vec![Cell::Text(value.into())]],
+            more: None,
+        });
+        let view = GridView::new(&grid, false).configured(&options);
+        let copy = view
+            .export_with(
+                &view.area(),
+                GridFormat::Csv,
+                GridOutput {
+                    headers: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let job = GridFileExport {
+            area: view.area(),
+            options,
+            grid,
+            path: dir.path().join("paths.csv"),
+            format: GridFormat::Csv,
+            headers: true,
+            transposed: false,
+            order: None,
+            included: None,
+            query: None,
+            table: None,
+        };
+        job.write(
+            &mut LobPreviews::default(),
+            &AtomicBool::new(false),
+            false,
+            |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&job.path).unwrap(), copy);
+        let mut reader = csv::ReaderBuilder::new()
+            .escape(Some(b'\\'))
+            .double_quote(false)
+            .from_reader(copy.as_bytes());
+        assert_eq!(&reader.headers().unwrap()[0], column);
+        assert_eq!(&reader.records().next().unwrap().unwrap()[0], value);
+    }
+
     #[test]
     fn custom_csv_stream_and_copy_agree_and_xml_preserves_unique_names() {
         let dir = tempfile::tempdir().unwrap();

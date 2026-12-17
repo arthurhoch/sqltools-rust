@@ -1190,15 +1190,8 @@ fn held_drag_scrolls_from_inside_the_edge_and_stops_on_release() {
 }
 
 #[test]
-#[ignore = "requires the disposable 1,000-table metadata export in SQLTOOLS_TEST_UI_CATALOG"]
 fn held_drag_over_oracle_catalog() {
-    #[derive(serde::Deserialize)]
-    struct Table {
-        name: String,
-        columns: Vec<serde::de::IgnoredAny>,
-    }
-    let path = std::env::var_os("SQLTOOLS_TEST_UI_CATALOG").unwrap();
-    let tables: Vec<Table> = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let tables = crate::ui::panels::sidebar_tests::catalog();
     assert_eq!(tables.len(), 1000);
     let mut grid = result(0);
     grid.columns[0].name = "COLUNAS".into();

@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
@@ -58,12 +59,19 @@ impl ExportOptions {
         if !valid(self.delimiter)
             || !valid(self.quote)
             || !valid(self.escape)
-            || self.quote.is_ascii_alphanumeric()
-            || matches!(self.quote, '+' | '/' | '=')
             || self.delimiter == self.quote
             || self.delimiter == self.escape
         {
             return Err("Use a distinct separator and printable ASCII CSV characters.");
+        }
+        // BLOBs are encoded directly into a quoted field in the output stream.
+        if [self.quote, self.escape]
+            .into_iter()
+            .any(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='))
+        {
+            return Err(
+                "CSV quote and escape must be outside the Base64 alphabet (A-Z, a-z, 0-9, +, /, =).",
+            );
         }
         if self.prefix.chars().count() > 1 || self.prefix.contains(['\r', '\n']) {
             return Err("Choose a single text prefix or leave it blank.");
@@ -82,6 +90,17 @@ impl ExportOptions {
         }
         Ok(())
     }
+
+    // csv::Writer escapes quotes, but a reader also consumes literal escape
+    // characters inside a quoted field when double quoting is disabled.
+    pub(super) fn csv_text<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        if self.escape != self.quote && text.contains(self.escape) {
+            Cow::Owned(text.replace(self.escape, &format!("{0}{0}", self.escape)))
+        } else {
+            Cow::Borrowed(text)
+        }
+    }
+
     pub(super) fn writer(&self) -> csv::WriterBuilder {
         let mut builder = csv::WriterBuilder::new();
         builder

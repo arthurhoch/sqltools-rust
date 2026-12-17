@@ -242,7 +242,8 @@ impl App {
                         font.clone(),
                         ui.visuals().text_color(),
                     );
-                    Some((tab, label, galley.size().x.ceil() + 8.0))
+                    let padding = 2.0 * ui.spacing().button_padding.x;
+                    Some((tab, label, (galley.size().x + padding).ceil()))
                 });
                 let tabs = tabs.into_iter().flatten();
                 let count = tabs.clone().count();

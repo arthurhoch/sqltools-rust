@@ -1938,16 +1938,22 @@ impl App {
             clear = ui.small_button("Clear History").clicked();
             ui.label(format!("{} statements", history.len()));
         });
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            for item in history.iter().rev() {
-                let sql = item.sql.lines().next().unwrap_or_default();
-                let text = format!("{}   {sql}", item.time);
+        let row_height = list_row_height(ui);
+        egui::ScrollArea::vertical().show_rows(ui, row_height, history.len(), |ui, rows| {
+            for row in rows {
+                let item = &history[history.len() - 1 - row];
+                let end = item.sql.floor_char_boundary(item.sql.len().min(1024));
+                let sql = item.sql[..end].lines().next().unwrap_or_default();
+                let text = face.panel_text(RichText::new(format!("{}   {sql}", item.time)));
+                let button = egui::Button::selectable(false, text)
+                    .min_size(vec2(0.0, row_height))
+                    .truncate();
                 if ui
-                    .add(egui::Button::selectable(
-                        false,
-                        face.panel_text(RichText::new(text)),
-                    ))
-                    .on_hover_text(format!("{}\n{}", item.summary, item.sql))
+                    .add(button)
+                    .on_hover_ui(|ui| {
+                        ui.label(&item.summary);
+                        ui.label(&item.sql);
+                    })
                     .double_clicked()
                 {
                     selected = Some(item.sql.clone());
@@ -2431,6 +2437,53 @@ fn grid_options(ui: &mut Ui, options: &mut OutputOptions) -> egui::Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_scrolls_from_the_latest_entry_to_the_oldest_with_long_lines() {
+        let context = egui::Context::default();
+        let mut app = App::initialize(&context, None, Vec::new());
+        app.preferences.history = (0..1000)
+            .map(|i| crate::workspace::HistoryItem {
+                time: format!("entry-{i:04}"),
+                sql: "a".repeat(2000),
+                summary: String::new(),
+            })
+            .collect();
+        let mut draw = |scroll| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(400.0, 200.0),
+                )),
+                events: vec![egui::Event::PointerMoved(egui::pos2(80.0, 90.0))],
+                ..Default::default()
+            };
+            let mut frame = context.run_ui(input, |ui| {
+                ui.input_mut(|input| input.smooth_scroll_delta.y = scroll);
+                app.history_panel(ui)
+            });
+            frame.textures_delta.clear();
+            frame
+                .shapes
+                .into_iter()
+                .filter_map(|shape| {
+                    if let egui::Shape::Text(text) = shape.shape
+                        && text.galley.text().starts_with("entry-")
+                        && shape.clip_rect.intersects(text.visual_bounding_rect())
+                    {
+                        assert!(text.galley.elided);
+                        return Some(text.galley.text()[..10].to_owned());
+                    }
+                    None
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(draw(0.0).first().unwrap(), "entry-0999");
+        draw(-50000.0);
+        assert_eq!(draw(0.0).last().unwrap(), "entry-0000");
+        draw(50000.0);
+        assert_eq!(draw(0.0).first().unwrap(), "entry-0999");
+    }
 
     #[test]
     fn inserting_columns_repeats_the_separator_and_keeps_a_single_caret() {

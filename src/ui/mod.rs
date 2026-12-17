@@ -2755,8 +2755,12 @@ impl App {
                 f32::INFINITY,
                 egui::TextStyle::Body,
             );
-            // Truncate the message before it crowds out the cursor position.
-            let space = ui.available_width() - position.size().x - ui.spacing().item_spacing.x;
+            // Allow for glyph overhang and rounding at fractional display scales.
+            let inset = 2.0;
+            let space = ui.available_width()
+                - position.size().x.ceil()
+                - ui.spacing().item_spacing.x
+                - inset;
             if space > 0.0 {
                 ui.scope(|ui| {
                     ui.set_max_width(space);
@@ -2774,6 +2778,7 @@ impl App {
                 });
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_space(inset);
                 ui.label(position);
                 let encoding = editor::FILE_ENCODINGS
                     .iter()

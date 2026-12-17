@@ -112,22 +112,48 @@ fn scroll_and_filter_a_thousand_tables_without_losing_the_first_match() {
     }
 }
 
+#[derive(serde::Deserialize)]
+pub(super) struct ExportedTable {
+    pub(super) name: String,
+    pub(super) columns: Vec<ExportedColumn>,
+}
+
+#[derive(serde::Deserialize)]
+pub(super) struct ExportedColumn {
+    name: String,
+    data_type: String,
+    nullable: bool,
+}
+
+pub(super) fn catalog() -> Vec<ExportedTable> {
+    if let Some(path) = std::env::var_os("SQLTOOLS_TEST_UI_CATALOG") {
+        return serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    }
+    // Match the disposable catalog's 5,960 columns, including the wide last table.
+    (1..=1000)
+        .map(|i| {
+            let count = match i {
+                1..=87 => 5,
+                1000 => 53,
+                _ => 6,
+            };
+            ExportedTable {
+                name: format!("LAB_{i:04}_TABLE"),
+                columns: (1..=count)
+                    .map(|column| ExportedColumn {
+                        name: format!("COLUMN_{column:02}"),
+                        data_type: "VARCHAR2".into(),
+                        nullable: column > 1,
+                    })
+                    .collect(),
+            }
+        })
+        .collect()
+}
+
 #[test]
-#[ignore = "requires the disposable 1,000-table metadata export in SQLTOOLS_TEST_UI_CATALOG"]
 fn exported_catalog_scrolls_independently_from_the_wide_table_and_results() {
-    #[derive(serde::Deserialize)]
-    struct ExportedTable {
-        name: String,
-        columns: Vec<ExportedColumn>,
-    }
-    #[derive(serde::Deserialize)]
-    struct ExportedColumn {
-        name: String,
-        data_type: String,
-        nullable: bool,
-    }
-    let path = std::env::var_os("SQLTOOLS_TEST_UI_CATALOG").unwrap();
-    let tables: Vec<ExportedTable> = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let tables = catalog();
     assert_eq!(tables.iter().map(|t| t.columns.len()).sum::<usize>(), 5960);
     let objects: Vec<_> = tables.iter().map(|t| table(&t.name)).collect();
     exercise_list(objects.clone(), false, 1.0);
@@ -185,11 +211,22 @@ fn exported_catalog_scrolls_independently_from_the_wide_table_and_results() {
 }
 
 #[test]
-#[ignore = "requires the 1,000 SQL worksheets in SQLTOOLS_TEST_UI_FILES"]
 fn file_panel_scrolls_to_the_last_worksheet_and_back() {
-    let dir = PathBuf::from(std::env::var_os("SQLTOOLS_TEST_UI_FILES").unwrap());
     let first = "LAB_0001_CLIENTES.sql";
     let last = "LAB_1000_PEDIDOS_COM_DESCRICAO.sql";
+    let temp;
+    let dir = if let Some(path) = std::env::var_os("SQLTOOLS_TEST_UI_FILES") {
+        PathBuf::from(path)
+    } else {
+        temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        std::fs::write(dir.join(first), "").unwrap();
+        for i in 2..1000 {
+            std::fs::write(dir.join(format!("LAB_{i:04}.sql")), "").unwrap();
+        }
+        std::fs::write(dir.join(last), "").unwrap();
+        dir.to_owned()
+    };
     let context = Context::default();
     let mut app = App::initialize(&context, None, vec![dir.join(first)]);
     app.preferences.settings.classic_layout = true;

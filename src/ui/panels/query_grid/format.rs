@@ -60,8 +60,9 @@ pub(in crate::ui::panels) fn display<'a>(
         }
         _ => {}
     }
-    let value = &value[..value.floor_char_boundary(value.len().min(4800))];
+    // Keep the original single-line budget when sampling and painting cells.
     let lines = prefs.lines.clamp(1, 16);
+    let value = &value[..value.floor_char_boundary(value.len().min(300 * lines))];
     let end = value
         .match_indices('\n')
         .nth(lines - 1)
@@ -114,6 +115,7 @@ fn temporal(value: &str, mask: &str) -> Option<String> {
         };
         rem = &rem[token.len()..];
         match token {
+            "YYYY" | "YY" | "MM" | "DD" | "MON" | "MONTH" if time_only => return None,
             "YYYY" => out.push_str(&value[..4]),
             "YY" => out.push_str(&value[2..4]),
             "MM" => out.push_str(&value[5..7]),
@@ -239,6 +241,20 @@ fn number(value: &str, mask: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_budget_scales_with_visible_lines_and_keeps_utf8_intact() {
+        let mut prefs = GridSettings::default();
+        let value = Cell::Text(format!("{}🚀\n{}", "x".repeat(299), "y".repeat(5000)));
+        let single = display(&prefs, &value, "VARCHAR2");
+        assert_eq!(single.len(), 299);
+        prefs.lines = 2;
+        let two = display(&prefs, &value, "VARCHAR2");
+        assert_eq!(two.len(), 600);
+        assert!(two.contains("🚀\n"));
+        assert_eq!(value.text().len(), 5304);
+    }
+
     #[test]
     fn typed_formats_keep_precision_and_leave_raw_values_intact() {
         assert_eq!(
@@ -255,6 +271,7 @@ mod tests {
             "17/12/2026 14:03:08.123 +00:00"
         );
         assert!(temporal("2026-12-17T14:03:08", "TZH").is_none());
+        assert!(temporal("14:03:08", "YYYY").is_none());
         let prefs = GridSettings {
             lines: 2,
             show_hex: true,
