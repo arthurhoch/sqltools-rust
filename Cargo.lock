@@ -3730,9 +3730,9 @@ dependencies = [
 
 [[package]]
 name = "roxmltree"
-version = "0.21.2"
+version = "0.21.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9da7f59328b09405b181fee1018925fad50f157afb43c0c0f5c522c256dd5907"
+checksum = "4a9cd7b33b8883867a277a43930e18c9ba8a6e0c4950fddc95e4bab50609787a"
 dependencies = [
  "memchr",
 ]
@@ -4227,7 +4227,7 @@ dependencies = [
  "unicode-segmentation",
  "unicode-width",
  "uuid",
- "walkdir 3.1.0",
+ "walkdir 3.1.1",
  "winprint",
  "zbus-secret-service-keyring-store",
  "zeroize",
@@ -4697,9 +4697,9 @@ dependencies = [
 
 [[package]]
 name = "walkdir"
-version = "3.1.0"
+version = "3.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6897e18abc193f58aec41069822e567ed64bd0a906f9fcf8165cc6e64c0f4ed7"
+checksum = "d99cfc326f8bdfc7d9b8db9c2f02873a493eb56853f75a568893b4a9eaa843c2"
 dependencies = [
  "cc",
  "libc",
@@ -5413,9 +5413,9 @@ dependencies = [
 
 [[package]]
 name = "winprint"
-version = "0.4.0"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "65c7ef28549436499618bb12373239666830503ea0c1d8b171a1b5f89461c3a2"
+checksum = "5208eba2028c902c462eca849c30b626fe0bbcd8caeb61c6e09d21a71b229f54"
 dependencies = [
  "fmt-derive",
  "scopeguard",
