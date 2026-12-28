@@ -49,7 +49,7 @@ keyring = { version = "=4.2.0", features = ["apple-native-keyring-store"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 keyring = { version = "=4.2.0", features = ["v1"] }
-zbus-secret-service-keyring-store = { version = "=1.0.1", features = ["crypto-rust"] }
+zbus-secret-service-keyring-store = { version = "=2.0.0", features = ["crypto-rust"] }
 
 [lints.rust]
 unsafe_code = "forbid"
